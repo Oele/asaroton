@@ -477,6 +477,7 @@ impl Services {
         let sent = ev.sent_as.take();
         let pdu = self.build_local_event_locked(ctx, ev).await?;
         self.refuse_second_annotation(&pdu).await?;
+        self.refuse_nested_thread(&pdu).await?;
         self.persist_own_event_locked(ctx, pdu, sent, false).await
     }
 

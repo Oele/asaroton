@@ -1,7 +1,7 @@
 //! Room metadata, aliases, memberships and client transaction IDs on SQLite.
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ruma::{
     DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
@@ -226,6 +226,27 @@ impl RoomStore for SqliteStore {
                 ))
             })
             .collect()
+    }
+
+    async fn rooms_once_joined(
+        &self,
+        user: &UserId,
+        rooms: &[OwnedRoomId],
+    ) -> Result<HashSet<OwnedRoomId>> {
+        let rooms: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT room_id FROM events
+             WHERE room_id IN (SELECT value FROM json_each(?)) AND event_type = 'm.room.member'
+               AND state_key = ? AND NOT rejected AND NOT soft_failed
+               AND json_extract(json, '$.content.membership') = 'join'",
+        )
+        .bind(serde_json::to_string(rooms)?)
+        .bind(user.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        let room = |id: String| {
+            OwnedRoomId::try_from(id).map_err(|e| Error::Corrupt(format!("events.room_id: {e}")))
+        };
+        rooms.into_iter().map(room).collect()
     }
 
     async fn first_server_member_position(
@@ -493,7 +514,8 @@ impl RoomStore for SqliteStore {
         forgotten: bool,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE room_memberships SET forgotten = ?3 WHERE room_id = ?1 AND user_id = ?2",
+            "UPDATE room_memberships SET forgotten = ?3
+             WHERE room_id = ?1 AND user_id = ?2 AND membership IN ('leave', 'ban')",
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())

@@ -61,6 +61,8 @@ def main():
         st, sliding = call("POST", f"{SS}?timeout=0", {"conn_id": secrets.token_hex(4), "lists": {"all": {"ranges": [[0, 50]], "required_state": [], "timeline_limit": 0}}}, btok)
         return set(classic.get("rooms", {}).get("invite", {})), {r for r, v in sliding.get("rooms", {}).items() if "invite_state" in v}
 
+    as_state = {"type": "m.room.member", "state_key": bob, "content": {"membership": "invite"}}
+
     # An invite bob already holds.
     held = room(carol and ctok)
     st, r = invite(ctok, held)
@@ -75,6 +77,8 @@ def main():
         # reports the refusal.
         st, r = call("POST", "/_matrix/client/v3/createRoom", {"invite": [bob]}, atok)
         check(st == 403 and r.get("errcode") == "M_INVITE_BLOCKED", f"{kind}: creating a room with the user on the invite list reports the refusal ({st} {r.get('errcode')})")
+        st, r = call("POST", "/_matrix/client/v3/createRoom", {"initial_state": [as_state]}, atok)
+        check(st == 403 and r.get("errcode") == "M_INVITE_BLOCKED", f"{kind}: and so does an invite among its initial state ({st} {r.get('errcode')})")
         config(kind, {})
         check(invited_rooms() == ({held}, {held}), f"{kind}: switched off, the held invite is back")
 
@@ -83,6 +87,8 @@ def main():
     config("org.matrix.msc4155.invite_permission_config", {"blocked_users": [alice]})
     st, r = invite(atok, room(atok))
     check(st == 403 and r.get("errcode") == "ORG.MATRIX.MSC4155.M_INVITE_BLOCKED", f"the per-user rules still apply next to a non-blocking switch ({st} {r.get('errcode')})")
+    st, r = call("POST", "/_matrix/client/v3/createRoom", {"initial_state": [as_state]}, atok)
+    check(st == 403 and r.get("errcode") == "ORG.MATRIX.MSC4155.M_INVITE_BLOCKED", f"also to an invite among the initial state of a room ({st} {r.get('errcode')})")
     st, r = invite(ctok, room(ctok))
     check(st == 200, f"and users they do not name can still invite ({st})")
     config("org.matrix.msc4155.invite_permission_config", {})

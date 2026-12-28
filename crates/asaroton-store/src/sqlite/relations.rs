@@ -145,7 +145,7 @@ impl SqliteStore {
             return Ok(summaries);
         }
         let rows = sqlx::query(
-            "SELECT relation_target, event_id, relation_type, event_type, sender, origin_server_ts, stream_ordering, state_group
+            "SELECT relation_target, event_id, relation_type, event_type, sender, origin_server_ts, stream_ordering, state_group, depth
              FROM events e WHERE relation_target IN (SELECT value FROM json_each(?))
                AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = e.relation_target AND root.room_id <> e.room_id)
                AND relation_type IS NOT NULL AND original_json IS NULL AND NOT rejected AND NOT soft_failed
@@ -168,6 +168,7 @@ impl SqliteStore {
                 origin_server_ts: row.try_get("origin_server_ts")?,
                 stream_ordering: row.try_get("stream_ordering")?,
                 state_group: row.try_get("state_group")?,
+                depth: row.try_get("depth")?,
             });
         }
         Ok(summaries)

@@ -19,8 +19,8 @@ links, edits, a topic, and two batches some time apart. Alice searches:
 - an edit is not found once its message is redacted;
 - `types` and `not_types` take `*` for any run of characters, and nothing else for a wildcard;
 - `highlights` has the words that were found, in the forms in which the results have them;
-- a room that somebody left is searched from their first join to the leave, by the history
-  visibility that held then, with the names of then; not a room that they forgot;
+- a room that somebody left is searched up to the leave, by the history visibility that held
+  then, with the names of then; not a room that they forgot;
 - an empty or blank search term with a filter finds everything the filter lets through (also
   messages without the word), newest first, with the count and pages of that set; without a
   filter it is a 400 M_INVALID_PARAM.
@@ -342,22 +342,24 @@ def left_rooms(hs, a, alice):
                                   ("kicked", "shared", lambda room: go("kick", room, a, user_id=dave)),
                                   ("banned", "shared", lambda room: go("ban", room, a, user_id=dave))):
         room = rooms[name] = new_room(hs, a, visibility)
-        say(hs, a, room, "zwaluw before")
+        before = say(hs, a, room, "zwaluw before")
         go("join", room)
         there[name] = [say(hs, a, room, "zwaluw there"), say(hs, d, room, "zwaluw of dave")]
+        # What was said before is shared with who joins, unless the room keeps it to its members of then.
+        there[name] += [before] if visibility != "joined" else []
         end(room)
         say(hs, a, room, "zwaluw after")
     rename("Alice of now")
     for name, room in rooms.items():
         ids, page = find(hs, d, "zwaluw", [room])
-        check(set(ids) == set(there[name]) and page["count"] == 2,
-              f"{name}: what was said while dave was there, count {page['count']}, {len(set(ids) - set(there[name]))} more")
+        check(set(ids) == set(there[name]) and page["count"] == len(there[name]),
+              f"{name}: what dave could read until he went, count {page['count']}, {len(set(ids) - set(there[name]))} more")
     ids, page = find(hs, d, "after", list(rooms.values()))
     check(ids == [] and page["count"] == 0 and page["highlights"] == [], f"nothing tells what was said later ({len(ids)}, count {page['count']})")
     ids, page = find(hs, d, "zwaluw", [rooms["left"]], event_context={"before_limit": 5, "after_limit": 5, "include_profile": True})
     bodies = {e["content"].get("body") for x in page["results"] for e in x["context"]["events_before"] + x["context"]["events_after"]}
     names = {x["context"]["profile_info"].get(alice, {}).get("displayname") for x in page["results"]}
-    check(ids and not bodies & {"zwaluw before", "zwaluw after"} and names == {"Alice of then"},
+    check(ids and "zwaluw before" in bodies and "zwaluw after" not in bodies and names == {"Alice of then"},
           f"the context is what dave could see, with the names of then ({sorted(filter(None, bodies))}, {names})")
 
     # A room that he is in goes with them, in pages.

@@ -285,7 +285,8 @@ impl Services {
             return Ok(current_id);
         }
         if event_type == "m.room.canonical_alias" {
-            self.validate_canonical_alias(room_id, &content).await?;
+            self.validate_canonical_alias(room_id, state_key, &content)
+                .await?;
         }
         let mut ev = LocalEvent::new(room_id.to_owned(), sender.to_owned(), event_type.to_owned())
             .state_key(state_key)
@@ -695,8 +696,6 @@ impl Services {
         room_id: &RoomId,
         user: &UserId,
     ) -> Result<StateAfterLeaving> {
-        /// How many of the user's memberships are looked back at.
-        const MOST_STEPS: usize = 50;
         let Some(member) = self.store.get_membership(room_id, user).await? else {
             return Ok(StateAfterLeaving::Current);
         };
@@ -709,20 +708,9 @@ impl Services {
         // Back to the end of the last time in which the state was theirs to read. A ban can
         // come long after that, and a leave can be that of an invitation.
         let mut next = self.store.get_event(&member.event_id).await?;
-        for _ in 0..MOST_STEPS {
+        for _ in 0..MOST_MEMBERSHIPS {
             let Some(end) = next else { break };
-            // A leave that this server noted itself, or that ended an invitation, is outside
-            // the timeline. It names the membership that it ended.
-            let before = self.store.state_group_before(end.event_id()).await?;
-            let last = match (before, end.pdu.prev_events().iter().next()) {
-                (Some(group), _) => self.member_event_in(group, user.as_str()).await?,
-                (None, Some(ended)) => self.store.get_event(ended).await?.filter(|e| {
-                    e.pdu.room_id() == room_id
-                        && e.pdu.event_type() == &TimelineEventType::RoomMember
-                        && e.pdu.state_key() == Some(user.as_str())
-                }),
-                (None, None) => None,
-            };
+            let (before, last) = self.member_event_before(&end, user).await?;
             let Some(last) = last else { break };
             let readable = match membership_of(&last).as_str() {
                 "join" => true,
@@ -755,7 +743,50 @@ impl Services {
             },
         )
     }
+
+    /// The state before `end`, a member event of `user`, and the member event of theirs that was
+    /// in force until then.
+    async fn member_event_before(
+        &self,
+        end: &StoredEvent,
+        user: &UserId,
+    ) -> Result<(Option<asaroton_store::StateGroupId>, Option<StoredEvent>)> {
+        let before = self.store.state_group_before(end.event_id()).await?;
+        if let Some(group) = before {
+            let last = self.member_event_in(group, user.as_str()).await?;
+            return Ok((before, last));
+        }
+        // A leave that this server noted itself, or that ended an invitation, is outside the
+        // timeline, and so is one that came with the state after a gap. It names the membership
+        // that it ended, as the event before it or as one that allows it.
+        let named: Vec<_> = (end.pdu.prev_events().iter().take(1))
+            .chain(end.pdu.auth_events())
+            .cloned()
+            .collect();
+        let last = self.store.get_events(&named).await?.into_iter().find(|e| {
+            e.pdu.room_id() == end.pdu.room_id()
+                && e.pdu.event_type() == &TimelineEventType::RoomMember
+                && e.pdu.state_key() == Some(user.as_str())
+        });
+        Ok((None, last))
+    }
+
+    /// The last join of somebody who is not in the room now, if they ever were.
+    async fn last_join(&self, member: &asaroton_store::Membership) -> Result<Option<Place>> {
+        let mut event = self.store.get_event(&member.event_id).await?;
+        for _ in 0..MOST_MEMBERSHIPS {
+            let Some(ev) = event else { break };
+            if membership_of(&ev) == "join" {
+                return Ok(Some(Place::of(&ev)));
+            }
+            (_, event) = self.member_event_before(&ev, &member.user_id).await?;
+        }
+        Ok(None)
+    }
 }
+
+/// How many memberships of somebody in a room are looked back at.
+const MOST_MEMBERSHIPS: usize = 50;
 
 /// Which state of a room somebody may read, going by their membership in it.
 enum StateAfterLeaving {
@@ -794,30 +825,62 @@ fn is_content_error(message: &str) -> bool {
         || m.contains("must be")
 }
 
+/// The aliases that the content of an `m.room.canonical_alias` event names.
+pub(super) fn named_aliases(content: &Value) -> Result<Vec<&str>> {
+    let mut aliases: Vec<&str> = Vec::new();
+    if let Some(a) = content.get("alias") {
+        match a {
+            Value::Null => {}
+            Value::String(s) if s.is_empty() => {}
+            Value::String(s) => aliases.push(s),
+            _ => return Err(Error::bad_json("`alias` must be a string.")),
+        }
+    }
+    if let Some(alt) = content.get("alt_aliases") {
+        let Some(list) = alt.as_array() else {
+            return Err(Error::bad_json("`alt_aliases` must be an array."));
+        };
+        for a in list {
+            match a.as_str() {
+                Some(s) => aliases.push(s),
+                None => return Err(Error::bad_json("`alt_aliases` entries must be strings.")),
+            }
+        }
+    }
+    Ok(aliases)
+}
+
+pub(super) fn bad_alias(alias: &str) -> Error {
+    Error::matrix(
+        ruma::api::error::ErrorKind::BadAlias,
+        http::StatusCode::BAD_REQUEST,
+        format!("Room alias {alias} does not point to this room."),
+    )
+}
+
 impl Services {
-    /// `m.room.canonical_alias`: every alias named must be well-formed and point at this room.
-    async fn validate_canonical_alias(&self, room_id: &RoomId, content: &Value) -> Result<()> {
-        let mut aliases: Vec<&str> = Vec::new();
-        if let Some(a) = content.get("alias") {
-            match a {
-                Value::Null => {}
-                Value::String(s) if s.is_empty() => {}
-                Value::String(s) => aliases.push(s),
-                _ => return Err(Error::bad_json("`alias` must be a string.")),
-            }
+    /// `m.room.canonical_alias`: every alias named must be well-formed and point at this room,
+    /// except those that the event has now (the specification leaves these out): one on a server
+    /// that is gone would keep the others from being changed.
+    async fn validate_canonical_alias(
+        &self,
+        room_id: &RoomId,
+        state_key: &str,
+        content: &Value,
+    ) -> Result<()> {
+        let aliases = named_aliases(content)?;
+        if aliases.is_empty() {
+            return Ok(());
         }
-        if let Some(alt) = content.get("alt_aliases") {
-            let Some(list) = alt.as_array() else {
-                return Err(Error::bad_json("`alt_aliases` must be an array."));
-            };
-            for a in list {
-                match a.as_str() {
-                    Some(s) => aliases.push(s),
-                    None => return Err(Error::bad_json("`alt_aliases` entries must be strings.")),
-                }
-            }
-        }
-        for a in aliases {
+        let current = self
+            .state_content(room_id, &StateEventType::RoomCanonicalAlias, state_key)
+            .await?
+            .unwrap_or_default();
+        let is_there = |alias: &str| {
+            let alternatives = current["alt_aliases"].as_array().into_iter().flatten();
+            alternatives.chain([&current["alias"]]).any(|a| a == alias)
+        };
+        for a in aliases.into_iter().filter(|a| !is_there(a)) {
             let alias = ruma::OwnedRoomAliasId::try_from(a)
                 .map_err(|_| Error::invalid_param(format!("Invalid room alias: {a}")))?;
             let target = if alias.server_name() == self.config.server_name {
@@ -830,11 +893,7 @@ impl Services {
                     .map(|(r, _)| r)
             };
             if target.as_deref() != Some(room_id) {
-                return Err(Error::matrix(
-                    ruma::api::error::ErrorKind::BadAlias,
-                    http::StatusCode::BAD_REQUEST,
-                    format!("Room alias {a} does not point to this room."),
-                ));
+                return Err(bad_alias(a));
             }
         }
         Ok(())
@@ -918,6 +977,38 @@ pub(crate) struct RoomSight {
     pub(crate) joined_at: Option<i64>,
     /// Whether they are joined and members see all of the room's history.
     pub(crate) sees_all: bool,
+    /// The last join of who is not in the room now.
+    last_join: Option<Place>,
+}
+
+impl RoomSight {
+    /// Whether the user is in the room, or was at some time after this: then what was shared with
+    /// the members is theirs to read, also after they left.
+    pub(crate) fn joined_after(&self, place: Place) -> bool {
+        self.joined_at.is_some() || self.last_join.is_some_and(|join| place.is_before(join))
+    }
+}
+
+/// Where an event stands in its room.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Place {
+    pub(crate) stream_ordering: asaroton_store::StreamOrdering,
+    pub(crate) depth: i64,
+}
+
+impl Place {
+    fn of(ev: &StoredEvent) -> Self {
+        Self {
+            stream_ordering: ev.stream_ordering,
+            depth: ev.pdu.depth().into(),
+        }
+    }
+
+    /// Whether this came before the other by both. What fills a gap later has a position before
+    /// everything, and one that comes late from another server can have any depth.
+    fn is_before(self, other: Self) -> bool {
+        self.stream_ordering < other.stream_ordering && self.depth < other.depth
+    }
 }
 
 impl Services {
@@ -1042,15 +1133,19 @@ impl Services {
         if let Some(known) = sight.rooms.get(room_id) {
             return Ok(*known);
         }
-        let joined_at = (self.store.get_membership(room_id, user).await?)
-            .filter(|m| m.membership == MembershipState::Join)
-            .map(|m| m.stream_ordering);
+        let member = self.store.get_membership(room_id, user).await?;
+        let (joined_at, last_join) = match member {
+            Some(m) if m.membership == MembershipState::Join => (Some(m.stream_ordering), None),
+            Some(m) => (None, self.last_join(&m).await?),
+            None => (None, None),
+        };
         let room_id = [room_id.to_owned()];
         let sees_all =
             joined_at.is_some() && self.store.rooms_once_closed(&room_id).await?.is_empty();
         let room = RoomSight {
             joined_at,
             sees_all,
+            last_join,
         };
         let [room_id] = room_id;
         sight.rooms.insert(room_id, room);
@@ -1058,11 +1153,12 @@ impl Services {
     }
 
     /// Whether the history visibility that held in this state of a room lets `user` see what
-    /// was sent then. `joined`: whether they are in the room now.
+    /// was sent then. `joined_after`: whether they are in the room now or were after that
+    /// ([`RoomSight::joined_after`]).
     pub(crate) async fn state_in_sight(
         &self,
         group: asaroton_store::StateGroupId,
-        joined: bool,
+        joined_after: bool,
         user: &UserId,
         sight: &mut Sight,
     ) -> Result<bool> {
@@ -1076,7 +1172,7 @@ impl Services {
         };
         Ok(match ctx.history_visibility.as_str() {
             "world_readable" => true,
-            "shared" => joined || ctx.membership == Some(MembershipState::Join),
+            "shared" => joined_after || ctx.membership == Some(MembershipState::Join),
             "invited" => matches!(
                 ctx.membership,
                 Some(MembershipState::Join | MembershipState::Invite)
@@ -1102,17 +1198,21 @@ impl Services {
         // hand: what lies between them, or was left out by the client's filter, can have changed
         // the visibility.
         let room = self.room_in_sight(ev.pdu.room_id(), user, sight).await?;
-        let joined = room.joined_at.is_some();
         if room.sees_all && !ev.outlier {
             return Ok(true);
         }
         // A member sees the room's sticky events (MSC4354) while they are sticky, whatever
         // the history visibility.
-        if joined && super::relations::sticky_left(ev, asaroton_store::now_ts()).is_some() {
+        if room.joined_at.is_some()
+            && super::relations::sticky_left(ev, asaroton_store::now_ts()).is_some()
+        {
             return Ok(true);
         }
         match self.state_group_for_visibility(ev).await? {
-            Some(group) => self.state_in_sight(group, joined, user, sight).await,
+            Some(group) => {
+                let joined_after = room.joined_after(Place::of(ev));
+                self.state_in_sight(group, joined_after, user, sight).await
+            }
             None => Ok(false),
         }
     }
@@ -1365,17 +1465,21 @@ impl Services {
         let latest = self
             .store
             .room_events_in_range(room_id, bound + 1, None, Direction::Backwards, 1)
-            .await?;
+            .await?
+            .into_iter()
+            .next();
         // Who was in the room at a moment that the user does not see is not for them either. It
         // is the state then that counts, not the event: they always see their own invitation.
-        let mut group = latest.into_iter().next().and_then(|ev| ev.state_group);
+        let place = latest.as_ref().map(Place::of);
+        let mut group = latest.and_then(|ev| ev.state_group);
         let mut sight = Sight::default();
         let room = self.room_in_sight(room_id, user, &mut sight).await?;
         let shown = match group {
             Some(_) if room.sees_all => true,
             Some(group) => {
-                let joined = room.joined_at.is_some();
-                self.state_in_sight(group, joined, user, &mut sight).await?
+                let joined_after = place.is_some_and(|place| room.joined_after(place));
+                self.state_in_sight(group, joined_after, user, &mut sight)
+                    .await?
             }
             // Nothing from before is here, as after joining a room of another server.
             None => false,
@@ -1415,4 +1519,27 @@ pub(crate) fn sent_by_ignored(
     ignored: &std::collections::HashSet<ruma::OwnedUserId>,
 ) -> bool {
     !ev.pdu.is_state() && ignored.contains(ev.pdu.sender())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Place;
+
+    #[test]
+    fn what_comes_in_late_was_not_before_a_join() {
+        let place = |stream_ordering, depth| Place {
+            stream_ordering,
+            depth,
+        };
+        let join = place(10, 10);
+        for (event, before, what) in [
+            (place(9, 9), true, "sent before it"),
+            (place(-4, 3), true, "read back from before it"),
+            (place(-4, 101), false, "from a gap after it"),
+            (place(13, 5), false, "late from another server"),
+            (join, false, "itself"),
+        ] {
+            assert_eq!(event.is_before(join), before, "{what}");
+        }
+    }
 }

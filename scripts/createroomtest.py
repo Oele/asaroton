@@ -19,7 +19,8 @@ A sync from scratch at such a moment waits for the room, two seconds at most, an
 earlier one had shown: what happened in other rooms after the new one was begun is in it as well.
 
 A room exists whole or not at all. A `createRoom` that fails halfway takes away what it
-wrote, and one whose client hangs up halfway goes on to the end.
+wrote, and one whose client hangs up halfway goes on to the end. An invitation among its
+`initial_state` is one like those in `invite`, and an address there has to be that of the room.
 
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
@@ -28,7 +29,7 @@ Usage: scripts/createroomtest.py [--keep]
 import json, socket, threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from fedlab import check, query, run_lab, wait_for
+from fedlab import SERVER_NAME, check, query, run_lab, wait_for
 
 AT_ONCE = 8
 ROUNDS = 5
@@ -55,6 +56,14 @@ def login(hs, user):
 
 def encrypted(n, **extra):
     return {"preset": "private_chat", "name": f"Room {n}", "topic": "Whole or not at all", "initial_state": [ENCRYPTION], **extra}
+
+
+def member(user, membership):
+    return {"type": "m.room.member", "state_key": user, "content": {"membership": membership}}
+
+
+def address(alias):
+    return {"type": "m.room.canonical_alias", "state_key": "", "content": {"alias": alias}}
 
 
 def simultaneous_rooms(hs):
@@ -266,25 +275,55 @@ def failed_creation(hs):
     invited = hs.req("GET", f"/_matrix/client/v3/rooms/{urllib.parse.quote(r['room_id'])}/members?membership=invite", None, creator)[1]
     check(len(invited.get("chunk", [])) == 1, "and its invitation went out")
 
-    print("-- a room that fails halfway and already has somebody else in it")
-    # `initial_state` may hold a membership event. The person it invites has seen the
-    # invitation by the time a later event fails, so this room is not taken away.
+    print("-- a room that fails halfway and would have had somebody else in it")
+    # Invitations go out when the room is whole, also one among the `initial_state`.
     _, creator = hs.register("careless")
     guest_id, guest = hs.register("guest")
-    # Room version 11 again: the creator invites the guest, then gives away all power, and
-    # the topic after that is not theirs to set any more.
+    banned_id, banned = hs.register("banned")
+    # Room version 11 again: the creator bans somebody, then gives away all power, and the topic
+    # after that is not theirs to set any more.
     st, r = create(hs, creator, {"preset": "private_chat", "room_version": "11", "initial_state": [
-        {"type": "m.room.member", "state_key": guest_id, "content": {"membership": "invite"}},
+        member(guest_id, "invite"), member(banned_id, "ban"),
         {"type": "m.room.power_levels", "state_key": "", "content": {"users": {}}},
         {"type": "m.room.topic", "state_key": "", "content": {"topic": "too late"}}]})
-    check(st != 200, f"a room that fails after an invitation went out is turned down ({st} {r.get('errcode')})")
-    st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, guest)
-    invited_to = list(r.get("rooms", {}).get("invite", {}))
+    check(st != 200, f"a room that fails after a ban is turned down ({st} {r.get('errcode')})")
+    left = [hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, token)[1].get("rooms", {}) for token in (guest, banned)]
     st, joined = hs.req("GET", "/_matrix/client/v3/joined_rooms", None, creator)
-    check(len(invited_to) == 1 and joined.get("joined_rooms") == invited_to,
-          f"the invitation that went out still leads to a room ({len(invited_to)} invitation, creator in {len(joined.get('joined_rooms', []))} room)")
-    st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{urllib.parse.quote(invited_to[0])}/leave", {}, guest) if invited_to else (0, {})
-    check(st == 200, f"which the guest can turn down ({st})")
+    check(not any(any(rooms.values()) for rooms in left) and joined.get("joined_rooms") == [],
+          f"nobody was invited to it, and nothing of it is left ({left}, {joined.get('joined_rooms')})")
+
+    print("-- invitations and addresses among the initial state")
+    st, r = create(hs, creator, {"preset": "private_chat", "initial_state": [member(guest_id, "invite"), member(banned_id, "ban")]})
+    room = r.get("room_id")
+    invited = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, guest)[1].get("rooms", {}).get("invite", {})
+    members = hs.req("GET", f"/_matrix/client/v3/rooms/{urllib.parse.quote(room or '')}/members", None, creator)[1].get("chunk", [])
+    members = {e["state_key"]: e["content"]["membership"] for e in members}
+    check(st == 200 and list(invited) == [room] and members.get(guest_id) == "invite" and members.get(banned_id) == "ban",
+          f"who is invited there is invited, and who is banned is banned ({st}, {members})")
+    taken, own = f"#taken:{SERVER_NAME}", f"#own:{SERVER_NAME}"
+    st, r = hs.req("PUT", f"/_matrix/client/v3/directory/room/{urllib.parse.quote(taken)}", {"room_id": room}, creator)
+    assert st == 200, r
+    for what, state, expected in (
+            ("somebody who does not exist", member(f"@nobody:{SERVER_NAME}", "invite"), 404),
+            ("what is no user", member("guest", "invite"), 400),
+            ("an address that leads to another room", address(taken), 400),
+            ("an address that leads nowhere", address("#nowhere:elsewhere.test"), 400),
+            ("no address in the right form", {"type": "m.room.canonical_alias", "content": {"alt_aliases": [1]}}, 400)):
+        before = hs.req("GET", "/_matrix/client/v3/joined_rooms", None, creator)[1]["joined_rooms"]
+        st, r = create(hs, creator, {"preset": "private_chat", "initial_state": [state]})
+        after = hs.req("GET", "/_matrix/client/v3/joined_rooms", None, creator)[1]["joined_rooms"]
+        check(st == expected and after == before, f"no room is made with {what} ({st} {r.get('errcode')})")
+    for state in ({"type": "m.room.canonical_alias", "content": {"alias": None, "alt_aliases": []}}, address(own)):
+        st, r = create(hs, creator, {"preset": "public_chat", "room_alias_name": "own", "initial_state": [state]})
+        check(st == 200, f"with its own address, or with none, there is a room ({st} {r.get('errcode')})")
+        hs.req("DELETE", f"/_matrix/client/v3/directory/room/{urllib.parse.quote(own)}", None, creator)
+    many = [{"type": "org.example.state", "state_key": str(n), "content": {}} for n in range(501)]
+    started = time.monotonic()
+    st, r = create(hs, creator, {"preset": "private_chat", "initial_state": many[:500]})
+    took = time.monotonic() - started
+    check(st == 200, f"five hundred events are taken ({st} {r.get('errcode')}, {took:.1f} s)")
+    st, r = create(hs, creator, {"preset": "private_chat", "initial_state": many})
+    check(st == 400, f"more are too many ({st} {r.get('errcode')})")
 
     print("-- a create event among the initial state")
     _, creator = hs.register("twice")

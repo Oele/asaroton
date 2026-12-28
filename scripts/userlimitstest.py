@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """What a user sends and whom they invite is counted per user, whatever the access token.
 
-On a throwaway server that lets a user send four messages and invite five people at once:
+On a throwaway server that lets a user send four messages, invite five people and join two rooms at
+once:
 
   * alice's fifth message is too many, also after a refresh of her token and on another device,
     while bob still sends his;
@@ -10,6 +11,9 @@ On a throwaway server that lets a user send four messages and invite five people
     invitations is;
   * a room with six people at once is refused as such, before it is made; naming somebody twice, or
     oneself, does not count;
+  * people invited in the `initial_state` of a room are counted with those, and so is an invitation
+    that is sent as a state event, now or with a delay;
+  * a knock counts as a join;
   * an account that an administrator freed is not counted.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
@@ -30,7 +34,7 @@ def run(hs, peers):
     query(f"UPDATE {base('users')} SET is_admin = true WHERE user_id = '{root}'")
     guests = [hs.register(f"guest{n}")[0] for n in range(6)]
     users = {}
-    for name in ("alice", "carol"):
+    for name in ("alice", "carol", "erin", "frank", "grace"):
         user, token = hs.register(name)
         _, r = hs.req("POST", API + "/createRoom", {}, token)
         users[name] = user, token, r["room_id"]
@@ -38,7 +42,8 @@ def run(hs, peers):
     bobs = r["room_id"]
     hs.stop()
     hs.start(rate_limits="enabled = true\n[rate_limiting.messages]\nper_second = 0.01\nburst = 4\n"
-                         "[rate_limiting.invites]\nper_second = 0.01\nburst = 5")
+                         "[rate_limiting.invites]\nper_second = 0.01\nburst = 5\n"
+                         "[rate_limiting.joins]\nper_second = 0.01\nburst = 2")
     alice, _, room = users["alice"]
     count = 0
 
@@ -97,6 +102,37 @@ def run(hs, peers):
     assert st == 200, r
     st, r = create(c, *guests)
     check(st == 200, f"an account that an administrator freed invites six ({st}, {r})")
+
+    def as_state(user):
+        return {"type": "m.room.member", "state_key": user, "content": {"membership": "invite"}}
+
+    _, e, hers = users["erin"]
+    before = rooms(e)
+    st, r = hs.req("POST", API + "/createRoom", {"invite": guests[:3], "initial_state": [as_state(user) for user in guests[3:]]}, e)
+    check(st == 400 and rooms(e) == before, f"six people, of whom three in the state of a new room, are refused as well ({st}, {r})")
+    st, r = hs.req("POST", API + "/createRoom", {"invite": guests[:1], "initial_state": [as_state(user) for user in guests[1:3]]}, e)
+    invited = query(f"SELECT count(*) FROM room_memberships WHERE room_id = '{r.get('room_id')}' AND membership = 'invite'")
+    check(st == 200 and invited == [["3"]], f"three that way are invited ({st}, {invited})")
+    got = [hs.req("PUT", f"{API}/rooms/{q(hers)}/state/m.room.member/{q(user)}", {"membership": "invite"}, e)[0] for user in guests[:3]]
+    check(got == [200, 200, 429], f"after them two more as state events, and no third ({got})")
+    st = send(e, hers)
+    check(st == 200, f"her message is sent ({st})")
+
+    _, f, his = users["frank"]
+    st, _ = create(f, *guests[:5])
+    assert st == 200, st
+    delayed = "org.matrix.msc4140"
+    got = [hs.req("PUT", f"{API}/rooms/{q(his)}/state/m.room.member/{q(guests[0])}?{delayed}.delay=100", {"membership": "invite"}, f)[0],
+           hs.req("PUT", f"/_matrix/client/unstable/{delayed}/rooms/{q(his)}/delayed_event/m.room.member/d1",
+                  {"delay_ms": 100, "state_key": guests[0], "content": {"membership": "invite"}}, f)[0]]
+    check(got == [429, 429], f"after five invitations there is none with a delay either ({got})")
+    st, r = hs.req("PUT", f"/_matrix/client/unstable/{delayed}/rooms/{q(his)}/delayed_event/m.room.topic/d2",
+                   {"delay_ms": 100, "state_key": "", "content": {"topic": "later"}}, f)
+    check(st == 200, f"another state event is scheduled ({st}, {r})")
+
+    _, g, _ = users["grace"]
+    got = [hs.req("POST", f"{API}/knock/{q(room)}", {}, g)[0] for _ in range(3)] + [hs.req("POST", f"{API}/join/{q(room)}", {}, g)[0]]
+    check(got == [403, 403, 429, 429], f"Grace knocks twice, and then neither knocks nor joins ({got})")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,10 @@ use std::collections::HashSet;
 
 use asaroton_core::Pdu;
 use asaroton_store::{Direction, RelationRow, StoredEvent, ThreadSummary};
-use ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
+use ruma::{CanonicalJsonObject, EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
 use serde_json::{Value, json};
 
-use super::timeline::{Sight, StreamToken};
+use super::timeline::{Place, Sight, StreamToken};
 use crate::{
     Error, Result, Services,
     erasure::{ErasureCheck, Moment, Viewer},
@@ -79,15 +79,25 @@ fn annotation(pdu: &Pdu) -> Option<(&EventId, &str)> {
     if pdu.is_state() {
         return None;
     }
+    let target = relation_of_type(pdu, "m.annotation")?;
+    Some((target, relation(pdu)?.get("key")?.as_str()?))
+}
+
+fn relation(pdu: &Pdu) -> Option<&CanonicalJsonObject> {
     let content = pdu.raw().get("content")?.as_object()?;
-    let relation = content.get("m.relates_to")?.as_object()?;
+    content.get("m.relates_to")?.as_object()
+}
+
+/// The event that this one relates to, if it does so in this way.
+fn relation_of_type<'a>(pdu: &'a Pdu, rel_type: &str) -> Option<&'a EventId> {
+    let relation = relation(pdu)?;
     let text = |field: &str| relation.get(field)?.as_str();
     // The store cannot look for a NUL character, and has no relation to an ID with one.
     let target = text("event_id").filter(|id| !id.contains('\0'))?;
-    if text("rel_type")? != "m.annotation" {
+    if text("rel_type")? != rel_type {
         return None;
     }
-    Some((<&EventId>::try_from(target).ok()?, text("key")?))
+    <&EventId>::try_from(target).ok()
 }
 
 impl Services {
@@ -107,6 +117,27 @@ impl Services {
                 ruma::api::error::ErrorKind::DuplicateAnnotation,
                 http::StatusCode::BAD_REQUEST,
                 "You have already annotated this event with this key.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses an event of one of our users in a thread on an event that is itself the child of
+    /// another. A plain reply is not: it has no `rel_type`.
+    pub(super) async fn refuse_nested_thread(&self, pdu: &Pdu) -> Result<()> {
+        let Some(root) = relation_of_type(pdu, "m.thread") else {
+            return Ok(());
+        };
+        let root = self.store.get_event(root).await?;
+        let nested = root.is_some_and(|root| {
+            root.pdu.room_id() == pdu.room_id()
+                && relation(&root.pdu).is_some_and(|its| its.contains_key("rel_type"))
+        });
+        if nested {
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::Unknown,
+                http::StatusCode::BAD_REQUEST,
+                "A thread cannot start from an event that relates to another.",
             ));
         }
         Ok(())
@@ -338,8 +369,12 @@ impl Services {
                 _ if since_joined => true,
                 Some(group) if looked_up < MOST_STATES || sight.knows(group) => {
                     looked_up += usize::from(!sight.knows(group));
-                    let joined = room.joined_at.is_some();
-                    self.state_in_sight(group, joined, user, sight).await?
+                    let joined_after = room.joined_after(Place {
+                        stream_ordering: row.stream_ordering,
+                        depth: row.depth,
+                    });
+                    self.state_in_sight(group, joined_after, user, sight)
+                        .await?
                 }
                 _ => false,
             };

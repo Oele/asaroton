@@ -5767,6 +5767,10 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(first.get(&room), Some(&bob_join));
+    // Only who is out of a room forgets it.
+    store.set_forgotten(&room, bob, true).await.unwrap();
+    let there = store.get_membership(&room, bob).await.unwrap();
+    assert!(!there.unwrap().forgotten);
 
     // An invite counts too, for the user and for their server.
     let invite = d
@@ -5788,6 +5792,13 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(first.get(&room), Some(&invited_at));
+    // But only a join makes it a room that the user was joined to.
+    for (user, joined) in [(bob, true), (carol, false)] {
+        let rooms = [room.clone(), elsewhere.clone()];
+        let once = store.rooms_once_joined(user, &rooms).await.unwrap();
+        assert_eq!(once.contains(&room), joined, "{user}");
+        assert_eq!(once.len(), usize::from(joined), "{user}");
+    }
     // A server whose name ends another's ("ther.org") is not that server.
     for (name, want) in [
         ("other.org", Some(invited_at)),

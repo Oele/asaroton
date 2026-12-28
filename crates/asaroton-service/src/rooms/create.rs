@@ -19,6 +19,7 @@ use crate::{
     rooms::{
         making::InTheMaking,
         pipeline::{LocalEvent, RoomContext},
+        timeline::{bad_alias, named_aliases},
     },
 };
 
@@ -176,6 +177,17 @@ impl Services {
             return Err(Error::bad_json(
                 "initial_state cannot contain m.room.create.",
             ));
+        }
+
+        // No address leads to the room yet but the one that it is made with.
+        for (ty, _, content) in &req.initial_state {
+            if ty == "m.room.canonical_alias" {
+                let own = alias.as_ref().map(|alias| alias.as_str());
+                let named = named_aliases(content)?;
+                if let Some(other) = named.into_iter().find(|named| Some(*named) != own) {
+                    return Err(bad_alias(other));
+                }
+            }
         }
 
         // No room is made for an invitation that is known to fail, nor kept waiting by an
@@ -592,17 +604,20 @@ impl Services {
         Ok((room_id, making))
     }
 
-    /// Takes away what was written of a room that could not be created in full, as long as
-    /// its creator is the only one the room exists for. The creator has not been shown any
-    /// of it: it is kept out of their syncs until it is whole. But `initial_state` may hold a
-    /// membership event for somebody else, and that person has then seen an invitation. A
-    /// room that vanished from under it would leave them with an invitation they can neither
-    /// take nor turn down, so such a room stays, unfinished as it is. (An application
-    /// service that follows the creator may have been sent the room's first events either
-    /// way.)
+    /// Takes away what was written of a room that could not be created in full. Nobody has
+    /// been shown any of it: it is kept out of the creator's syncs until it is whole, and
+    /// invitations go out only then. (An application service that follows the creator may
+    /// have been sent the room's first events.) Should somebody else be in it or invited all
+    /// the same, the room stays, unfinished as it is: one that vanished from under an
+    /// invitation could neither be joined nor turned down. A ban in `initial_state` is
+    /// nobody's room.
     async fn discard_unfinished_room(&self, room_id: &ruma::RoomId, creator: &UserId) {
+        use ruma::events::room::member::MembershipState::{Ban, Leave};
+        let is_nothing_to = |m: &asaroton_store::Membership| {
+            m.user_id == *creator || matches!(m.membership, Ban | Leave)
+        };
         match self.store.members(room_id, None).await {
-            Ok(members) if members.iter().all(|m| m.user_id == *creator) => {}
+            Ok(members) if members.iter().all(is_nothing_to) => {}
             Ok(_) => {
                 tracing::debug!(%room_id, "a room whose creation failed is kept: it has other members");
                 return;
@@ -702,6 +717,13 @@ fn default_power_levels(
 pub fn initial_state_from_raw(
     raw: &[Raw<ruma::events::AnyInitialStateEvent>],
 ) -> Result<Vec<(String, String, Value)>> {
+    /// Each entry is an event that is written while the client waits.
+    const MOST: usize = 500;
+    if raw.len() > MOST {
+        return Err(Error::invalid_param(format!(
+            "initial_state can hold at most {MOST} events. Send the others when the room is there."
+        )));
+    }
     let mut out = Vec::with_capacity(raw.len());
     for r in raw {
         let v: Value = serde_json::from_str(r.json().get())?;
@@ -714,6 +736,21 @@ pub fn initial_state_from_raw(
         out.push((ty.to_owned(), key.to_owned(), content));
     }
     Ok(out)
+}
+
+/// Takes the invitations out of `initial_state`. Who is invited there is invited like those in
+/// `invite`: by the same rules, and when the room is whole.
+pub fn invitations_among(
+    initial_state: &mut Vec<(String, String, Value)>,
+) -> Result<Vec<OwnedUserId>> {
+    initial_state
+        .extract_if(.., |(ty, _, content)| {
+            ty == "m.room.member" && content["membership"] == "invite"
+        })
+        .map(|(_, user, _)| {
+            OwnedUserId::try_from(user).map_err(|e| Error::invalid_param(e.to_string()))
+        })
+        .collect()
 }
 
 /// `(type, state_key)` helper used by callers building state lookups.

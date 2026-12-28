@@ -137,6 +137,10 @@ async fn populate(store: &MySqlStore, f: &Fixture) {
             .forgotten
     );
     store.set_forgotten(&f.lower, &f.bob, true).await.unwrap();
+    // Only who is out of a room forgets it.
+    store.set_forgotten(&f.lower, &f.other, true).await.unwrap();
+    let there = store.get_membership(&f.lower, &f.other).await.unwrap();
+    assert!(!there.unwrap().forgotten);
     store
         .set_forgotten(room_id!("!absent:example.org"), &f.other, true)
         .await
@@ -228,6 +232,13 @@ async fn check_visibility(store: &MySqlStore, f: &Fixture) {
         .unwrap();
     assert_eq!(first[&f.upper], 4);
     assert_eq!(first[&f.lower], 7);
+    // An invitation, a rejected join and a "JOIN" make nobody one who was joined.
+    let outsider = user_id!("@outsider:elsewhere.test");
+    for (user, joined) in [(&*f.bob, 2), (&*f.other, 2), (outsider, 0)] {
+        let once = store.rooms_once_joined(user, &rooms).await.unwrap();
+        assert_eq!(once.len(), joined, "{user}");
+        assert!(!once.contains(absent));
+    }
     assert_eq!(
         store
             .first_server_member_position(&f.upper, f.other.server_name())

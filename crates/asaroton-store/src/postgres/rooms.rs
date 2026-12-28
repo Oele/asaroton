@@ -1096,6 +1096,27 @@ impl RoomStore for PostgresStore {
         Ok(out)
     }
 
+    async fn rooms_once_joined(
+        &self,
+        user_id: &UserId,
+        room_ids: &[OwnedRoomId],
+    ) -> Result<std::collections::HashSet<OwnedRoomId>> {
+        let rooms: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT e.room_id FROM events e
+             WHERE e.room_id = ANY($1) AND e.event_type = 'm.room.member' AND e.state_key = $2
+               AND NOT e.rejected AND NOT e.soft_failed
+               AND replace(e.json, '\\u0000', '\\ufffd')::jsonb -> 'content' ->> 'membership' = 'join'",
+        )
+        .bind(super::strings(room_ids))
+        .bind(user_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let room = |id: String| {
+            OwnedRoomId::try_from(id).map_err(|e| Error::Corrupt(format!("events.room_id: {e}")))
+        };
+        rooms.into_iter().map(room).collect()
+    }
+
     async fn first_server_member_position(
         &self,
         room_id: &RoomId,
@@ -1152,7 +1173,8 @@ impl RoomStore for PostgresStore {
         forgotten: bool,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE room_memberships SET forgotten = $3 WHERE room_id = $1 AND user_id = $2",
+            "UPDATE room_memberships SET forgotten = $3
+             WHERE room_id = $1 AND user_id = $2 AND membership IN ('leave', 'ban')",
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())

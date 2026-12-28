@@ -18,6 +18,10 @@
   * `/register` with `inhibit_login` answers with the user ID and does not mention a device;
   * `createRoom` that invites somebody by e-mail address, which Asaroton cannot do, is refused
     as `/invite` is, and makes no room;
+  * a room is reported by anybody who came across it, an event only by a member of its room;
+  * `/members` with a membership to pick and one to leave out gives whoever passes one of the two;
+  * a thread does not start from an event that belongs to another; from a plain reply it does;
+  * a room that an administrator closed takes no knocks, here or on another server;
   * the first device update after the ones that a join sent names one of them as the one before.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
@@ -33,6 +37,7 @@ from urllib.parse import quote
 from nacl.signing import SigningKey
 
 from fedlab import b64, check, run_lab, wait_for
+from roomadminfedtest import admin
 
 API, FED = "/_matrix/client/v3", "/_matrix/federation"
 
@@ -194,6 +199,66 @@ def scenario(hs, peers):
         check((st, r.get("errcode")) == (403, "M_THREEPID_DENIED"), f"{what}: {st} {r.get('errcode')}")
     check(ok("GET", "/joined_rooms") == before, "and no room was made")
     ok("POST", "/createRoom", {"name": "For one", "invite_3pid": []})
+
+    print("-- reports")
+    club = ok("POST", "/createRoom", {"name": "Club"})["room_id"]
+    said = say(club, a, "something bad")
+    report = lambda path, token: hs.req("POST", f"{API}/rooms/{path}/report" if "/" not in path else f"{API}/rooms/{path}", {"reason": "bad"}, token)
+    st, _ = report(q(club), c)
+    check(st == 200, f"a room by somebody who is not in it ({st})")
+    st, r = report(q("!nowhere:" + remote.name), c)
+    check((st, r.get("errcode")) == (404, "M_NOT_FOUND"), f"but not one that is not known here ({st} {r.get('errcode')})")
+    event = f"{q(club)}/report/{q(said)}"
+    got = [report(event, c)[0]]
+    ok("POST", f"/rooms/{q(club)}/invite", {"user_id": cat})
+    got.append(report(event, c)[0])
+    ok("POST", f"/join/{q(club)}", {}, c)
+    got.append(report(event, c)[0])
+    ok("POST", f"/rooms/{q(club)}/leave", {}, c)
+    got.append(report(event, c)[0])
+    check(got == [404, 404, 200, 404], f"an event by a member, and not before or after that ({got})")
+    st, _ = report(q(club), c)
+    check(st == 200, f"the room also after leaving it ({st})")
+
+    print("-- the two filters of /members")
+    ok("POST", f"/rooms/{q(club)}/invite", {"user_id": ben})
+    for filters, expected in (("membership=join", {ann}), ("not_membership=join", {ben, cat}), ("membership=join&not_membership=leave", {ann, ben}),
+                              ("membership=invite&not_membership=invite", {ann, ben, cat}), ("", {ann, ben, cat})):
+        found = {e["state_key"] for e in ok("GET", f"/rooms/{q(club)}/members?{filters}")["chunk"]}
+        check(found == expected, f"{filters or 'neither'}: {sorted(found)}")
+
+    print("-- where a thread starts")
+
+    def relate(relation, body="an answer"):
+        st, r = hs.req("PUT", f"{API}/rooms/{q(club)}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": body, "m.relates_to": relation}, a)
+        return st, r.get("errcode"), r.get("event_id")
+
+    thread = lambda root: {"rel_type": "m.thread", "event_id": root}
+    replied, edited, first = relate({"m.in_reply_to": {"event_id": said}}), relate({"rel_type": "m.replace", "event_id": said}), relate(thread(said))
+    check((replied[0], edited[0], first[0]) == (200, 200, 200), "from a message")
+    got = relate(thread(replied[2]))
+    check(got[0] == 200, f"from a reply to one ({got[:2]})")
+    for what, root in (("an edit", edited[2]), ("a message in a thread", first[2])):
+        got = relate(thread(root))
+        check(got[:2] == (400, "M_UNKNOWN"), f"not from {what} ({got[:2]})")
+    got = relate({**thread(said), "m.in_reply_to": {"event_id": first[2]}}), relate(thread("$not-here"))
+    check([g[0] for g in got] == [200, 200], f"a second answer, and one to what is not here, are sent ({[g[:2] for g in got]})")
+
+    print("-- a room that was closed")
+    _, operator = admin(hs)
+    door = ok("POST", "/createRoom", {"initial_state": [{"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "knock"}}]})["room_id"]
+    asked = []
+    remote.routes.append((re.compile(FED + "/v1/make_knock/"), lambda handler, m: (asked.append(1), handler.answer(403, {"errcode": "M_FORBIDDEN", "error": "mock"}))))
+    for what, there, via in (("here", door, ""), ("on another server", "!knock:" + remote.name, f"?via={q(remote.name)}")):
+        got = []
+        for closed in (True, False):
+            st, r = hs.req("PUT", f"/_synapse/admin/v1/rooms/{q(there)}/block", {"block": closed}, operator)
+            assert st == 200, r
+            got.append(hs.req("POST", f"{API}/knock/{q(there)}{via}", {}, c)[0])
+            got.append(len(asked))
+        expected = [403, 0, 200, 0] if there == door else [403, 0, 403, 1]
+        check(got == expected, f"{what}: no knock while it is closed ({got})")
+    remote.routes.pop()
 
     print("-- another server's error codes")
     answer = {}

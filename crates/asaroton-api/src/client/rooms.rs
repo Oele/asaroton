@@ -7,7 +7,11 @@ use asaroton_service::directory::Wanted;
 use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
     federation_hooks::{RemoteJoin, RemotePublicRooms},
-    rooms::{create::CreateRoomRequest, membership::OtherMembership, timeline::StreamToken},
+    rooms::{
+        create::{CreateRoomRequest, initial_state_from_raw, invitations_among},
+        membership::OtherMembership,
+        timeline::StreamToken,
+    },
 };
 use asaroton_store::{Direction, StoredEvent};
 use ruma::{
@@ -95,14 +99,16 @@ pub async fn create(
         .as_ref()
         .map(json_from_raw)
         .transpose()?;
-    let initial_state = asaroton_service::rooms::create::initial_state_from_raw(&b.initial_state)?;
+    let mut initial_state = initial_state_from_raw(&b.initial_state)?;
+    let mut invite = b.invite.clone();
+    invite.extend(invitations_among(&mut initial_state)?);
     if let Some(name) = &b.room_alias_name {
         services.appservices.check_new_alias(
             &format!("#{name}:{}", services.server_name()),
             acting_appservice(&services, sender).as_deref(),
         )?;
     }
-    crate::ratelimit::count_invites(&services, sender, &b.invite).await?;
+    crate::ratelimit::count_invites(&services, sender, &invite).await?;
     let request = CreateRoomRequest {
         creator: sender.user_id.clone(),
         room_version: parse_room_version(b.room_version.as_ref())?,
@@ -111,7 +117,7 @@ pub async fn create(
         name: b.name.clone(),
         topic: b.topic.clone(),
         room_alias_name: b.room_alias_name.clone(),
-        invite: b.invite.clone(),
+        invite,
         is_direct: b.is_direct,
         creation_content,
         power_level_content_override: pl_override,
@@ -492,14 +498,10 @@ pub async fn members(
                     .and_then(|m| m.as_str())
                     .map(|m| m.to_owned().into())
             });
-        if let Some(w) = &want
-            && m.as_ref() != Some(w)
-        {
-            continue;
-        }
-        if let Some(n) = &not
-            && m.as_ref() == Some(n)
-        {
+        // With both filters, whoever passes one of them.
+        let is_wanted = want.as_ref().is_some_and(|w| m.as_ref() == Some(w));
+        let is_not_the_other = not.as_ref().is_some_and(|n| m.as_ref() != Some(n));
+        if (want.is_some() || not.is_some()) && !is_wanted && !is_not_the_other {
             continue;
         }
         chunk.push(raw(&client_event(ev))?);
@@ -573,6 +575,9 @@ pub async fn send_state(
     if !content.is_object() {
         return Err(Error::bad_json("Event content must be an object."));
     }
+    let event_type = req.body.event_type.to_string();
+    let slot = (event_type.as_str(), req.body.state_key.as_str());
+    crate::ratelimit::count_state(&services, sender, slot, &content).await?;
     // Setting one's own membership in a room this server is not in is a join (or leave)
     // over federation, like /join would do.
     if req.body.event_type == ruma::events::StateEventType::RoomMember
@@ -624,7 +629,7 @@ pub async fn send_state(
         .send_state(
             &req.body.room_id,
             &sender.user_id,
-            &req.body.event_type.to_string(),
+            &event_type,
             &req.body.state_key,
             content,
             ts,
@@ -1009,10 +1014,12 @@ pub async fn delete_alias(
     }
     let is_its_own = a.creator.as_ref() == Some(&sender.user_id)
         || appservice.is_some_and(|a| a.matches_alias(alias));
-    if !is_its_own
-        && !may_name_room(&services, &a.room_id, &sender.user_id).await?
-        && !sender.can_use_account_admin_role(&services.store).await?
-    {
+    // Power in the room is for who is in it: it stays in the power levels of who is not.
+    let (room, user) = (&a.room_id, &sender.user_id);
+    let may_delete = is_its_own
+        || (services.is_joined(room, user).await? && may_name_room(&services, room, user).await?)
+        || sender.can_use_account_admin_role(&services.store).await?;
+    if !may_delete {
         return Err(Error::forbidden(
             "You are not allowed to delete this alias.",
         ));
@@ -1529,12 +1536,16 @@ pub async fn report_event(
     req: Ruma<room::report_content::v3::Request>,
 ) -> Result<room::report_content::v3::Response> {
     let sender = req.sender()?;
-    // The event must be visible to the reporter; otherwise 404 (after a short delay, so the
-    // endpoint cannot be used to probe for events).
-    let Ok(event) = services
-        .get_room_event(&req.body.room_id, &sender.user_id, &req.body.event_id)
-        .await
-    else {
+    // Only of a room that the reporter is in, as the specification has it; otherwise 404 (after a
+    // short delay, so the endpoint cannot be used to probe for events).
+    let (room_id, user) = (&req.body.room_id, &sender.user_id);
+    let event = if services.is_joined(room_id, user).await? {
+        let event = services.get_room_event(room_id, user, &req.body.event_id);
+        event.await.ok()
+    } else {
+        None
+    };
+    let Some(event) = event else {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         return Err(Error::not_found("This event is unavailable."));
     };
@@ -1575,11 +1586,9 @@ pub async fn report_room(
     req: Ruma<room::report_room::v3::Request>,
 ) -> Result<room::report_room::v3::Response> {
     let sender = req.sender()?;
-    if services.store.get_room(&req.body.room_id).await?.is_none()
-        || !services
-            .can_read_room(&req.body.room_id, &sender.user_id)
-            .await?
-    {
+    // Also by who is not in the room: they may have seen it in the directory, in a space or in an
+    // invitation.
+    if services.store.get_room(&req.body.room_id).await?.is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         return Err(Error::not_found("This room is unavailable."));
     }

@@ -1248,6 +1248,7 @@ pub struct RelationRow {
     pub sender: OwnedUserId,
     pub origin_server_ts: i64,
     pub stream_ordering: StreamOrdering,
+    pub depth: i64,
     /// The state at the event.
     pub state_group: Option<StateGroupId>,
 }
