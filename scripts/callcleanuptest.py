@@ -109,8 +109,11 @@ def scenario(played, own):
     check(there(away, fay), "nobody is taken out of a call that the SFU says nothing of")
     check(member.listed() and member.identity in sfu.rooms[member.call.lk_room], "and nothing happens in a call where all is well")
 
+    # This server started after the other, on MySQL about ten seconds, and looks as much later. An SFU
+    # that hears no media ends every connection some time after: that is not what is meant here.
     for caller, what in ((hal, "banned"), (ida, "deactivated"), (jon, "without a record")):
-        check(wait_for(lambda c=caller: not c.connection.is_open(), 5), f"in the process: who is {what} is taken out")
+        gone = wait_for(lambda c=caller: not c.connection.is_open(), 20)
+        check(gone and gil.connection.is_open(), f"in the process: who is {what} is taken out")
     check(gil.connection.is_open(), "and who may be there stays")
 
 
