@@ -102,11 +102,39 @@ impl Room {
 
     pub(super) fn event_after(
         &mut self,
-        (sender, kind, key): (&UserId, &str, Option<&str>),
+        place: (&UserId, &str, Option<&str>),
         content: &Value,
         prevs: &[OwnedEventId],
         state: &StateMap,
     ) -> Pdu {
+        let event = self.builder(place, content, prevs, state);
+        self.signed(event)
+    }
+
+    /// A redaction, which names its target where the version of the room has it.
+    pub(super) fn redaction(
+        &mut self,
+        sender: &UserId,
+        target: &EventId,
+        prev: &EventId,
+        state: &StateMap,
+    ) -> Pdu {
+        let place = (sender, "m.room.redaction", None);
+        let event = self.builder(place, &json!({}), &[prev.to_owned()], state);
+        self.signed(event.redacts(target.to_owned()))
+    }
+
+    fn signed(&self, event: PduBuilder) -> Pdu {
+        (event.build(&self.rules, &self.remote.key, &self.remote.name)).unwrap()
+    }
+
+    fn builder(
+        &mut self,
+        (sender, kind, key): (&UserId, &str, Option<&str>),
+        content: &Value,
+        prevs: &[OwnedEventId],
+        state: &StateMap,
+    ) -> PduBuilder {
         let raw = to_raw_value(content).unwrap();
         let auth = auth::select_auth_events(&kind.into(), sender, key, &raw, state, &self.rules);
         let event = PduBuilder::new(sender.to_owned(), kind)
@@ -117,11 +145,10 @@ impl Room {
             .origin_server_ts(self.next_moment())
             .prev_events(prevs.to_vec())
             .auth_events(auth.unwrap());
-        let event = match key {
+        match key {
             Some(key) => event.state_key(key),
             None => event,
-        };
-        (event.build(&self.rules, &self.remote.key, &self.remote.name)).unwrap()
+        }
     }
 
     /// Takes in an event after a gap, `state` being what the other server says of the room there.

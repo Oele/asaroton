@@ -23,7 +23,7 @@ use crate::{
 const NAME: &str = "m.room.name";
 
 impl Room {
-    async fn group_of(&self, event: &Pdu) -> StateGroupId {
+    pub(super) async fn group_of(&self, event: &Pdu) -> StateGroupId {
         let stored = self.fed.services.store.get_event(event.event_id()).await;
         stored.unwrap().unwrap().state_group.unwrap()
     }

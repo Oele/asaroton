@@ -18,12 +18,12 @@ use super::{
 };
 use crate::{hooks::Hooks, missing::StatesAfter};
 
-const POWER_LEVELS: &str = "m.room.power_levels";
+pub(super) const POWER_LEVELS: &str = "m.room.power_levels";
 const THIRD_PARTY_INVITE: &str = "m.room.third_party_invite";
 
 /// A public room that bob, of the other server, has joined, on a server with its federation in
 /// place.
-async fn room_with(bob: &UserId, version: RoomVersionId, pool: sqlx::PgPool) -> Room {
+pub(super) async fn room_with(bob: &UserId, version: RoomVersionId, pool: sqlx::PgPool) -> Room {
     let mut room = Room::of_version(version, pool, RoomPreset::PublicChat).await;
     let hooks = Hooks(Arc::clone(&room.fed));
     room.fed.services.set_federation(Arc::new(hooks));
@@ -53,7 +53,7 @@ async fn power_levels_count_as_redacted_at_once(pool: sqlx::PgPool) {
     assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
 }
 
-async fn last_event(room: &Room) -> OwnedEventId {
+pub(super) async fn last_event(room: &Room) -> OwnedEventId {
     let last = room.fed.services.store.forward_extremities(&room.id);
     last.await.unwrap().remove(0)
 }
@@ -95,7 +95,7 @@ async fn room_with_admin(bob: &UserId, pool: sqlx::PgPool) -> Room {
     room
 }
 
-async fn takes_in_redaction(room: &Room, redaction: Pdu, backfilled: bool) {
+pub(super) async fn takes_in_redaction(room: &Room, redaction: Pdu, backfilled: bool) {
     let states = StatesAfter::new();
     let arrival = Arrival::Fetched {
         states: &states,
