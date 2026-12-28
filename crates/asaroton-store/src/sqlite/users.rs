@@ -188,6 +188,10 @@ impl UserStore for SqliteStore {
         Self::erased_users(self).await
     }
 
+    async fn mark_servers_own(&self, user_id: &UserId, mark: &str) -> Result<bool> {
+        Self::mark_servers_own(self, user_id, mark).await
+    }
+
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()> {
         Self::set_admin(self, user_id, admin).await
     }

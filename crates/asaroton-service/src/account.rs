@@ -183,6 +183,16 @@ impl Services {
         hash_password_async(password).await
     }
 
+    /// An account that the server uses itself gets no password, no device and no session.
+    pub async fn refuse_servers_own(&self, user: &UserId) -> Result<()> {
+        if (self.store.get_user(user).await?).is_some_and(|account| account.is_servers_own()) {
+            return Err(Error::forbidden(
+                "The server uses this account itself: nobody can sign in to it.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Create an account. Does not create a device or token; see [`Services::create_session`].
     pub async fn register(&self, reg: Registration) -> Result<User> {
         self.register_typed(reg, None).await
@@ -621,6 +631,7 @@ impl Services {
         initial_display_name: Option<&str>,
         refreshable: bool,
     ) -> Result<Session> {
+        self.refuse_servers_own(user_id).await?;
         self.auth.remaining_account_validity(user_id).await?;
         let session = Session::mint(
             user_id,
@@ -650,6 +661,7 @@ impl Services {
         scope: &str,
         credential_version: Option<i64>,
     ) -> Result<Session> {
+        self.refuse_servers_own(user_id).await?;
         self.auth.remaining_account_validity(user_id).await?;
         let session = Session::mint(user_id, device_id, true);
         let revoked = self
@@ -675,6 +687,7 @@ impl Services {
         scope: &str,
         credential_version: Option<i64>,
     ) -> Result<Session> {
+        self.refuse_servers_own(user_id).await?;
         self.auth.remaining_account_validity(user_id).await?;
         let session = Session::mint(user_id, device_id, true);
         let revoked = self
@@ -806,6 +819,7 @@ impl Services {
         keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()> {
+        self.refuse_servers_own(user_id).await?;
         let hash = self.hash_new_password(new_password).await?;
         if !logout_others {
             return Ok(self.store.set_password_hash(user_id, Some(&hash)).await?);

@@ -51,6 +51,7 @@ STORE_TESTS = {
     "mysql::redactions::tests::an_event_and_its_redaction_meet_in_any_order": ("redactions", False),
     "mysql::registration::tests::a_database_is_for_one_server": ("whose_database", False),
     "mysql::registration::tests::a_guest_becomes_an_ordinary_user": ("guest_upgrade", False),
+    "mysql::registration::tests::an_account_becomes_the_servers_own_while_nobody_has_it": ("servers_own", False),
     "mysql::registration::tests::registration_evidence_survives_reopen": ("registration", True),
     "mysql::relations::tests::a_page_has_what_lies_between_its_ends": ("pages", False),
     "mysql::relations::tests::an_event_that_gets_its_place_later_is_found_there": ("placed", False),

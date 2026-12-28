@@ -319,3 +319,12 @@ async fn a_database_is_for_one_server() {
     let (_dir, store, _pool) = database().await;
     whose_database::check(&store).await;
 }
+
+#[path = "fixtures/servers_own.rs"]
+mod servers_own;
+
+#[tokio::test]
+async fn an_account_becomes_the_servers_own_while_nobody_has_it() {
+    let (_dir, store, _pool) = database().await;
+    servers_own::check(&store).await;
+}

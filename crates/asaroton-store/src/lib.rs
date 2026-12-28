@@ -235,6 +235,9 @@ pub trait UserStore:
     async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()>;
     /// Every erasure of an account.
     async fn erased_users(&self) -> Result<Vec<Erasure>>;
+    /// Makes an account the server's own, with this mark for its `appservice_id`. `false` for one
+    /// with a password or a mark, of an administrator or a guest, or deactivated: it stays as it is.
+    async fn mark_servers_own(&self, user_id: &UserId, mark: &str) -> Result<bool>;
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()>;
     /// Locks or unlocks an account (Matrix v1.12).
     async fn set_locked(&self, user_id: &UserId, locked: bool) -> Result<()>;

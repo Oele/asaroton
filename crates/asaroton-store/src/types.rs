@@ -52,6 +52,17 @@ pub struct User {
     pub profile_fields: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What stands before the purpose in the `appservice_id` of an account that the server uses itself.
+pub const SERVERS_OWN: &str = "io.asaroton.internal.";
+
+impl User {
+    /// Whether the server uses this account itself. Nobody can sign in to such an account, nor
+    /// act as it.
+    pub fn is_servers_own(&self) -> bool {
+        (self.appservice_id.as_deref()).is_some_and(|id| id.starts_with(SERVERS_OWN))
+    }
+}
+
 /// Parameters for creating a user.
 #[derive(Clone, Debug)]
 pub struct NewUser {

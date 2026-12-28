@@ -303,3 +303,15 @@ async fn a_database_is_for_one_server() {
     whose_database::check(&db).await;
     db.close().await;
 }
+
+#[path = "../../../tests/fixtures/servers_own.rs"]
+mod servers_own;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_servers_own_test"]
+async fn an_account_becomes_the_servers_own_while_nobody_has_it() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    servers_own::check(&db).await;
+    db.close().await;
+}

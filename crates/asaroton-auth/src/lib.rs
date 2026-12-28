@@ -136,6 +136,14 @@ fn require_personal_session(record: &AccessToken) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// Nobody is an account that the server uses itself, whatever token there is for it.
+fn refuse_servers_own(user: &asaroton_store::User) -> Result<(), AuthError> {
+    if user.is_servers_own() {
+        return Err(AuthError::UnknownToken { soft_logout: false });
+    }
+    Ok(())
+}
+
 fn live_oauth_admin_session(
     state: Option<OauthAdminAccessState>,
 ) -> Result<OauthAdminAccessState, AuthError> {
@@ -382,6 +390,7 @@ impl Authenticator {
             let Some(user) = self.store.get_user(&id.user_id).await? else {
                 return Err(AuthError::UnknownToken { soft_logout: false });
             };
+            refuse_servers_own(&user)?;
             if user.is_deactivated {
                 return Err(AuthError::Deactivated);
             }
@@ -446,6 +455,9 @@ impl Authenticator {
             .clone()
             .unwrap_or_else(|| t.user_id.clone());
         let user = self.store.get_user(&user_id).await?;
+        if let Some(user) = &user {
+            refuse_servers_own(user)?;
+        }
         let (is_guest, deactivated, is_admin, locked, suspended) = match &user {
             Some(u) => (
                 u.is_guest,

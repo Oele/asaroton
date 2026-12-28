@@ -910,6 +910,18 @@ impl UserStore for PostgresStore {
         Ok(erasures(rows))
     }
 
+    async fn mark_servers_own(&self, user_id: &UserId, mark: &str) -> Result<bool> {
+        let marked = sqlx::query(
+            "UPDATE users SET appservice_id = $2 WHERE user_id = $1 AND appservice_id IS NULL
+                 AND password_hash IS NULL AND NOT is_admin AND NOT is_guest AND NOT is_deactivated",
+        )
+        .bind(user_id.as_str())
+        .bind(mark)
+        .execute(&self.pool)
+        .await?;
+        Ok(marked.rows_affected() == 1)
+    }
+
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()> {
         sqlx::query("UPDATE users SET is_admin = $2 WHERE user_id = $1")
             .bind(user_id.as_str())

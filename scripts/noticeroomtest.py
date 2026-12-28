@@ -8,8 +8,7 @@ Tags are the user's own, so `m.server_notice` on another room, or on none, chang
 - later notices, and the alert about a report to an administrator, come in the same room, also
   when the user took the tag away or put it on a room of their own;
 - a user who left is invited again; until they join, the room has the tag;
-- the notices account can be an account that somebody uses: an ordinary room of theirs is no room
-  for notices, nor is one that somebody else was invited to.
+- a room that somebody else was invited to is no room for notices any more.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -19,7 +18,7 @@ import uuid
 from urllib.parse import quote
 
 from fedlab import check, run_lab, wait_for
-from roomadminfedtest import admin, ok
+from roomadminfedtest import admin, ok, promote_path
 
 API = "/_matrix/client/v3"
 TAG = "m.server_notice"
@@ -27,7 +26,7 @@ TAG = "m.server_notice"
 
 def run(hs, peers):
     operator, access = admin(hs)
-    notices, account = hs.register("server")
+    notices = f"@server:{hs.name}"
     reader, token = hs.register("reader")
     other, others = hs.register("other")
 
@@ -52,8 +51,8 @@ def run(hs, peers):
     def new_room(who, **more):
         return ok(hs, "POST", API + "/createRoom", {"preset": "private_chat", **more}, who)["room_id"]
 
-    # An ordinary room of the same account, which the reader is in and calls their notices room.
-    ordinary = new_room(account, invite=[reader])
+    # An ordinary room, which the reader is in and calls their notices room.
+    ordinary = new_room(others, invite=[reader])
     ok(hs, "POST", at(ordinary) + "/join", {}, token)
     ok(hs, "PUT", f"{tags(ordinary)}/{TAG}", {}, token)
     st, first = notice("first")
@@ -98,7 +97,7 @@ def run(hs, peers):
     check(holds(room, fourth.get("event_id", "$none")), "and the notice is there")
 
     # Somebody else in the room would read along.
-    ok(hs, "POST", at(room) + "/invite", {"user_id": other}, account)
+    ok(hs, "POST", promote_path(room), {"user_id": other}, access)
     st, fifth = notice("fifth")
     ok(hs, "POST", at(room) + "/join", {}, others)
     fresh = invitations()

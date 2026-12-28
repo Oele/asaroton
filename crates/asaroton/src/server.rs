@@ -616,6 +616,7 @@ pub async fn serve(
     let fan_out_saver = keep_fan_outs(&services, &config.data_dir).await?;
     services.recover_admin_tasks().await?;
     services.prepare_announcements().await?;
+    services.prepare_server_notices().await?;
     tracing::info!(server_name = %config.server_name, key = %services.signing_key.key_id(), "asaroton starting");
 
     // The SFU in the process, when `[rtc.livekit] in_process` asks for it: it takes the room

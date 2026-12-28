@@ -6635,3 +6635,11 @@ mod whose_database;
 async fn a_database_is_for_one_server(pool: PgPool) {
     whose_database::check(&PostgresStore::from_pool(pool)).await;
 }
+
+#[path = "fixtures/servers_own.rs"]
+mod servers_own;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_account_becomes_the_servers_own_while_nobody_has_it(pool: PgPool) {
+    servers_own::check(&PostgresStore::from_pool(pool)).await;
+}

@@ -144,6 +144,7 @@ pub async fn provision_user(
             let unset_avatar = body.get("unset_avatar_url").and_then(Value::as_bool) == Some(true);
             check_name_and_picture(set_name, set_avatar)?;
             let id = user_for(&services, localpart)?;
+            services.refuse_servers_own(&id).await?;
             // A suspended account keeps its profile (v1.13): the rest of the provisioning
             // goes through, its name and avatar stay.
             let mut keep_profile = false;
@@ -333,6 +334,7 @@ pub async fn upsert_device(
             let u = existing_user(&services, body_str(&body, "localpart")?).await?;
             let device_id = device_id_of(&body)?;
             let display_name = body.get("display_name").and_then(Value::as_str);
+            services.refuse_servers_own(&u.user_id).await?;
             if services
                 .store
                 .get_device(&u.user_id, &device_id)
@@ -427,6 +429,7 @@ pub async fn sync_devices(
                 .filter_map(Value::as_str)
                 .map(OwnedDeviceId::from)
                 .collect();
+            services.refuse_servers_own(&u.user_id).await?;
             let existing = services.store.list_devices(&u.user_id).await?;
             let unwanted: Vec<_> = (existing.iter())
                 .map(|d| d.device_id.clone())

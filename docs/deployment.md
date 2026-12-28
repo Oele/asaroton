@@ -425,6 +425,20 @@ One reporter's reports beyond five in an hour are stored without a notice each; 
 notice says how many were held back. All reports stay listed in the
 [administration API](admin-api.md) and in Ketesa's moderation reports.
 
+### Send notices to users
+
+With `[server_notices] enabled = true` an administrator can write to a user in the name of the
+server (`POST /_synapse/admin/v1/send_server_notice`). The notices come from an account of the
+server itself, `@server:example.org`, or the name in `user_localpart`. The server makes it when it
+starts, and nobody can sign in to it: registration, application services and administrators cannot
+have it.
+
+If the name belongs to somebody, that account stays as it is, no notices are sent, and the log has
+an `ERROR` line at each start (`no server notices are sent`). Set another `user_localpart` then. An
+account that an earlier version made for the notices is recognised and goes on sending them. That
+is an account that has sent a notice, with no password, device, linked identity, email address or
+settings, and in no room that somebody else made.
+
 ### Appoint a room administrator
 
 When a room needs a new administrator, a homeserver administrator can use

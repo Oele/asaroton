@@ -223,6 +223,18 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn mark_servers_own(&self, user: &UserId, mark: &str) -> Result<bool> {
+        let marked = sqlx::query(
+            "UPDATE users SET appservice_id = ? WHERE user_id = ? AND appservice_id IS NULL
+                 AND password_hash IS NULL AND NOT is_admin AND NOT is_guest AND NOT is_deactivated",
+        )
+        .bind(mark)
+        .bind(user.as_str())
+        .execute(&self.writer)
+        .await?;
+        Ok(marked.rows_affected() == 1)
+    }
+
     pub async fn set_locked(&self, user: &UserId, locked: bool) -> Result<()> {
         sqlx::query("UPDATE users SET is_locked = ? WHERE user_id = ?")
             .bind(locked)

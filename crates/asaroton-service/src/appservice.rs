@@ -354,6 +354,13 @@ impl Services {
             ));
         }
         if let Some(account) = self.store.get_user(user).await? {
+            if account.is_servers_own() {
+                return Err(Error::matrix(
+                    ruma::api::error::ErrorKind::Exclusive,
+                    http::StatusCode::FORBIDDEN,
+                    "The server uses this account itself.",
+                ));
+            }
             return Ok(account);
         }
         if !self.appservices.may_make_user(user, appservice) {
