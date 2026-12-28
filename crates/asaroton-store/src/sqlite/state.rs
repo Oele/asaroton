@@ -347,7 +347,8 @@ impl StateStore for SqliteStore {
 
     async fn state_group_before(&self, id: &EventId) -> Result<Option<StateGroupId>> {
         let result: Option<Option<i64>> = sqlx::query_scalar(
-            "SELECT CASE WHEN e.state_key IS NULL THEN g.id ELSE g.prev_group END FROM events e
+            "SELECT CASE WHEN e.state_key IS NULL OR e.rejected THEN g.id ELSE g.prev_group END
+             FROM events e
              LEFT JOIN state_groups g ON g.id = e.state_group AND g.room_id = e.room_id
              WHERE e.event_id = ?",
         )

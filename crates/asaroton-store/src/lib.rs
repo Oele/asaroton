@@ -1080,8 +1080,8 @@ pub trait StateStore: Send + Sync {
         group: StateGroupId,
         keys: &[(StateEventType, String)],
     ) -> Result<Vec<CurrentStateEntry>>;
-    /// State group *before* an event: for a state event the parent of its group, otherwise
-    /// its own group.
+    /// State group *before* an event: for a state event the parent of its group, otherwise its own
+    /// group. A state event that was rejected is stored with the state before it.
     async fn state_group_before(&self, event_id: &EventId) -> Result<Option<StateGroupId>>;
     /// The state event that each of these replaced: what the state before it has for its type
     /// and state key. One that replaced nothing is left out, as is one without a state group.

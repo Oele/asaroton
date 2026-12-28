@@ -1,5 +1,5 @@
 //! Events that a room holds back: how many soft-failed sticky ones wait there, and how those that
-//! were rejected are read. Every database has to say the same.
+//! were rejected are read, with the state before them. Every database has to say the same.
 use asaroton_core::{
     Pdu, SigningKey,
     builder::PduBuilder,
@@ -66,6 +66,7 @@ fn placed(pdu: Pdu, group: i64, soft_failed: bool, backfilled: bool) -> PersistE
 pub(crate) async fn check(db: &dyn Store) {
     soft_failed_sticky(db).await;
     rejected(db).await;
+    before_a_rejected_one(db).await;
 }
 
 /// 50 of a sender and 200 of a room, shared out over the servers.
@@ -163,4 +164,38 @@ async fn rejected(db: &dyn Store) {
         db.event_sizes(&[]).await.unwrap(),
         Vec::<(OwnedEventId, i64)>::new()
     );
+}
+
+/// A rejected state event is stored with the state before it, others with a group of their own.
+async fn before_a_rejected_one(db: &dyn Store) {
+    let here = room_id!("!states:here.test");
+    let first = room(db, here).await;
+    let second = db.create_state_group(here, Some(first), &vec![]).await;
+    let second = second.unwrap();
+    let topic = |topic: &str| {
+        let sender = UserId::parse("@one:many.test").unwrap();
+        let server = sender.server_name().to_owned();
+        PduBuilder::new(sender, TimelineEventType::RoomTopic)
+            .room_id(here.to_owned())
+            .state_key("")
+            .content(&json!({ "topic": topic }))
+            .unwrap()
+            .build(
+                &room_version::rules(&RoomVersionId::V11).unwrap(),
+                &SigningKey::from_seed(&[0x68; 32], "held").unwrap(),
+                &server,
+            )
+            .unwrap()
+    };
+    let text = |body| message(here, "@one:many.test", body, false);
+    for (pdu, before) in [
+        (topic("accepted"), first),
+        (topic("rejected").with_rejected(true), second),
+        (text("accepted"), second),
+        (text("rejected").with_rejected(true), second),
+    ] {
+        let event = placed(pdu, second, false, false);
+        let id = db.persist_event(event).await.unwrap().event_id;
+        assert_eq!(db.state_group_before(&id).await.unwrap(), Some(before));
+    }
 }

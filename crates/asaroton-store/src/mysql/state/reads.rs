@@ -249,7 +249,7 @@ impl StateStore for MySqlStore {
     async fn state_group_before(&self, id: &EventId) -> Result<Option<StateGroupId>> {
         let id = id.as_str().as_bytes();
         let before: Option<Option<i64>> = sqlx::query_scalar(
-            "SELECT IF(e.state_key IS NULL, g.id, g.prev_group)
+            "SELECT IF(e.state_key IS NULL OR e.rejected, g.id, g.prev_group)
              FROM events e LEFT JOIN state_groups g ON g.id = e.state_group AND g.room_pk = e.room_pk
              WHERE e.event_hash = UNHEX(SHA2(?,256)) AND e.event_id = ?",
         )

@@ -327,6 +327,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/heldbacktest.py` | What a room holds back (soft-failed sticky events, rejected ones) is looked at again without all of it in memory |
 | `scripts/latekeystest.py` | An event whose server does not give its keys just then is checked later, and so is one that builds on it; how much of that waits, and that a wrong signature does not |
 | `scripts/fairrechecktest.py` | Of the events that are checked again later, those of a server that does not answer do not hold up those of others |
+| `scripts/rejectedstatetest.py` | What another server is told of the state at a state event that was rejected, and whether it sees that event |
 | `scripts/fedthirdpartyinvitetest.py` | An invite posing as a third-party invite with a broken content hash is used in its redacted form, so it needs the sender's server's signature: no unsigned invites in an admin's name in room versions 1-10 (tracker #438) |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
 | `scripts/keyrotationtest.py` | A server that changes its signing key, or its name |

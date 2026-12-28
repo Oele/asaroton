@@ -347,7 +347,7 @@ impl StateStore for PostgresStore {
 
     async fn state_group_before(&self, event_id: &EventId) -> Result<Option<StateGroupId>> {
         let row = sqlx::query(
-            "SELECT e.state_key, e.state_group, sg.prev_group FROM events e
+            "SELECT e.state_key, e.rejected, e.state_group, sg.prev_group FROM events e
              LEFT JOIN state_groups sg ON sg.id = e.state_group WHERE e.event_id = $1",
         )
         .bind(event_id.as_str())
@@ -356,7 +356,7 @@ impl StateStore for PostgresStore {
         Ok(row.and_then(|r| {
             let group: Option<i64> = r.get("state_group");
             let is_state = r.get::<Option<String>, _>("state_key").is_some();
-            if is_state {
+            if is_state && !r.get::<bool, _>("rejected") {
                 r.get::<Option<i64>, _>("prev_group")
             } else {
                 group
