@@ -14,8 +14,8 @@ authors = ["The asaroton authors"]
 # The SFU that runs in Asaroton's process (`[rtc.livekit] in_process`): Musivum, a port of
 # LiveKit's media server, Apache-2.0 like Asaroton. Pinned to a commit: its main moves, and it is
 # not on crates.io. Move the six revs together.
-musivum = { git = "https://github.com/Oele/musivum", rev = "fd81f75be7e6d33d56a5d852929b4dcda7cb9582" }
-musivum-server = { git = "https://github.com/Oele/musivum", rev = "fd81f75be7e6d33d56a5d852929b4dcda7cb9582" }
+musivum = { git = "https://github.com/Oele/musivum", rev = "b073e7c4f6844ae05d4b0a7006d55529646302d2" }
+musivum-server = { git = "https://github.com/Oele/musivum", rev = "b073e7c4f6844ae05d4b0a7006d55529646302d2" }
 # The OAuth 2.0 authorization server that runs in Asaroton's process (`[oauth]`): Lithostroton,
 # Apache-2.0, written from the Matrix spec and the RFCs. Pinned to a commit.
 lithostroton = { git = "https://github.com/Oele/lithostroton", rev = "22e4886bfc4c42a51b446c4b3a32b6c6b6e3a3a1" }
@@ -159,7 +159,7 @@ debug = false
 # applies only from the workspace that is built, so it is repeated here, from the same rev.
 # Without it the build takes the unpatched crates and lacks Musivum's codec and RTP fixes.
 [patch.crates-io]
-rtc-rtp = { git = "https://github.com/Oele/musivum", rev = "fd81f75be7e6d33d56a5d852929b4dcda7cb9582" }
-rtc = { git = "https://github.com/Oele/musivum", rev = "fd81f75be7e6d33d56a5d852929b4dcda7cb9582" }
-rtc-ice = { git = "https://github.com/Oele/musivum", rev = "fd81f75be7e6d33d56a5d852929b4dcda7cb9582" }
-rtc-dtls = { git = "https://github.com/Oele/musivum", rev = "fd81f75be7e6d33d56a5d852929b4dcda7cb9582" }
+rtc-rtp = { git = "https://github.com/Oele/musivum", rev = "b073e7c4f6844ae05d4b0a7006d55529646302d2" }
+rtc = { git = "https://github.com/Oele/musivum", rev = "b073e7c4f6844ae05d4b0a7006d55529646302d2" }
+rtc-ice = { git = "https://github.com/Oele/musivum", rev = "b073e7c4f6844ae05d4b0a7006d55529646302d2" }
+rtc-dtls = { git = "https://github.com/Oele/musivum", rev = "b073e7c4f6844ae05d4b0a7006d55529646302d2" }
