@@ -622,8 +622,8 @@ impl Services {
 
 impl Services {
     /// The contents of the given state keys as of the state before a slice of `len` events
-    /// from `first` (the oldest) to `last` (the newest); `None` (so callers fall back to
-    /// per-event lookups) when the slice has gaps.
+    /// from `first` (the oldest) to `last` (the newest); `None` when the slice has gaps (see
+    /// [`Self::replaced_contents`] for those).
     async fn state_contents_before(
         &self,
         first: &StoredEvent,
