@@ -5,7 +5,7 @@ Three mock servers have media. "good" gives a file at once, "silent" takes a req
 nothing, "drip" sends its file a byte at a time. A user asks for ten files of "silent" and one
 of "drip", and then for one of "good".
 
-  * That of "good" is there at once, and "silent" is asked for three files at the same time.
+  * That of "good" is there at once, and "silent" is asked for five files at the same time.
   * Who brings nothing, or hardly anything, for thirty seconds is given up, and is not asked for the
     same file again at the older endpoint. The other files of that server fail with it, without a
     request.
@@ -28,7 +28,7 @@ from remotemediatest import SMALL, fetch
 AUTHENTICATED = re.compile(r"/_matrix/federation/v1/media/download/([^/?]+)")
 LEGACY = re.compile(r"/_matrix/media/v3/download/[^/]+/([^/?]+)")
 FILES = 10
-AT_ONCE = 3
+AT_ONCE = 5
 QUIET = 30
 
 

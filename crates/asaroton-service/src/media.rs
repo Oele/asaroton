@@ -15,7 +15,7 @@ pub const MAX_REMOTE_BYTES: usize = 100 * 1024 * 1024;
 /// Fetches of other servers' media running at once (each up to that size in memory), and
 /// how many of them from one server; more wait their turn.
 pub const REMOTE_FETCHES_AT_ONCE: usize = 8;
-pub const REMOTE_FETCHES_AT_ONCE_PER_SERVER: usize = 3;
+pub const REMOTE_FETCHES_AT_ONCE_PER_SERVER: usize = 5;
 /// How often the remote media cache is held to its size: hourly, and after a fetch once a
 /// minute or once a tenth of the limit was fetched, so that a burst does not wait an hour.
 const CACHE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_hours(1);

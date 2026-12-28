@@ -310,7 +310,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |
 | `scripts/servernametest.py` | A database is used by one server only: with another `server_name`, or only another capital in it, the server, `show-key` and `import-synapse` refuse to start and say whose it is, also when no name was noted in it yet. Without accounts the name can still be corrected |
-| `scripts/slowmediatest.py` | A server that is slow with its files does not hold up those of other servers: three at once from one server, an end after thirty seconds that bring nothing, no second request for the same file, and half a minute in which that server is not asked |
+| `scripts/slowmediatest.py` | A server that is slow with its files does not hold up those of other servers: five at once from one server, an end after thirty seconds that bring nothing, no second request for the same file, and half a minute in which that server is not asked |
 | `scripts/remotemediatest.py` | Media fetched from other servers; a copy that lost its bytes is fetched again |
 | `scripts/mediastreamtest.py` | Downloads are streamed from disk: eight at once of a 48 MiB file cost +7 MB of peak memory (+604 MB before), four federation downloads +5 MB (+347 MB); the file arrives whole with its length, type, disposition and CORS headers. |
 | `scripts/databasestarttest.py` | A server that starts before its database (PostgreSQL behind a socket that is not there yet) waits for it, and says so |
