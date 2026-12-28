@@ -179,7 +179,9 @@ impl Pdu {
                 raw.get("redacts")
             };
             match field {
-                Some(CanonicalJsonValue::String(s)) => Some(OwnedEventId::try_from(s.as_str())?),
+                // What is no event ID names no event. The redaction is one like any other then, that
+                // does nothing: to other servers it is part of the room.
+                Some(CanonicalJsonValue::String(s)) => OwnedEventId::try_from(s.as_str()).ok(),
                 _ => None,
             }
         } else {

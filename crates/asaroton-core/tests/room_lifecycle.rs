@@ -479,6 +479,30 @@ fn a_redaction_served_to_clients_names_its_target_in_both_places() {
 }
 
 #[test]
+fn a_redaction_of_what_is_no_event_id_is_an_event_without_a_target() {
+    for version in [RoomVersionId::V1, RoomVersionId::V10, RoomVersionId::V12] {
+        let room = build_room(&version);
+        let redaction = PduBuilder::new(
+            user_id!("@alice:example.org").to_owned(),
+            TimelineEventType::RoomRedaction,
+        )
+        .room_id(room.room_id.clone().unwrap())
+        .content(&json!({ "redacts": "nothing" }))
+        .unwrap()
+        .depth(UInt::from(50u32))
+        .build(&room.rules, &room.key, server_name!("example.org"))
+        .unwrap();
+        let mut raw = redaction.raw().clone();
+        raw.insert("redacts".into(), "nothing".into());
+        let redaction = Pdu::from_canonical(raw, &room.rules).unwrap();
+        assert_eq!(redaction.redacts(), None);
+        let served = redaction.to_client_json();
+        assert!(served.get("redacts").is_none(), "{served}");
+        assert_eq!(served["content"], json!({}));
+    }
+}
+
+#[test]
 fn a_sticky_event_verifies_and_loses_its_marker_when_redacted() {
     use asaroton_core::sticky::{Sticky, StickyMarker};
     for marker in [StickyMarker::Stable, StickyMarker::Unstable] {
