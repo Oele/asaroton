@@ -759,13 +759,20 @@ administration API shows none and finds nobody by them: look them up in MAS.
   `bound here` or a `socket from systemd`. Sockets from a socket unit are taken the same way.
   `scripts/fdstoretest.py` tries it on a systemd user instance.
 - `deploy/systemd/` also holds a watchdog that runs beside Asaroton as its own service and stops
-  it when it sends more than 1000 federation transactions in a minute, queues more than 5000
-  outbox rows, or stays above 60% CPU. A homeserver that misbehaves bothers every server it
-  federates with, so it errs on the side of stopping; it logs the reason to
-  `/var/log/asaroton-watchdog.log` and syslog and mails it to `WATCHDOG_MAIL_TO` (default
-  root; set it where root's mail stays on the host). It also mails, once each time, when the
-  disk that holds PostgreSQL's data has less than `MIN_FREE_GB` free (default 10); it stops
-  nothing for that. Install it with
+  it when it floods other servers. A homeserver that misbehaves bothers every server it federates
+  with, and an hour of downtime is better than that. It looks at what each server gets, as one
+  message in a room with thousands of servers is as many transactions:
+  - more than 1000 transactions in a minute (`MAX_TXN_PER_MIN`), with more than 300 of them to one
+    server (`MAX_TXN_TO_ONE`) or more than 60 events and EDUs for the average one
+    (`MAX_SENT_PER_SERVER`);
+  - more than 5000 rows in the queue (`MAX_OUTBOX`), with more than 100 for half of the servers
+    (`MAX_OUTBOX_PER_SERVER`).
+
+  It logs the reason to `/var/log/asaroton-watchdog.log` and syslog and mails it to
+  `WATCHDOG_MAIL_TO` (default root; set it where root's mail stays on the host). It also mails, and
+  stops nothing, when Asaroton keeps using more than 90% of a processor (`MAX_CPU`) for ten minutes,
+  and, once each time, when the disk that holds PostgreSQL's data has less than `MIN_FREE_GB` free
+  (default 10). Install it with
   `deploy/systemd/install-watchdog.sh [UNIT [DBNAME]]` as root; it is enabled at boot and
   never starts Asaroton again by itself. It counts transactions in Asaroton's log, so it needs
   `RUST_LOG` to include `asaroton_federation=debug`. Thresholds go in

@@ -24,6 +24,7 @@ python3 -I tests/deploy/test_release_isolation.py
 python3 -I tests/deploy/test_schema_rollback.py
 python3 -I tests/deploy/test_sqlite_backup.py
 python3 -I tests/deploy/test_deploy_retries.py
+python3 -I tests/deploy/test_watchdog.py
 python3 -I tests/deploy/test_deploy_soak.py
 python3 -I tests/deploy/test_deploy_status.py
 python3 -I tests/deploy/test_dump_retention.py
