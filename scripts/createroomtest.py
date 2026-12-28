@@ -22,6 +22,9 @@ A room exists whole or not at all. A `createRoom` that fails halfway takes away 
 wrote, and one whose client hangs up halfway goes on to the end. An invitation among its
 `initial_state` is one like those in `invite`, and an address there has to be that of the room.
 
+From room version 12 on a tombstone takes a higher level than other state events, also when
+`power_level_content_override` gives other levels without naming one for it. One that it names stays.
+
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/createroomtest.py [--keep]
@@ -334,6 +337,21 @@ def failed_creation(hs):
           f"is refused before anything is written ({st} {r.get('errcode')}; rooms {joined.get('joined_rooms')}; create events without a room: {stray})")
 
 
+def tombstone_level(hs):
+    print("-- what a tombstone takes")
+    _, creator = hs.register("closer")
+    for version, override, level in (
+            ("12", None, 150), ("12", {"events": {}}, 150), ("12", {"events": {"m.room.topic": 0}}, 150), ("12", {"state_default": 200}, 201),
+            ("12", {"state_default": 160, "events": {}}, 161), ("12", {"events": {"m.room.tombstone": 50}}, 50), ("12", {"events": {"m.room.tombstone": 60}}, 60),
+            ("11", None, 100), ("11", {"events": {}}, None)):
+        st, r = create(hs, creator, {"room_version": version, "preset": "public_chat", **({"power_level_content_override": override} if override else {})})
+        assert st == 200, r
+        st, levels = hs.req("GET", f"/_matrix/client/v3/rooms/{urllib.parse.quote(r['room_id'])}/state/m.room.power_levels/", None, creator)
+        check(levels["events"].get("m.room.tombstone") == level, f"version {version} with {override}: {levels['events'].get('m.room.tombstone')}")
+    st, r = create(hs, creator, {"room_version": "12", "power_level_content_override": {"events": None}})
+    check(st == 400, f"what are no levels is refused ({st}, {r.get('errcode')})")
+
+
 def interrupted_creation(hs):
     print("-- a client that hangs up halfway")
     user, creator = hs.register("impatient")
@@ -378,6 +396,7 @@ def run(hs, peers):
     busy_sync(hs)
     from_scratch(hs)
     failed_creation(hs)
+    tombstone_level(hs)
     interrupted_creation(hs)
 
 

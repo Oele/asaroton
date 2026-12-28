@@ -47,6 +47,24 @@ pub(super) fn integer_levels(mut content: serde_json::Value) -> serde_json::Valu
     content
 }
 
+/// Gives `m.room.tombstone` a level above that of other state events, as room versions 12 and up
+/// ask for, where it has none or a lower one. What is no level is left for the room's rules to
+/// refuse.
+pub(super) fn raise_tombstone(content: &mut serde_json::Value) {
+    let state_default = as_i64(content.get("state_default"), 50);
+    let Some(serde_json::Value::Object(events)) = content.get_mut("events") else {
+        return;
+    };
+    let level = events
+        .get("m.room.tombstone")
+        .map_or(Some(state_default), serde_json::Value::as_i64);
+    if level.is_some_and(|level| level <= state_default) {
+        // An event cannot have a higher integer than this.
+        let above = state_default.saturating_add(1).clamp(150, Int::MAX.into());
+        events.insert("m.room.tombstone".to_owned(), above.into());
+    }
+}
+
 /// Creators of the room (room versions 12+ give them infinite power).
 pub fn creators(
     state: &StatePdus,
@@ -148,4 +166,37 @@ pub fn can(
 /// `Int` helper for building power level content.
 pub fn int(v: i64) -> Int {
     Int::new(v).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::raise_tombstone;
+
+    #[test]
+    fn a_tombstone_takes_more_than_other_state_events() {
+        let highest = (1_i64 << 53) - 1;
+        for (state_default, tombstone, raised) in [
+            (json!(50), None, json!(150)),
+            (json!(50), Some(json!(50)), json!(150)),
+            (json!(50), Some(json!(51)), json!(51)),
+            (json!(50), Some(json!("50")), json!("50")),
+            (json!(150), Some(json!(150)), json!(151)),
+            (json!(-1), Some(json!(0)), json!(0)),
+            (json!(highest), None, json!(highest)),
+        ] {
+            let mut levels = json!({ "events": {}, "state_default": state_default });
+            if let Some(tombstone) = tombstone {
+                levels["events"]["m.room.tombstone"] = tombstone;
+            }
+            raise_tombstone(&mut levels);
+            assert_eq!(levels["events"]["m.room.tombstone"], raised, "{levels}");
+        }
+        for wrong in [json!({ "events": null }), json!({ "events": [1] })] {
+            let mut levels = wrong.clone();
+            raise_tombstone(&mut levels);
+            assert_eq!(levels, wrong);
+        }
+    }
 }

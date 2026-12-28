@@ -13,6 +13,7 @@ between room versions 1 to 12, on a throwaway server:
     old room is closed for ordinary members: speaking and inviting there take level 50, or one
     more than `users_default` where that is higher, and never less than they took before;
   * levels that are strings, which versions 1 to 9 allow, come along as integers;
+  * in version 12 a tombstone takes more than other state events, whatever it took before;
   * an upgrade that fails halfway, or that the user may not do, leaves the old room as it was,
     without a tombstone, and no new room; the next one works;
   * in a room with a policy server, the tombstone that is sent has its signature;
@@ -129,6 +130,18 @@ def scenario(hs, peers):
         new = state(r["replacement_room"], "m.room.power_levels")[1] if st == 200 else {"users": {}, "events": {}}
         got = [new.get("ban"), new["users"].get(bob), new["events"].get("m.room.topic")]
         check(got == [60, 40, 30], f"version 9 to {version}: levels that are strings become integers ({got}, {st}, {r.get('error', '')})")
+
+    # From version 12 on a tombstone takes more than other state events, whatever the old room says.
+    for before, after, levels, level in (
+            ("11", "12", {"events": {}}, 150), ("11", "12", {"events": {"m.room.tombstone": 50}}, 150), ("11", "12", {"events": {"m.room.tombstone": 100}}, 100),
+            ("11", "12", {"events": {"m.room.tombstone": 100}, "state_default": 100}, 150), ("9", "12", {"events": {"m.room.tombstone": "50"}}, 150),
+            ("12", "12", {"events": {"m.room.tombstone": 160}, "state_default": 160}, 161), ("6", "11", {"events": {"m.room.tombstone": 50}}, 50)):
+        old = make_room(before)
+        st, r = hs.req("PUT", f"{API}/rooms/{q(old)}/state/m.room.power_levels/", {**state(old, "m.room.power_levels")[1], **levels}, a)
+        assert st == 200, r
+        st, r = upgrade(old, after)
+        got = state(r["replacement_room"], "m.room.power_levels")[1]["events"].get("m.room.tombstone") if st == 200 else r
+        check(got == level, f"version {before} to {after} with {levels}: a tombstone takes {got}")
 
     print("-- upgrades that do not happen")
     old = make_room("11")

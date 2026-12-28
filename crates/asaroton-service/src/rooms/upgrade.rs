@@ -11,7 +11,7 @@ use super::{
     LocalEvent,
     create::CreateRoomRequest,
     pipeline::{MAX_CONTENT_BYTES, RoomContext},
-    power::{as_i64, integer_levels},
+    power::{as_i64, integer_levels, raise_tombstone},
 };
 use crate::{Error, Result, Services};
 
@@ -109,6 +109,12 @@ impl Services {
             for c in &additional_creators {
                 users.remove(c.as_str());
             }
+        }
+        // Whatever the old room asked for: nobody chose that for a version with such creators.
+        if new_rules.authorization.explicitly_privilege_room_creators
+            && let Some(pl) = new_pl.as_mut()
+        {
+            raise_tombstone(pl);
         }
         // The other way round: a creator whose power was implicit needs an explicit level in a
         // version without privileged creators, or they could not even restore the state.

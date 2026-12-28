@@ -19,6 +19,7 @@ use crate::{
     rooms::{
         making::InTheMaking,
         pipeline::{LocalEvent, RoomContext},
+        power::raise_tombstone,
         timeline::{bad_alias, named_aliases},
     },
 };
@@ -335,6 +336,12 @@ impl Services {
                 for (k, v) in over {
                     pl[k] = v.clone();
                 }
+            }
+            // The override is applied on top: a level that it names for the tombstone stays.
+            let named = (req.power_level_content_override.as_ref())
+                .and_then(|over| over.get("events")?.get("m.room.tombstone"));
+            if rules.authorization.explicitly_privilege_room_creators && named.is_none() {
+                raise_tombstone(&mut pl);
             }
             self.send_local_event_locked(
                 &mut ctx,
