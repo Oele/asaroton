@@ -82,9 +82,9 @@ pub struct FederationConfig {
     /// again for the first time (the waits double from there). Five times as long a part of a state
     /// that cannot be fetched holds up its room. Zero selects the default.
     pub unchecked_event_retry_secs: u32,
-    /// Seconds for which an incoming transaction that fails on a local error is answered with
-    /// an error at least (with three failed attempts at least), so that its sender sends it
-    /// again; after that it is taken in without what fails. Zero selects the default.
+    /// Seconds for which the incoming transactions of a server that fail on a local error are
+    /// answered with an error at least, so that it sends them again; after that an event or EDU
+    /// that has failed three times is left out. Zero selects the default.
     pub local_failure_retry_secs: u32,
 }
 
@@ -145,9 +145,10 @@ pub struct Federation {
     policy_down: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
     /// What goes on around the device lists of users on other servers.
     device_lists: device_lists::DeviceLists,
-    /// Incoming transactions answered with an error because of a local error (see
+    /// Events and EDUs whose transaction was answered with an error because of a local error (see
     /// `failed_txns`).
-    failed_transactions: failed_txns::FailedTransactions,
+    failed_parts: failed_txns::FailedParts,
+    test_write: failed_txns::TestWrite,
     /// Rooms of version 1 whose state was resolved by approximation since the start: each
     /// is reported once (see `resolve_states`).
     approximated_rooms: dashmap::DashSet<ruma::OwnedRoomId>,
@@ -218,7 +219,8 @@ impl Federation {
             policy_down: dashmap::DashMap::new(),
             device_lists: device_lists::DeviceLists::default(),
             approximated_rooms: dashmap::DashSet::new(),
-            failed_transactions: failed_txns::FailedTransactions::default(),
+            failed_parts: failed_txns::FailedParts::default(),
+            test_write: failed_txns::TestWrite::default(),
             weak_self: std::sync::OnceLock::new(),
         });
         let _ = fed.weak_self.set(Arc::downgrade(&fed));
@@ -273,9 +275,7 @@ impl Federation {
                         .policy_down
                         .retain(|_, at| at.elapsed() < std::time::Duration::from_mins(5));
                     cache_owner.device_lists.prune();
-                    cache_owner
-                        .failed_transactions
-                        .prune(std::time::Instant::now());
+                    cache_owner.failed_parts.prune(std::time::Instant::now());
                 }
             },
         );

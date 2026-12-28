@@ -596,10 +596,11 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   incoming transaction failed on a local error"). On the next attempt, events that were stored
   are skipped, and a to-device message whose `message_id` was taken in before is not delivered
   again (those IDs are kept for a day). What is wrong with an event itself still gets a 200
-  with that event's error. A transaction that has failed three times, the first time
-  `federation.local_failure_retry_secs` (600 by default) ago, is taken in at its next attempt
-  without what fails, which is logged as a warning ("taken in without what fails"): an error
-  that does not go away must not hold up that server for good.
+  with that event's error. An event or EDU that fails again after three failures, the first of
+  that server at least `federation.local_failure_retry_secs` (300 by default) ago, is left out
+  and logged as a warning ("keeps failing on a local error and is left out"): an error that does
+  not go away must not hold up that server for good. Failures count only while the database takes
+  another write, so nothing is left out in an outage of it, however long.
 - Inbound federation: an event is checked against the events it cites as its authorisation.
   When one of those cannot be obtained (the server that has to hand it over is down, or it
   is signed with a key that nobody can produce at the moment) the event cannot be checked.

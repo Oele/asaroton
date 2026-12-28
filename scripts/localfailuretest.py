@@ -8,13 +8,17 @@ again: to-device messages (room keys) were lost for good. And a local error whil
 fetched an event's missing predecessors was incorrectly reported as a refusal by the remote server.
 
 Now a local error fails the whole transaction: 500, nothing noted as received, and the sender
-sends it again under the same ID. On that attempt, what was taken in the first time is not taken
+sends it again. On that attempt, what was taken in the first time is not taken
 in twice: events that are stored are skipped, and a to-device message whose `message_id` came
 before is not delivered again. What is wrong with an event itself (a bad signature, failed auth
-rules) is still a 200 with the event's error. And a transaction that keeps failing is taken in
-without what fails, after three failed attempts and the retry window
-(`federation.local_failure_retry_secs`, 3 s here), so that it does not hold up its sender for
-good.
+rules) is still a 200 with the event's error.
+
+An event or EDU that keeps failing is left out (tracker issue 727), after three failed attempts
+and the retry window (`federation.local_failure_retry_secs`, 3 s here), so that it does not hold
+up its sender for good. It is counted by itself: Synapse gives what it sends again another
+transaction ID after some time. While the database takes no writes nothing is counted, and
+everything arrives when it does again: PostgreSQL's default for the database is then read only,
+MySQL's schema is, and on SQLite another connection holds the lock for writing.
 
 The failures are made on purpose: a debug build with `ASAROTON_TEST_LOCAL_FAILURES` set fails an
 event or EDU marked with `"asaroton_test_fail_locally": N` the first N times, as if the database
@@ -23,17 +27,40 @@ had not answered.
 The lab: Alice on the homeserver, Bob on a mock server, in one room. Bob's server sends
 transactions with marked events and to-device messages for Alice.
 
-Needs what scripts/fedlab.py needs, and a debug build. Takes about fifteen seconds.
+Needs what scripts/fedlab.py needs, and a debug build. Takes up to a minute.
 
 Usage: scripts/localfailuretest.py [--keep]
 """
-import collections, os, re, time, urllib.parse, uuid
+import collections, contextlib, os, re, sqlite3, threading, time, urllib.parse, uuid
 
-from fedlab import SQL_FALSE, SQL_TRUE, check, query, run_lab, signed_event, sql_json
+from fedlab import BACKEND, SQL_FALSE, SQL_TRUE, check, psql, query, run_lab, signed_event, sql_json, wait_for
 
 os.environ["ASAROTON_TEST_LOCAL_FAILURES"] = "1"
 MARKER = "asaroton_test_fail_locally"
 WINDOW = 3  # federation.local_failure_retry_secs in this lab
+
+
+@contextlib.contextmanager
+def no_writes(hs):
+    """The homeserver's database takes no writes in here."""
+    if BACKEND == "sqlite":
+        with contextlib.closing(sqlite3.connect(hs.sqlite_file, isolation_level=None)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            yield
+        return
+
+    def set_read_only(on):
+        if BACKEND == "mysql":
+            query(f"ALTER SCHEMA {hs.database} READ ONLY = {on:d}")
+            return
+        psql(f"ALTER DATABASE {hs.database} SET default_transaction_read_only = {on}")
+        psql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{hs.database}'")
+
+    set_read_only(True)
+    try:
+        yield
+    finally:
+        set_read_only(False)
 
 
 def run(hs, peers):
@@ -173,28 +200,82 @@ def run(hs, peers):
           f"failed auth rules: 200, and the event kept as rejected ({errors.get(unauthorised)!r}, {stored(unauthorised)})")
     check(noted(txn), "the transaction is noted as received")
 
-    print(f"-- a transaction that keeps failing is taken in without what fails ({WINDOW} s, three attempts)")
+    print(f"-- an event that keeps failing is left out, also when each attempt has an ID of its own ({WINDOW} s, three attempts)")
+    failures = 3  # of the attempts so far
     stuck, stuck_ev = from_bob({"msgtype": "m.text", "body": "always fails", MARKER: 1000})
     note = f"td-{uuid.uuid4().hex[:8]}"
-    txn = f"stuck-{uuid.uuid4().hex}"
     began = time.time()
-    answers = [send(txn, [stuck_ev], [to_device(note)])[0] for _ in range(4)]
+    answers = [send(f"stuck{n}-{uuid.uuid4().hex}", [stuck_ev], [to_device(note)])[0] for n in range(4)]
     quick = time.time() - began < WINDOW - 0.5
+    failures += answers.count(500)
     check(answers == [500] * 4 or not quick, f"three failures within the window are not enough: four attempts, four 500s ({answers}, {time.time() - began:.1f} s)")
     time.sleep(max(0.0, began + WINDOW + 0.2 - time.time()))
+    txn = f"stuck-{uuid.uuid4().hex}"
     st, r = send(txn, [stuck_ev], [to_device(note)])
     check(st == 200 and "made on purpose" in r.get("pdus", {}).get(stuck, {}).get("error", ""),
           f"after the window: 200, with the event's error ({st}, {r})")
     check(noted(txn) and stored(stuck) is None, f"noted as received, without the event ({stored(stuck)})")
     sync()
     check(seen["to_device"][note] == 1, f"the to-device message in it is delivered, once ({seen['to_device'][note]})")
-    lines = hs.log_lines("taken in without what fails")
-    check(len(lines) == 1 and txn in lines[0] and mock.name in lines[0], f"the server says so once, with the sender and the transaction ({len(lines)})")
+    lines = hs.log_lines("is left out, so that it holds up its sender no longer")
+    check(len(lines) == 1 and stuck in lines[0] and mock.name in lines[0], f"the server says so once, with the sender and the event ({len(lines)})")
+
+    print("-- an event and a to-device message that both keep failing, with others around them")
+    before, before_ev = from_bob({"msgtype": "m.text", "body": "before"})
+    fails, fails_ev = from_bob({"msgtype": "m.text", "body": "always fails too", MARKER: 1000}, prev=[before])
+    after, after_ev = from_bob({"msgtype": "m.text", "body": "after"}, prev=[before])
+    notes = [f"td-{uuid.uuid4().hex[:8]}" for _ in range(3)]
+    began, answers = time.time(), []
+    while 200 not in answers and len(answers) < 20:
+        st, r = send(f"two{len(answers)}-{uuid.uuid4().hex}", [before_ev, fails_ev, after_ev],
+                     [to_device(notes[0]), to_device(notes[1], fail=1000), to_device(notes[2])])
+        answers.append(st)
+        time.sleep(0.5)
+    failures += answers.count(500)
+    results = r.get("pdus", {})
+    check(set(answers[:-1]) == {500} and answers[-1] == 200 and time.time() - began > WINDOW, f"answered with 200 in the end ({answers})")
+    check((results.get(before), results.get(after)) == ({}, {}) and "made on purpose" in results.get(fails, {}).get("error", ""),
+          f"with an error for the event that fails ({results})")
+    latest[:] = [after]
+    sync()
+    got = [seen["timeline"][e] for e in (before, fails, after)], [seen["to_device"][n] for n in notes]
+    check(got == ([1, 0, 1], [1, 0, 1]), f"Alice gets the others once each ({got})")
+
+    print("-- a database that takes no writes, for longer than the window")
+    waits, waits_ev = from_bob({"msgtype": "m.text", "body": "written in an outage"})
+    note = f"td-{uuid.uuid4().hex[:8]}"
+    began, answers = time.time(), []
+
+    def attempt():
+        st, _ = send(f"outage-{uuid.uuid4().hex}", [waits_ev], [to_device(note)])
+        answers.append((st, round(time.time() - began, 1)))
+
+    with no_writes(hs):
+        for _ in range(2):
+            attempts = [threading.Thread(target=attempt) for _ in range(4)]
+            for one in attempts:
+                one.start()
+            for one in attempts:
+                one.join()
+            time.sleep(max(0.0, began + WINDOW + 0.5 - time.time()))
+    failures += len(answers)
+    check([st for st, _ in answers] == [500] * 8, f"every attempt is answered with 500 ({answers})")
+    check(hs.log_lines("the database takes no writes"), "since the database takes no writes")
+
+    def arrives():
+        attempt()
+        return answers[-1][0] == 200
+
+    check(wait_for(arrives, 30), f"when it does again, the transaction is taken in ({answers[8:]})")
+    failures += len(answers) - 9
+    latest[:] = [waits]
+    sync()
+    check((seen["timeline"][waits], seen["to_device"][note]) == (1, 1),
+          f"and nothing is lost ({seen['timeline'][waits]}, {seen['to_device'][note]})")
 
     print("-- the log")
     failed = hs.log_lines("an incoming transaction failed on a local error")
-    expected = 3 + answers.count(500)
-    check(len(failed) == expected, f"one warning per failed attempt ({len(failed)} of {expected})")
+    check(len(failed) == failures, f"one warning per failed attempt ({len(failed)} of {failures})")
     check(all(mock.name in l and "txn_id=" in l and "error=" in l for l in failed), "each with the sender, the transaction and the error")
     check(not hs.log_lines("missing predecessors after backfill"), "no event refused for want of its prev events")
 

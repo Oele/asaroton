@@ -72,6 +72,14 @@ impl Error {
         }
     }
 
+    /// Whether the database had no room left.
+    pub(crate) fn is_full(&self) -> bool {
+        match self {
+            Error::Store(e) | Error::Service(asaroton_service::Error::Store(e)) => e.is_full(),
+            _ => false,
+        }
+    }
+
     /// Whether another server could not be reached, or stopped answering.
     pub(crate) fn is_no_answer(&self) -> bool {
         matches!(self, Error::Transport(..) | Error::Discovery(..))

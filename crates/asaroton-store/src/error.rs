@@ -115,6 +115,26 @@ impl Error {
     }
 }
 
+impl Error {
+    /// Whether the database had no room for what was written. That says nothing about what it was,
+    /// and a smaller write may still go well.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        let Error::Database(sqlx::Error::Database(d)) = self else {
+            return false;
+        };
+        #[cfg(feature = "sqlite")]
+        if let Some(sqlite) = d.try_downcast_ref::<sqlx::sqlite::SqliteError>() {
+            return sqlite_primary_code(sqlite) == Some(13);
+        }
+        #[cfg(feature = "mysql")]
+        if let Some(mysql) = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+            return matches!(mysql.number(), 1021 | 1114);
+        }
+        d.code().is_some_and(|code| code == "53100")
+    }
+}
+
 /// Another connection has the lock: BUSY or LOCKED.
 #[cfg(feature = "sqlite")]
 pub(crate) fn sqlite_contention(error: &sqlx::sqlite::SqliteError) -> bool {
@@ -149,7 +169,7 @@ fn transient_mysql_number(number: u16) -> bool {
         // Somebody else holds a lock.
         | 1205 | 1689 | 3572
         // The server takes no writes at the moment, or ended the statement or the session.
-        | 1290 | 1317 | 1836 | 1874 | 3024 | 3169
+        | 1290 | 1317 | 1836 | 1874 | 3024 | 3169 | 3989
     )
 }
 

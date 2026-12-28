@@ -257,9 +257,10 @@ pub struct FederationConfig {
     pub unchecked_event_retry_secs: Option<u32>,
     /// An incoming transaction that fails on a fault of this server (the database did not
     /// answer in time) is answered with an error, so that the sending server sends it again.
-    /// Once it has failed three times, the first time at least this many seconds ago, it is
-    /// taken in without what fails: so that an error that does not go away does not hold up
-    /// that server for good. The default is 600.
+    /// An event or EDU that fails again after three failures is left out, once that server's
+    /// first failure is at least this many seconds ago: so that an error that does not go away
+    /// does not hold up that server for good. Failures count only while the database takes other
+    /// writes. The default is 300.
     #[serde(default)]
     pub local_failure_retry_secs: Option<u32>,
 }

@@ -47,7 +47,7 @@ use serde_json::Value;
 use crate::{
     Error, Federation, Result,
     around::{Before, Places, changes, state_map},
-    failed_txns,
+    failed_txns::{self, Part},
     for_servers::BATCH,
     join::auth_events_first,
     keys::{KeySource, named_keys, signed_at},
@@ -357,6 +357,9 @@ async fn unless_it_panics<T>(taking_in: impl Future<Output = Result<T>>) -> Resu
 struct LocalFailure {
     what: String,
     error: String,
+    /// How often it was there so far, and since when transactions of this server fail. `None` when
+    /// the database takes no writes at all.
+    counted: Option<(u32, std::time::Duration)>,
 }
 
 /// The type of an EDU, for the log.
@@ -463,25 +466,12 @@ impl Federation {
         // retries for ordinary local errors would otherwise have run out.
         self.joins_in_progress.wait(by_room.keys()).await?;
 
-        let window = match self.config.local_failure_retry_secs {
-            0 => failed_txns::WINDOW,
-            secs => std::time::Duration::from_secs(u64::from(secs)),
-        };
-        let strict =
-            self.failed_transactions
-                .may_fail(origin, &txn_id, window, std::time::Instant::now());
-        let mut swallowed = None;
-        let results = match self
-            .take_in_transaction(origin, by_room, &req.edus, strict, &mut swallowed)
-            .await
-        {
+        let results = match self.take_in_transaction(origin, by_room, &req.edus).await {
             Ok(results) => results,
             Err(failure) => {
-                let (attempts, since) =
-                    self.failed_transactions
-                        .failed(origin, &txn_id, std::time::Instant::now());
+                let (attempts, since) = failure.counted.unzip();
                 tracing::warn!(
-                    %origin, txn_id, attempts, since_secs = since.as_secs(), at = failure.what, error = failure.error,
+                    %origin, txn_id, attempts, since_secs = since.map(|s| s.as_secs()), at = failure.what, error = failure.error,
                     "an incoming transaction failed on a local error and is answered with an error, so that it is sent again"
                 );
                 return Err(Error::Service(asaroton_service::Error::matrix(
@@ -491,23 +481,12 @@ impl Federation {
                 )));
             }
         };
-        let earlier = self
-            .failed_transactions
-            .forget(origin, &txn_id, std::time::Instant::now());
-        match (swallowed, earlier) {
-            (Some(failure), Some((attempts, since))) => tracing::warn!(
-                %origin, txn_id, attempts, since_secs = since.as_secs(), at = failure.what, error = failure.error,
-                "an incoming transaction keeps failing on a local error; it is taken in without what fails, so that it holds up its sender no longer"
-            ),
-            (Some(failure), None) => tracing::warn!(
-                %origin, txn_id, at = failure.what, error = failure.error,
-                "an incoming transaction met a local error and is taken in without what failed: too many transactions are failing to count this one"
-            ),
-            (None, Some((attempts, since))) => tracing::info!(
-                %origin, txn_id, attempts, since_secs = since.as_secs(),
-                "an incoming transaction that failed on a local error was taken in when it came again"
-            ),
-            (None, None) => {}
+        let now = std::time::Instant::now();
+        if let Some(since) = self.failed_parts.forget(origin, now) {
+            tracing::info!(
+                %origin, txn_id, since_secs = since.as_secs(),
+                "an incoming transaction is done, after one or more that failed on a local error"
+            );
         }
 
         let resp = send_transaction_message::v1::Response::new(results);
@@ -531,8 +510,6 @@ impl Federation {
         origin: &ServerName,
         by_room: RoomPdus,
         edus: &[ruma::serde::Raw<Edu>],
-        strict: bool,
-        swallowed: &mut Option<LocalFailure>,
     ) -> std::result::Result<PduResults, LocalFailure> {
         let mut results = PduResults::new();
         let mut allowance = Allowance::default();
@@ -566,6 +543,7 @@ impl Federation {
                             .and_then(|e| e.as_str())
                             .and_then(|s| OwnedEventId::try_from(s).ok())
                     });
+                // In a box: it is some 17 kB, which the transaction would carry all along.
                 match unless_it_panics(Box::pin(self.handle_incoming_pdu(
                     origin,
                     &room_id,
@@ -591,17 +569,11 @@ impl Federation {
                     }
                     Err(e) => {
                         if e.is_local() {
-                            let failure = LocalFailure {
-                                what: event_id_hint.as_ref().map_or_else(
-                                    || format!("a PDU in {room_id}"),
-                                    ToString::to_string,
-                                ),
-                                error: e.to_string(),
+                            let (what, part) = match &event_id_hint {
+                                Some(id) => (id.to_string(), Part::of(id.as_str())),
+                                None => (format!("a PDU in {room_id}"), Part::of(raw.get())),
                             };
-                            if strict {
-                                return Err(failure);
-                            }
-                            swallowed.get_or_insert(failure);
+                            self.leave_out_or_fail(origin, part, what, &e).await?;
                         }
                         if matches!(&e, Error::Rejected(why) if why == UNKNOWN_ROOM || why == NOT_IN_ROOM)
                         {
@@ -647,19 +619,65 @@ impl Federation {
             .await;
             if let Err(e) = done {
                 if e.is_local() {
-                    let failure = LocalFailure {
-                        what: kind.to_owned(),
-                        error: e.to_string(),
-                    };
-                    if strict {
-                        return Err(failure);
-                    }
-                    swallowed.get_or_insert(failure);
+                    let part = Part::of(json);
+                    self.leave_out_or_fail(origin, part, kind.to_owned(), &e)
+                        .await?;
                 }
                 tracing::warn!(%origin, edu_type = kind, error = %e, "failed to process EDU");
             }
         }
         Ok(results)
+    }
+
+    /// What becomes of an event or EDU that met a local error: it is left out (`Ok`), or the
+    /// transaction fails and is sent again. See `failed_txns`.
+    async fn leave_out_or_fail(
+        &self,
+        origin: &ServerName,
+        part: Part,
+        what: String,
+        error: &Error,
+    ) -> std::result::Result<(), LocalFailure> {
+        let window = match self.config.local_failure_retry_secs {
+            0 => failed_txns::WINDOW,
+            secs => std::time::Duration::from_secs(u64::from(secs)),
+        };
+        // On a full disk a smaller write may still go well.
+        let counts = !error.is_full() && self.database_takes_writes().await;
+        let now = std::time::Instant::now();
+        if counts && self.failed_parts.is_to_blame(origin, part, window, now) {
+            tracing::warn!(
+                %origin, at = what, %error,
+                "an event or EDU keeps failing on a local error and is left out, so that it holds up its sender no longer"
+            );
+            return Ok(());
+        }
+        Err(LocalFailure {
+            what,
+            error: error.to_string(),
+            counted: counts.then(|| self.failed_parts.failed(origin, part, now)),
+        })
+    }
+
+    /// Whether the database takes a write that has nothing to do with what other servers send, and
+    /// takes it soon: the position of an application service that does not exist. That one is
+    /// answered when it is on the disk, and nothing reads it.
+    async fn database_takes_writes(&self) -> bool {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+        let write = async {
+            // Another value each time, or there is nothing to write.
+            let now = asaroton_store::now_ts();
+            let service = "asaroton: does the database take writes";
+            let write = self.services.store.set_appservice_position(service, now);
+            let why = match tokio::time::timeout(SOON, write).await {
+                Ok(Ok(())) => return true,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "no answer within 5 seconds".to_owned(),
+            };
+            tracing::warn!(error = why, "the database takes no writes");
+            false
+        };
+        self.test_write.goes_well(write).await
     }
 
     fn note_event_for_foreign_room(&self, origin: &ServerName, room_id: &RoomId) {
