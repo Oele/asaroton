@@ -19,13 +19,16 @@ The lab: Alice's room on the homeserver, Bob on a mock server.
   Then the mock starts serving P, and X, Y, Z and W have to turn up for Alice. W, which V
   already builds on, must not become a loose end of the room.
 
-Needs what scripts/fedlab.py needs. Takes about twenty seconds.
+And when the database fails while the events that cite an accepted one are looked at, that look is
+done again: each of them turns up, once, also those that had passed before the failure.
+
+Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/fedrechecktest.py [--keep]
 """
-import re, time, urllib.parse, uuid
+import os, re, time, urllib.parse, uuid
 
-from fedlab import SQL_TRUE, check, query, run_lab, signed_event, wait_for
+from fedlab import SQL_TRUE, RoomThere, check, query, run_lab, signed_event, wait_for
 
 RETRY_SECS = 2
 
@@ -164,6 +167,40 @@ def run(hs, peers):
     # Alice's next message ties up what loose ends there are.
     hs.message(token, room_id, "tying up")
     check(len(loose_ends()) == 1, f"after a local message the room has one end again ({len(loose_ends())})")
+
+    broken_off(hs, token, mock)
+
+
+def broken_off(hs, token, mock):
+    print("-- a failure of our own in the look at what cites an accepted event")
+    there, _, bob = RoomThere.made(mock, hs, token, "admin", "bob")
+    refuse = lambda handler: handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})
+    name = lambda name, **more: there.write(bob, "m.room.member", {"membership": "join", "displayname": name}, [start], state_key=bob, **more)
+    start = there.last
+    withheld = name("kept back")
+    there.instead.update({("event", withheld): refuse, "event_auth": refuse})
+    aside = name("set aside", auth=there.after[withheld])
+    failing = {"asaroton_test_fail_locally": 1}
+    texts = [there.write(bob, "m.room.message", {"msgtype": "m.text", "body": body, **more}, [start], auth=there.after[aside])
+             for body, more in (("before it", {}), ("at it", failing), ("after it", {}))]
+    since = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, token)[1]["next_batch"]
+    there.push(aside, *texts)
+    places = lambda: {row[0]: (row[1], row[2]) for row in query(f"SELECT event_id, rejected, stream_ordering FROM events WHERE room_id = '{there.room_id}' AND NOT outlier")}
+    check(all(places().get(i, ("",))[0] == SQL_TRUE for i in texts), "three messages are rejected for citing what was set aside")
+    # From here on the marked one fails once, as if the database did not answer.
+    hs.stop()
+    os.environ["ASAROTON_TEST_LOCAL_FAILURES"] = "1"
+    hs.start()
+    there.instead.clear()
+    accepted = lambda event_id: places().get(event_id, (SQL_TRUE,))[0] != SQL_TRUE
+    check(wait_for(lambda: accepted(texts[0]), 40, 0.1), "what it cites can be had, and the first is accepted")
+    first = places()[texts[0]]
+    check(wait_for(lambda: all(map(accepted, texts)), 60, 0.3), f"and so are those from the failure on ({[accepted(i) for i in texts]})")
+    check(wait_for(lambda: query(f"SELECT event_id FROM events_awaiting_auth WHERE room_id = '{there.room_id}'") == [], 40, 0.3), "nothing waits any more")
+    check(places()[texts[0]] == first, "the first is where it was")
+    room = hs.req("GET", f"/_matrix/client/v3/sync?timeout=0&since={since}", None, token)[1]["rooms"]["join"][there.room_id]
+    seen = [e["content"].get("body") for e in room["timeline"]["events"] if e["type"] == "m.room.message"]
+    check(seen == ["before it", "at it", "after it"], f"a client gets each once ({seen})")
 
 
 if __name__ == "__main__":

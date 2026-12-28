@@ -202,13 +202,13 @@ impl Federation {
         }
         let rules = room_version::rules(&room.room_version)?;
         if !stored.outlier {
-            // It has been placed meanwhile: it came in once more, with a later event.
-            store.forget_awaiting_auth(&row.event_id).await?;
+            // It has been placed meanwhile: it came in once more, with a later event. Or a look at
+            // what cites it was broken off: what was accepted in that is no longer rejected.
             if !stored.pdu.rejected() {
                 let _guard = services.lock_room(room_id).await;
                 self.recheck_rejected(room_id, &rules, row.first_ts).await?;
             }
-            return Ok(());
+            return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         }
 
         // Can the auth events be had now? The server that delivered the event is asked, then
@@ -309,9 +309,10 @@ impl Federation {
                 tracing::info!(event_id = %row.event_id, %room_id, sender = %pdu.sender(), %reason, "an event that had been set aside could be checked now, and is rejected");
             }
             Outcome::Accepted | Outcome::SoftFailed | Outcome::AlreadyKnown => {
-                store.forget_awaiting_auth(&row.event_id).await?;
                 tracing::info!(event_id = %row.event_id, %room_id, sender = %pdu.sender(), %via, "an event that had been set aside could be checked now, and is accepted");
                 self.recheck_rejected(room_id, &rules, row.first_ts).await?;
+                // Only now: until then the event is what leads back to those that cite it.
+                store.forget_awaiting_auth(&row.event_id).await?;
             }
         }
         Ok(())
@@ -377,7 +378,8 @@ impl Federation {
     /// Send the events of a room that were rejected since `since` through the pipeline once
     /// more, oldest first: the ones rejected only for citing an event that could not be
     /// checked then pass now. An event that is rejected for a reason of its own is rejected
-    /// again. The caller holds the room's lock. Returns how many events are accepted now.
+    /// again. The caller holds the room's lock. Returns how many events are accepted now. A failure
+    /// of our own (the database did not answer) is passed on, so that the look is done again.
     pub(crate) async fn recheck_rejected(
         &self,
         room_id: &RoomId,
@@ -431,6 +433,7 @@ impl Federation {
             {
                 Ok(Outcome::Accepted | Outcome::SoftFailed) => restored += 1,
                 Ok(_) => {}
+                Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     tracing::debug!(event_id = %ev.pdu.event_id(), error = %e, "looking again at a rejected event failed");
                 }
