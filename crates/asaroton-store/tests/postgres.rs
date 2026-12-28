@@ -5767,6 +5767,10 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(first.get(&room), Some(&bob_join));
+    // Only who is out of a room forgets it.
+    store.set_forgotten(&room, bob, true).await.unwrap();
+    let there = store.get_membership(&room, bob).await.unwrap();
+    assert!(!there.unwrap().forgotten);
 
     // An invite counts too, for the user and for their server.
     let invite = d

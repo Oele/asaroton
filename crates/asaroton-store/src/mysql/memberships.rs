@@ -363,7 +363,8 @@ impl MySqlStore {
         let user = user.as_str().as_bytes();
         sqlx::query(
             "UPDATE room_memberships m JOIN rooms r ON r.id=m.room_pk SET m.forgotten=?
-             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=?"
+             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=?
+               AND CAST(m.membership AS BINARY) IN (_binary'leave',_binary'ban')"
         ).bind(forgotten).bind(room).bind(room).bind(user).bind(user).execute(&self.pool).await?;
         Ok(())
     }

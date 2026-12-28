@@ -1321,7 +1321,7 @@ impl Federation {
     ) -> Result<()> {
         use ruma::api::federation::membership::{create_knock_event, prepare_knock_event};
         let services = &self.services;
-        services.check_room_not_leaving(room_id).await?;
+        services.check_room_admission(room_id).await?;
         let mut failed = None;
         let mut candidates = remote_via_servers(via, &services.config.server_name).collect();
         let make_knock = |server| {

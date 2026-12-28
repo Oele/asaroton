@@ -137,6 +137,10 @@ async fn populate(store: &MySqlStore, f: &Fixture) {
             .forgotten
     );
     store.set_forgotten(&f.lower, &f.bob, true).await.unwrap();
+    // Only who is out of a room forgets it.
+    store.set_forgotten(&f.lower, &f.other, true).await.unwrap();
+    let there = store.get_membership(&f.lower, &f.other).await.unwrap();
+    assert!(!there.unwrap().forgotten);
     store
         .set_forgotten(room_id!("!absent:example.org"), &f.other, true)
         .await

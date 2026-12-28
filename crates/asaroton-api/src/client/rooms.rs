@@ -498,14 +498,10 @@ pub async fn members(
                     .and_then(|m| m.as_str())
                     .map(|m| m.to_owned().into())
             });
-        if let Some(w) = &want
-            && m.as_ref() != Some(w)
-        {
-            continue;
-        }
-        if let Some(n) = &not
-            && m.as_ref() == Some(n)
-        {
+        // With both filters, whoever passes one of them.
+        let is_wanted = want.as_ref().is_some_and(|w| m.as_ref() == Some(w));
+        let is_not_the_other = not.as_ref().is_some_and(|n| m.as_ref() != Some(n));
+        if (want.is_some() || not.is_some()) && !is_wanted && !is_not_the_other {
             continue;
         }
         chunk.push(raw(&client_event(ev))?);

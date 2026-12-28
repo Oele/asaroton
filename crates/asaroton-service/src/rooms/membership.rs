@@ -340,6 +340,7 @@ impl Services {
         if !matches!(join_rule(&ctx)?.as_str(), "knock" | "knock_restricted") {
             return Err(Error::forbidden("This room does not allow knocking."));
         }
+        self.check_room_admission(room_id).await?;
         let content = self.member_content_for(user, "knock", reason).await?;
         self.send_local_event_locked(
             &mut ctx,

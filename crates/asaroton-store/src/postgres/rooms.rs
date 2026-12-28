@@ -1173,7 +1173,8 @@ impl RoomStore for PostgresStore {
         forgotten: bool,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE room_memberships SET forgotten = $3 WHERE room_id = $1 AND user_id = $2",
+            "UPDATE room_memberships SET forgotten = $3
+             WHERE room_id = $1 AND user_id = $2 AND membership IN ('leave', 'ban')",
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())

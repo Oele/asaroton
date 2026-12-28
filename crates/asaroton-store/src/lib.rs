@@ -603,6 +603,8 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         room_ids: &[OwnedRoomId],
         since: StreamOrdering,
     ) -> Result<Vec<Membership>>;
+    /// Only of a room that the user is out of: an invitation or a join that came in between stays
+    /// in sight.
     async fn set_forgotten(
         &self,
         room_id: &RoomId,

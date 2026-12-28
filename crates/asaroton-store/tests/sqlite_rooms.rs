@@ -275,6 +275,9 @@ async fn clients_and_federation_see_membership_transitions_in_the_same_database(
 
     let db = SqliteStore::connect(&url).await.unwrap();
     assert_eq!(db.memberships_for_user(bob).await.unwrap(), vec![member]);
+    // Only who is out of a room forgets it.
+    db.set_forgotten(id, bob, true).await.unwrap();
+    assert!(!db.get_membership(id, bob).await.unwrap().unwrap().forgotten);
     let leave = append_state(
         &db,
         &room,
