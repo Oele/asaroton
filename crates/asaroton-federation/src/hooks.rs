@@ -427,6 +427,31 @@ impl FederationHooks for Hooks {
         server_name: &ruma::ServerName,
         media_id: &str,
     ) -> asaroton_service::Result<(Vec<u8>, String, Option<String>)> {
+        let failed = &self.0.media_failures;
+        if (failed.get(server_name)).is_some_and(|at| at.elapsed() < MEDIA_FAILURE_TTL) {
+            let why = "it did not give another file a moment ago".to_owned();
+            return Err(crate::Error::Transport(server_name.to_owned(), why).into());
+        }
+        let file = self.fetch_media(server_name, media_id).await;
+        if (file.as_ref()).is_err_and(crate::Error::is_no_answer) {
+            failed.insert(server_name.to_owned(), std::time::Instant::now());
+        } else {
+            failed.remove(server_name);
+        }
+        Ok(file?)
+    }
+}
+
+/// How long no files are asked of a server that could not be reached or stopped answering.
+pub(crate) const MEDIA_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Hooks {
+    /// A file of another server: its bytes, type and name.
+    async fn fetch_media(
+        &self,
+        server_name: &ruma::ServerName,
+        media_id: &str,
+    ) -> crate::Result<(Vec<u8>, String, Option<String>)> {
         use ruma::api::federation::authenticated_media::{FileOrLocation, get_content};
         // How much a remote server sends is its own choice: stop reading at what a local
         // upload may be. The authenticated endpoint wraps the file in a multipart body.
@@ -435,11 +460,12 @@ impl FederationHooks for Hooks {
         let resp = match self
             .0
             .client
-            .send_bounded(server_name, req, max.saturating_add(64 * 1024))
+            .send_for_media(server_name, req, max.saturating_add(64 * 1024))
             .await
         {
             Ok(r) => r,
-            Err(e @ crate::Error::TooLarge(..)) => return Err(e.into()),
+            // Asked for it in another way, it would do no better.
+            Err(e) if e.may_pass() || matches!(e, crate::Error::TooLarge(..)) => return Err(e),
             Err(e) => {
                 // Servers without authenticated media (and some test servers) still serve the
                 // legacy unauthenticated endpoint.
@@ -449,12 +475,8 @@ impl FederationHooks for Hooks {
                     server_name,
                     urlencoding_media(media_id)
                 );
-                let (bytes, content_type, disposition) = self
-                    .0
-                    .client
-                    .get_bytes(server_name, &path, max)
-                    .await
-                    .map_err(asaroton_service::Error::from)?;
+                let (bytes, content_type, disposition) =
+                    self.0.client.get_bytes(server_name, &path, max).await?;
                 let filename = disposition.and_then(|d| {
                     d.parse::<ruma::http_headers::ContentDisposition>()
                         .ok()
@@ -465,7 +487,7 @@ impl FederationHooks for Hooks {
         };
         match resp.content {
             FileOrLocation::File(c) if c.file.len() > max => {
-                Err(crate::Error::TooLarge(server_name.to_owned(), max).into())
+                Err(crate::Error::TooLarge(server_name.to_owned(), max))
             }
             FileOrLocation::File(c) => {
                 let filename = c
@@ -483,12 +505,11 @@ impl FederationHooks for Hooks {
                 let (bytes, content_type) = self
                     .0
                     .outbound
-                    .media_location(server_name, &url, max, crate::client::LONG_REQUEST_TIMEOUT)
-                    .await
-                    .map_err(asaroton_service::Error::from)?;
+                    .media_location(server_name, &url, max, crate::client::FOR_MEDIA)
+                    .await?;
                 Ok((bytes, content_type, None))
             }
-            _ => Err(asaroton_service::Error::internal("unknown media response")),
+            _ => Err(crate::Error::Protocol("unknown media response".into())),
         }
     }
 }

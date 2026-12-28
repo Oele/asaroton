@@ -147,9 +147,8 @@ pub struct Services {
     mail_counts: threepid::MailCounts,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
     pub report_alerts: report_alerts::AlertLimiter,
-    /// How many fetches of other servers' media may run at once (each up to the upload limit
-    /// in memory).
-    pub remote_media_permits: tokio::sync::Semaphore,
+    /// The fetches of other servers' media that run, by server.
+    pub(crate) remote_media: places::Places<ruma::OwnedServerName>,
     /// The media IDs that wait for their file.
     pub(crate) pending_uploads: pending_uploads::PendingUploads,
     /// What the copies of media may take on disk.
@@ -268,7 +267,10 @@ impl Services {
             known_clients: known_clients::KnownClients::default(),
             mail_counts: threepid::MailCounts::default(),
             report_alerts: report_alerts::AlertLimiter::default(),
-            remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
+            remote_media: places::Places::new(
+                media::REMOTE_FETCHES_AT_ONCE,
+                media::REMOTE_FETCHES_AT_ONCE_PER_SERVER,
+            ),
             pending_uploads: pending_uploads::PendingUploads::default(),
             copies_limits: Arc::new(media::CopiesLimits::new(&config)),
             arriving_history: rooms::arriving_history::ArrivingHistory::default(),

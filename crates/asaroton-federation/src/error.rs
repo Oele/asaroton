@@ -71,6 +71,11 @@ impl Error {
         }
     }
 
+    /// Whether another server could not be reached, or stopped answering.
+    pub(crate) fn is_no_answer(&self) -> bool {
+        matches!(self, Error::Transport(..) | Error::Discovery(..))
+    }
+
     /// Whether another server failed to give something in a way that may be over later: it could
     /// not be reached, was too busy or had a failure of its own. Not when it said no.
     pub(crate) fn may_pass(&self) -> bool {

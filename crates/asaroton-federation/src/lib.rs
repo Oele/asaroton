@@ -142,6 +142,8 @@ pub struct Federation {
     search_pauses: dashmap::DashMap<ruma::OwnedServerName, keys::SearchPause>,
     /// Servers that did not answer when they were last asked for their keys, and when that was.
     silent_servers: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
+    /// Servers that did not answer when they were last asked for a file, and when that was.
+    media_failures: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
     /// What was left out of rooms that this server joined, as it could not be checked then, whose
     /// turn it is to be looked at again, and what came of it (see `left_out`).
     left_out: dashmap::DashMap<ruma::OwnedRoomId, left_out::LeftOut>,
@@ -219,6 +221,7 @@ impl Federation {
             key_misses: dashmap::DashMap::new(),
             search_pauses: dashmap::DashMap::new(),
             silent_servers: dashmap::DashMap::new(),
+            media_failures: dashmap::DashMap::new(),
             left_out: dashmap::DashMap::new(),
             left_out_turn: tokio::sync::Mutex::default(),
             late_state: dashmap::DashMap::new(),
@@ -267,6 +270,9 @@ impl Federation {
                 cache_owner
                     .silent_servers
                     .retain(|_, at| at.elapsed() < keys::SILENT_TTL);
+                cache_owner
+                    .media_failures
+                    .retain(|_, at| at.elapsed() < hooks::MEDIA_FAILURE_TTL);
                 cache_owner
                     .late_state
                     .retain(|_, late| late.since.elapsed() < std::time::Duration::from_hours(24));
