@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use asaroton_auth::mas::MasClient;
-use asaroton_service::account::Registration;
+use asaroton_service::{account::Registration, profile::check_name_and_picture};
 use axum::{
     Json,
     extract::{Query, State},
@@ -142,6 +142,7 @@ pub async fn provision_user(
             let unset_name = body.get("unset_displayname").and_then(Value::as_bool) == Some(true);
             let set_avatar = body.get("set_avatar_url").and_then(Value::as_str);
             let unset_avatar = body.get("unset_avatar_url").and_then(Value::as_bool) == Some(true);
+            check_name_and_picture(set_name, set_avatar)?;
             let id = user_for(&services, localpart)?;
             // A suspended account keeps its profile (v1.13): the rest of the provisioning
             // goes through, its name and avatar stay.

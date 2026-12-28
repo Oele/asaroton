@@ -20,7 +20,7 @@ use crate::{
 use crate::room_rows::{
     MEMBERSHIP_COLUMNS, MembershipRow, NOT_LEAVING, ROOM_COLUMNS, RoomRow, decode_alias,
 };
-use crate::user_directory::{self, DirectoryUserRow};
+use crate::user_directory::{self, DirectoryUserRow, member_profile_sql};
 
 /// An accepted membership event (`e`) that makes its subject joined or invited. jsonb refuses
 /// the escape `\u0000`, which a remote member event may carry in a display name (tracker issue
@@ -236,11 +236,12 @@ async fn prune_queued_receipts(
 }
 
 /// The joined members of the rooms `$1`, a local user with the name and picture of the profile.
-const EVERYONE: &str = "SELECT m.room_id, m.user_id, m.stream_ordering,
-            CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END AS display_name,
-            CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END AS avatar_url
-     FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
-     WHERE m.room_id = ANY($1) AND m.membership = 'join'";
+const EVERYONE: &str = concat!(
+    "SELECT m.room_id, m.user_id, m.stream_ordering, ",
+    member_profile_sql!(),
+    " FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
+     WHERE m.room_id = ANY($1) AND m.membership = 'join'"
+);
 
 #[async_trait]
 impl RoomStore for PostgresStore {
@@ -553,17 +554,14 @@ impl RoomStore for PostgresStore {
             .iter()
             .map(|(r, u)| (r.as_str(), u.as_str()))
             .unzip();
-        let rows: Vec<DirectoryUserRow> = sqlx::query_as(
-            "SELECT m.room_id, m.user_id,
-                    CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
-                        AS display_name,
-                    CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
-                        AS avatar_url
-             FROM UNNEST($1::text[], $2::text[]) AS w(room_id, user_id)
+        let rows: Vec<DirectoryUserRow> = sqlx::query_as(concat!(
+            "SELECT m.room_id, m.user_id, ",
+            member_profile_sql!(),
+            " FROM UNNEST($1::text[], $2::text[]) AS w(room_id, user_id)
              JOIN room_memberships m ON m.room_id = w.room_id AND m.user_id = w.user_id
               AND m.membership = 'join'
-             LEFT JOIN users u ON u.user_id = m.user_id",
-        )
+             LEFT JOIN users u ON u.user_id = m.user_id"
+        ))
         .bind(rooms)
         .bind(users)
         .fetch_all(&self.pool)

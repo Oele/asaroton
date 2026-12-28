@@ -42,7 +42,7 @@ const SCANS_AT_ONCE: usize = 2;
 /// looked up, and a user matches once for each kind of room and of name.
 const MATCHES_KEPT: usize = 8;
 /// The characters of a display name that count.
-const NAME_CHARS: usize = 512;
+const NAME_CHARS: usize = asaroton_store::MAX_DISPLAY_NAME_CHARS;
 /// The rooms or members that one query is about.
 const BATCH: usize = 500;
 /// The rooms that one query reads everyone of. Many, so that there are few queries: on PostgreSQL

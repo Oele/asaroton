@@ -541,6 +541,9 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   they came here. A room's own lifetime is
   clamped into `allowed_lifetime_min_ms` (default one day; `0` turns it off) and
   `allowed_lifetime_max_ms` (none by default), as MSC1763 describes.
+- A display name can have at most 512 characters and the address of a profile picture 1024 bytes,
+  whoever sets them: a longer one is 400 `M_PROFILE_TOO_LARGE`. Of a longer name that an account has
+  from an earlier version the first 512 characters are shown, and such an address is not shown.
 - Transaction IDs of clients are known for thirty days: a request that is sent again within that
   time is not done twice. So are the changes to the devices and keys of users; of older changes the
   last one of each device stays, which is all that a sync needs. What is older is removed five

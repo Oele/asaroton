@@ -10,7 +10,7 @@ use super::MySqlStore;
 use crate::{
     DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, directory_rooms,
     room_rows::RoomRow,
-    user_directory::{self, DirectoryUserRow},
+    user_directory::{self, DirectoryUserRow, member_profile_sql},
 };
 
 #[cfg(test)]
@@ -35,6 +35,8 @@ const WANTED_ROOMS: &str =
     "JSON_TABLE(?, '$[*]' COLUMNS(room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) w
      JOIN rooms r ON r.room_hash=UNHEX(SHA2(CAST(w.room_id AS BINARY),256))
                  AND r.room_id=CAST(w.room_id AS BINARY)";
+
+const MEMBER_PROFILE: &str = member_profile_sql!();
 
 /// `JOIN` to each room `r` its state events `c` of these types with an empty key. The index gives
 /// each of them at once; asked for all types together it goes through the state of the whole
@@ -219,8 +221,7 @@ impl MySqlStore {
             "SELECT stream_ordering, CONVERT(room_id USING utf8mb4) AS room_id,
                     CONVERT(user_id USING utf8mb4) AS user_id, display_name, avatar_url
              FROM (SELECT r.room_id, m.user_id, m.stream_ordering,
-                          IF(u.id IS NULL, m.display_name, u.display_name) AS display_name,
-                          IF(u.id IS NULL, m.avatar_url, u.avatar_url) AS avatar_url
+                          {MEMBER_PROFILE}
                    FROM {WANTED_ROOMS}
                    JOIN room_memberships m ON m.room_pk=r.id
                     AND CAST(m.membership AS BINARY)=_binary'join'
@@ -256,8 +257,7 @@ impl MySqlStore {
         let sql = format!(
             "SELECT STRAIGHT_JOIN CONVERT(r.room_id USING utf8mb4) AS room_id,
                     CONVERT(m.user_id USING utf8mb4) AS user_id,
-                    IF(u.id IS NULL, m.display_name, u.display_name) AS display_name,
-                    IF(u.id IS NULL, m.avatar_url, u.avatar_url) AS avatar_url
+                    {MEMBER_PROFILE}
              FROM {WANTED_ROOMS}
              JOIN room_memberships m ON m.room_pk=r.id
               AND CAST(m.membership AS BINARY)=_binary'join'
@@ -274,11 +274,10 @@ impl MySqlStore {
         if members.is_empty() {
             return Ok(Vec::new());
         }
-        let rows: Vec<DirectoryUserRow> = sqlx::query_as(
+        let sql = format!(
             "SELECT STRAIGHT_JOIN CONVERT(r.room_id USING utf8mb4) AS room_id,
                     CONVERT(m.user_id USING utf8mb4) AS user_id,
-                    IF(u.id IS NULL, m.display_name, u.display_name) AS display_name,
-                    IF(u.id IS NULL, m.avatar_url, u.avatar_url) AS avatar_url
+                    {MEMBER_PROFILE}
              FROM JSON_TABLE(?, '$[*]' COLUMNS(
                       room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$[0]',
                       user_id LONGTEXT CHARACTER SET utf8mb4 PATH '$[1]')) w
@@ -288,11 +287,12 @@ impl MySqlStore {
               AND m.user_hash=UNHEX(SHA2(CAST(w.user_id AS BINARY),256))
               AND m.user_id=CAST(w.user_id AS BINARY)
               AND CAST(m.membership AS BINARY)=_binary'join'
-             LEFT JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id",
-        )
-        .bind(Json(members))
-        .fetch_all(&self.pool)
-        .await?;
+             LEFT JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id"
+        );
+        let rows: Vec<DirectoryUserRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(Json(members))
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter().map(DirectoryUser::try_from).collect()
     }
 

@@ -4,7 +4,7 @@ use super::SqliteStore;
 use crate::{
     DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, directory_rooms,
     room_rows::{ROOM_COLUMNS, RoomRow},
-    user_directory::{self, DirectoryUserRow},
+    user_directory::{self, DirectoryUserRow, member_profile_sql},
 };
 use futures::stream::BoxStream;
 use ruma::{OwnedRoomId, OwnedUserId};
@@ -141,11 +141,12 @@ pub(super) async fn open_rooms(
 
 /// The joined members of the rooms in the JSON list `?1`, a local user with the name and picture of
 /// the profile.
-const EVERYONE: &str = "SELECT m.room_id, m.user_id, m.stream_ordering,
-            CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END AS display_name,
-            CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END AS avatar_url
-     FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
-     WHERE m.room_id IN (SELECT value FROM json_each(?1)) AND m.membership = 'join'";
+const EVERYONE: &str = concat!(
+    "SELECT m.room_id, m.user_id, m.stream_ordering, ",
+    member_profile_sql!(),
+    " FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
+     WHERE m.room_id IN (SELECT value FROM json_each(?1)) AND m.membership = 'join'"
+);
 
 pub(super) fn everyone_in<'a>(
     store: &'a SqliteStore,
@@ -179,17 +180,14 @@ pub(super) async fn directory_members(
     store: &SqliteStore,
     members: &[(OwnedRoomId, OwnedUserId)],
 ) -> Result<Vec<DirectoryUser>> {
-    let rows: Vec<DirectoryUserRow> = sqlx::query_as(
-        "SELECT m.room_id, m.user_id,
-                CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
-                    AS display_name,
-                CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
-                    AS avatar_url
-         FROM json_each(?) w CROSS JOIN room_memberships m
+    let rows: Vec<DirectoryUserRow> = sqlx::query_as(concat!(
+        "SELECT m.room_id, m.user_id, ",
+        member_profile_sql!(),
+        " FROM json_each(?) w CROSS JOIN room_memberships m
            ON m.room_id = json_extract(w.value, '$[0]')
           AND m.user_id = json_extract(w.value, '$[1]') AND m.membership = 'join'
-         LEFT JOIN users u ON u.user_id = m.user_id",
-    )
+         LEFT JOIN users u ON u.user_id = m.user_id"
+    ))
     .bind(Json(members))
     .fetch_all(&store.readers)
     .await?;

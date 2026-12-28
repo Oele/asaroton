@@ -127,7 +127,35 @@ impl TryFrom<TokenRow> for AccessToken {
     }
 }
 
-pub(crate) const USER_COLUMNS: &str = "user_id, display_name, avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields";
+/// What is read of a display name: the first [`crate::MAX_DISPLAY_NAME_CHARS`] characters. One that
+/// was stored before there was a limit can be longer.
+macro_rules! name_sql {
+    ($name:literal) => {
+        concat!("substr(", $name, ", 1, 512)")
+    };
+}
+/// The same of the address of a picture: nothing when it is over [`crate::MAX_AVATAR_URL_BYTES`],
+/// as half an address leads nowhere.
+macro_rules! avatar_sql {
+    ($url:literal) => {
+        concat!(
+            "CASE WHEN octet_length(",
+            $url,
+            ") <= 1024 THEN ",
+            $url,
+            " END"
+        )
+    };
+}
+pub(crate) use {avatar_sql, name_sql};
+
+pub(crate) const USER_COLUMNS: &str = concat!(
+    "user_id, ",
+    name_sql!("display_name"),
+    " AS display_name, ",
+    avatar_sql!("avatar_url"),
+    " AS avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields"
+);
 pub(crate) const DEVICE_COLUMNS: &str = "user_id, device_id, display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent";
 pub(crate) const TOKEN_COLUMNS: &str = "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id, oauth_client_id, oauth_scope, legacy_oauth";
 
@@ -159,4 +187,13 @@ pub(crate) fn decode_departure(
         erase,
         since_ts,
     })
+}
+
+#[test]
+fn what_is_read_of_a_profile_is_what_it_can_have() {
+    use crate::{MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS};
+    let name = format!("substr(n, 1, {MAX_DISPLAY_NAME_CHARS})");
+    assert_eq!(name_sql!("n"), name);
+    let avatar = format!("CASE WHEN octet_length(a) <= {MAX_AVATAR_URL_BYTES} THEN a END");
+    assert_eq!(avatar_sql!("a"), avatar);
 }

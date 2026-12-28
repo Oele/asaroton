@@ -4,16 +4,24 @@ use ruma::UserId;
 use sqlx::{MySql, Transaction};
 
 use super::MySqlStore;
-use crate::account_rows::UserRow;
-use crate::{Error, NewUser, Result, User, now_ts};
+use crate::{
+    Error, NewUser, Result, User,
+    account_rows::{UserRow, avatar_sql, name_sql},
+    now_ts,
+};
 
 #[cfg(test)]
 mod tests;
 
-pub(super) const USER_COLUMNS: &str =
-    "CONVERT(user_id USING utf8mb4) AS user_id, display_name, avatar_url,
+pub(super) const USER_COLUMNS: &str = concat!(
+    "CONVERT(user_id USING utf8mb4) AS user_id, ",
+    name_sql!("display_name"),
+    " AS display_name, ",
+    avatar_sql!("avatar_url"),
+    " AS avatar_url,
      is_admin, is_guest, is_deactivated, is_locked, is_suspended,
-     appservice_id, created_ts, profile_fields";
+     appservice_id, created_ts, profile_fields"
+);
 
 fn read_user_sql() -> sqlx::AssertSqlSafe<String> {
     sqlx::AssertSqlSafe(format!(

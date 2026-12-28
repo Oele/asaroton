@@ -7,6 +7,23 @@ use ruma::{OwnedRoomId, OwnedUserId};
 
 use crate::{DirectoryUser, Error, Result};
 
+/// The name and picture of a member `m` of a room: a local user `u` has those of the profile.
+macro_rules! member_profile_sql {
+    () => {
+        concat!(
+            $crate::account_rows::name_sql!(
+                "CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END"
+            ),
+            " AS display_name, ",
+            $crate::account_rows::avatar_sql!(
+                "CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END"
+            ),
+            " AS avatar_url"
+        )
+    };
+}
+pub(crate) use member_profile_sql;
+
 /// A room, the type of one of its two state events that can open it, and that event.
 pub(crate) type OpeningRow = (String, String, String);
 

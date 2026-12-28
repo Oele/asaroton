@@ -1,7 +1,13 @@
 //! Account summaries for the Synapse-compatible account browser.
 use sqlx::AssertSqlSafe;
 
-use crate::{AdminUser, AdminUserOrder, AdminUserQuery, Result, account_rows::UserRow};
+use crate::{
+    AdminUser, AdminUserOrder, AdminUserQuery, Result,
+    account_rows::{UserRow, avatar_sql, name_sql},
+};
+
+const NAME: &str = name_sql!("u.display_name");
+const AVATAR: &str = avatar_sql!("u.avatar_url");
 
 #[derive(sqlx::FromRow)]
 struct SummaryRow {
@@ -181,7 +187,7 @@ impl Listing {
         } else {
             "b.user_id=u.user_id"
         };
-        format!("SELECT {id} AS user_id, u.display_name, u.avatar_url,
+        format!("SELECT {id} AS user_id, {NAME} AS display_name, {AVATAR} AS avatar_url,
             u.is_admin, u.is_guest, u.is_deactivated, u.is_locked, u.is_suspended,
             u.appservice_id, u.created_ts, u.profile_fields, t.kind AS user_type,
             (SELECT MAX(d.last_seen_ts) FROM devices d WHERE {device} AND NOT d.hidden) AS last_seen_ts,

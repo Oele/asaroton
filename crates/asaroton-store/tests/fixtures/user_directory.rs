@@ -208,6 +208,33 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
     assert_eq!(last, [of("!left:there.test", ben)]);
     assert_eq!(db.member_changes(upto, upto).await.unwrap(), []);
 
+    // What an account has from before names and addresses had a limit: of a longer name the first
+    // characters that count, and no address of a picture. As the account itself is read.
+    let name = "É".repeat(asaroton_store::MAX_DISPLAY_NAME_CHARS);
+    let url = format!("mxc://x/{}", "a".repeat(asaroton_store::MAX_AVATAR_URL_BYTES - 8));
+    for (more, avatar) in [("", Some(url.clone())), ("end", None)] {
+        let (name_set, url_set) = (format!("{name}{more}"), format!("{url}{more}"));
+        db.set_profile(ann, Some(Some(&name_set)), Some(Some(&url_set))).await.unwrap();
+        let ann_there = DirectoryUser {
+            avatar_url: avatar.clone(),
+            ..user("!shut:here.test", ann, Some(&name))
+        };
+        let shut = &both[1..];
+        let found = db.directory_users(shut, "@ann").await.unwrap();
+        assert_eq!(found, std::slice::from_ref(&ann_there));
+        assert_eq!(db.directory_users(shut, "end").await.unwrap(), []);
+        assert!(everyone_in(shut).await.contains(&ann_there));
+        let pair = of("!shut:here.test", ann);
+        assert_eq!(db.directory_members(&[pair]).await.unwrap(), [ann_there]);
+        let account = db.get_user(ann).await.unwrap().unwrap();
+        assert_eq!((account.display_name.as_ref(), &account.avatar_url), (Some(&name), &avatar));
+        let everybody = asaroton_store::UserListQuery { limit: 9, ..Default::default() };
+        assert!(db.list_users(&everybody).await.unwrap().0.contains(&account));
+        let everybody = asaroton_store::AdminUserQuery { limit: 9, ..Default::default() };
+        let (listed, _) = db.admin_users(&everybody).await.unwrap();
+        assert!(listed.iter().any(|listed| listed.user == account));
+    }
+
     // The rooms of several users at once: those they are in, not those they left.
     let mut joined: Vec<_> = db
         .joined_memberships_of(&[far.to_owned(), ben.to_owned(), user_id!("@no:x").to_owned()])

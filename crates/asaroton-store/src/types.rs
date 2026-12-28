@@ -25,6 +25,12 @@ pub fn now_ts() -> Ts {
 
 // ------------------------------------------------------------------ users
 
+/// The longest display name of a profile, in characters. The user directory searches as many.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 512;
+/// The longest address of a profile's picture. Together they take at most some 4 KiB of each
+/// member event, which has 64 KiB for everything.
+pub const MAX_AVATAR_URL_BYTES: usize = 1024;
+
 /// A local user account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {

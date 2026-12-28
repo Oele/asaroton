@@ -813,7 +813,7 @@ impl Host for AsarotonHost {
         self.services
             .set_display_name(&user_id, display_name)
             .await
-            .map_err(failed("changing a display name"))
+            .map_err(host_error("changing a display name"))
     }
 
     async fn allow_cross_signing_reset(&self, user_id: &str) -> Result<(), HostError> {

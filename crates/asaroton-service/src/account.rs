@@ -262,6 +262,7 @@ impl Services {
         email: Option<RegistrationEmail<'_>>,
         kind: Option<asaroton_store::AccountKind>,
     ) -> Result<User> {
+        crate::profile::check_name_and_picture(reg.display_name.as_deref(), None)?;
         let password_hash = match &reg.password {
             Some(pw) => Some(self.hash_new_password(pw).await?),
             None => None,

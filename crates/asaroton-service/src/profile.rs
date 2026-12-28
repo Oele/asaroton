@@ -1,11 +1,33 @@
 //! Profiles (display name, avatar), propagated to the user's membership events.
 
-use ruma::{UserId, events::room::member::MembershipState};
+use asaroton_store::{MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS};
+use ruma::{UserId, api::error::ErrorKind, events::room::member::MembershipState};
 
-use crate::{Result, Services};
+use crate::{Error, Result, Services};
+
+/// Refuses a display name or the address of a picture that is too long for a profile. Setting them
+/// does it too: this is for who first has something else to do.
+pub fn check_name_and_picture(name: Option<&str>, url: Option<&str>) -> Result<()> {
+    let refused = |message: String| {
+        let status = http::StatusCode::BAD_REQUEST;
+        Err(Error::matrix(ErrorKind::ProfileTooLarge, status, message))
+    };
+    if name.is_some_and(|name| name.chars().nth(MAX_DISPLAY_NAME_CHARS).is_some()) {
+        return refused(format!(
+            "A display name can have at most {MAX_DISPLAY_NAME_CHARS} characters."
+        ));
+    }
+    if url.is_some_and(|url| url.len() > MAX_AVATAR_URL_BYTES) {
+        return refused(format!(
+            "The address of a profile picture can have at most {MAX_AVATAR_URL_BYTES} bytes."
+        ));
+    }
+    Ok(())
+}
 
 impl Services {
     pub async fn set_display_name(&self, user_id: &UserId, name: Option<&str>) -> Result<()> {
+        check_name_and_picture(name, None)?;
         self.store.set_profile(user_id, Some(name), None).await?;
         self.profile_changed(user_id, "displayname").await;
         self.propagate_profile(user_id).await;
@@ -13,6 +35,7 @@ impl Services {
     }
 
     pub async fn set_avatar_url(&self, user_id: &UserId, url: Option<&str>) -> Result<()> {
+        check_name_and_picture(None, url)?;
         self.store.set_profile(user_id, None, Some(url)).await?;
         self.profile_changed(user_id, "avatar_url").await;
         self.propagate_profile(user_id).await;
@@ -37,16 +60,15 @@ impl Services {
         let Some(user) = self.store.get_user(user_id).await? else {
             return Ok(());
         };
-        if user.display_name.is_some() || user.avatar_url.is_some() {
-            self.store
-                .set_profile(user_id, Some(None), Some(None))
-                .await?;
-            if user.display_name.is_some() {
-                self.profile_changed(user_id, "displayname").await;
-            }
-            if user.avatar_url.is_some() {
-                self.profile_changed(user_id, "avatar_url").await;
-            }
+        // Also when there seems to be neither: an address that is too long is not read.
+        self.store
+            .set_profile(user_id, Some(None), Some(None))
+            .await?;
+        if user.display_name.is_some() {
+            self.profile_changed(user_id, "displayname").await;
+        }
+        if user.avatar_url.is_some() {
+            self.profile_changed(user_id, "avatar_url").await;
         }
         for key in user.profile_fields.keys() {
             self.set_profile_field(user_id, key, None).await?;

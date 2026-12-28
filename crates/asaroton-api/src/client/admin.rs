@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use asaroton_auth::Sender;
-use asaroton_service::account::Registration;
+use asaroton_service::{account::Registration, profile::check_name_and_picture};
 use asaroton_store::RoomOrder;
 use axum::{
     Json,
@@ -197,6 +197,9 @@ pub async fn put_user(
                     .ok_or_else(|| Error::invalid_param("Supply password as text."))?;
                 services.validate_new_password(password)?;
             }
+            // Before anything is made or changed.
+            let text = |key: &str| body.get(key).and_then(Value::as_str);
+            check_name_and_picture(text("displayname"), text("avatar_url"))?;
             let removals =
                 super::admin_accounts::IdentityRemovals::check(&services, &id, &body).await?;
             removals.apply(&services, &id).await?;
