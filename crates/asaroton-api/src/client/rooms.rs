@@ -1015,10 +1015,12 @@ pub async fn delete_alias(
     }
     let is_its_own = a.creator.as_ref() == Some(&sender.user_id)
         || appservice.is_some_and(|a| a.matches_alias(alias));
-    if !is_its_own
-        && !may_name_room(&services, &a.room_id, &sender.user_id).await?
-        && !sender.can_use_account_admin_role(&services.store).await?
-    {
+    // Power in the room is for who is in it: it stays in the power levels of who is not.
+    let (room, user) = (&a.room_id, &sender.user_id);
+    let may_delete = is_its_own
+        || (services.is_joined(room, user).await? && may_name_room(&services, room, user).await?)
+        || sender.can_use_account_admin_role(&services.store).await?;
+    if !may_delete {
         return Err(Error::forbidden(
             "You are not allowed to delete this alias.",
         ));
