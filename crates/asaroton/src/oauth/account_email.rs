@@ -7,7 +7,7 @@ use lithostroton::{
     AccountEmail, EmailCode, EmailVerification, HostError, NewSession, Tokens, User,
 };
 
-use super::{AsarotonHost, failed, host_error, language::refused, mail, parse_user};
+use super::{AsarotonHost, failed, host_error, known_user, language::refused, mail, parse_user};
 
 fn millis(time: SystemTime) -> i64 {
     let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -36,7 +36,7 @@ impl AccountEmail for AsarotonHost {
             .store
             .active_credential_version(&user)
             .await
-            .map_err(failed)?
+            .map_err(failed("reading the version of the credentials"))?
             .map(|v| v.to_string()))
     }
 
@@ -54,12 +54,12 @@ impl AccountEmail for AsarotonHost {
     }
 
     async fn addresses(&self, user_id: &str) -> Result<Vec<String>, HostError> {
-        let user = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+        let user = known_user(user_id)?;
         self.services
             .store
             .verified_email_addresses(&user)
             .await
-            .map_err(failed)
+            .map_err(failed("listing the email addresses of a user"))
     }
 
     async fn verified_user(&self, address: &str) -> Result<Option<String>, HostError> {
@@ -68,7 +68,7 @@ impl AccountEmail for AsarotonHost {
             .store
             .verified_email_owner(address)
             .await
-            .map_err(failed)?
+            .map_err(failed("looking up an email address"))?
             .map(|user| user.to_string()))
     }
 
@@ -85,13 +85,13 @@ impl AccountEmail for AsarotonHost {
             .reserve()?;
         match purpose {
             EmailVerification::Account(user_id) => {
-                let user = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+                let user = known_user(user_id)?;
                 if self
                     .services
                     .store
                     .put_email_verification(&user, address, &code.digest(), millis(code.expires_at))
                     .await
-                    .map_err(failed)?
+                    .map_err(failed("storing the check of an email address"))?
                 {
                     permit.send(address, mail::Purpose::Account(user_id), code);
                 }
@@ -118,18 +118,18 @@ impl AccountEmail for AsarotonHost {
             .store
             .confirm_email_address(&user, address, digest, millis(now))
             .await
-            .map_err(failed)
+            .map_err(failed("confirming an email address"))
     }
 
     async fn remove_address(&self, user_id: &str, address: &str) -> Result<(), HostError> {
-        let user = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+        let user = known_user(user_id)?;
         self.services
             .store
             .remove_email_address(&user, address)
             .await
             .map_err(|error| match error {
                 asaroton_store::Error::Refused(reason) => HostError::Refused(reason),
-                error => failed(error),
+                error => failed("removing an email address")(error),
             })
     }
 
@@ -165,7 +165,7 @@ impl AccountEmail for AsarotonHost {
             .store
             .claim_email_reset(digest, millis(now))
             .await
-            .map_err(failed)?
+            .map_err(failed("claiming a password reset"))?
             .map(|user| user.to_string()))
     }
 
@@ -182,6 +182,6 @@ impl AccountEmail for AsarotonHost {
         self.services
             .reset_password_from_email(&user, digest, new_password, millis(now))
             .await
-            .map_err(host_error)
+            .map_err(host_error("resetting a password"))
     }
 }

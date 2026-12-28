@@ -11,7 +11,8 @@ deleted, a password reset by email, and a device that is deleted:
   * the request fails, and nothing of it is stored;
   * the same request again succeeds (the reset with a new code), and then a member of a room with
     the user and another server there hear of it, the server with the keys and the signature;
-  * for a device that is deleted the next start of the server does the rest.
+  * for a device that is deleted the next start of the server does the rest;
+  * for the reset, a page of the OAuth server, the log says what failed.
 
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
@@ -161,10 +162,14 @@ def run(hs, peers):
         gone = lambda: sum(e.get("deleted", False) and e["device_id"] in names for e in edus("m.device_list_update"))
         signed_in = lambda: {hs.req("GET", f"{API}/account/whoami", None, d["access_token"])[0] for d in devices}
         since, password = now(b), f"another password for {table}"
+        told_why = len(hs.log_lines("a request to the OAuth server failed"))
         fail_on(table)
         st = reset(password)
         drop_trigger("lab_fail", table)
         check(st == 503, f"a password reset: an error in {table} fails it ({st})")
+        log = hs.log_lines("a request to the OAuth server failed")
+        check(len(log) == told_why + 1 and "resetting a password" in log[-1] and "lab" in log[-1] and password not in log[-1],
+              f"a password reset: the log says why ({log[-1:]})")
         check(signed_in() == {200} and not changed_for(b, since, alice), "a password reset: nobody is signed out, and nobody is told")
         st = reset(password)
         check(st == 200 and signed_in() == {401} and sign_in(password)[0] == 200, f"a password reset: another code does it ({st})")

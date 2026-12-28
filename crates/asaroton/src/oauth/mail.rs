@@ -61,10 +61,9 @@ impl MailQueue {
 
     /// Reserve capacity before replacing an outstanding proof. Only a committed proof sends mail.
     pub(super) fn reserve(&self) -> Result<Permit, HostError> {
-        let slot =
-            self.sender.clone().try_reserve_owned().map_err(|_| {
-                HostError::Failed("email delivery is temporarily unavailable".into())
-            })?;
+        let slot = self.sender.clone().try_reserve_owned().map_err(|_| {
+            super::fault("queueing an email", "the queue is full or has ended".into())
+        })?;
         Ok(Permit {
             slot,
             server: self.server.clone(),
