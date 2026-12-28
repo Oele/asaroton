@@ -695,7 +695,8 @@ impl Services {
         })
     }
 
-    /// Fan out an event of ours, which is stored, to the other servers in the room.
+    /// Fan out an event of ours, which is stored, to the other servers in the room: after those
+    /// that were stored before it.
     pub(super) fn tell_other_servers(&self, pdu: &Pdu, fan_out: FanOut) {
         let hooks = self.federation();
         let event = pdu.clone();
@@ -703,6 +704,7 @@ impl Services {
         // those servers when the process ends is for the next one (see `fan_out`).
         let write = self.closing.write();
         tokio::spawn(async move {
+            fan_out.turn().await;
             hooks.on_new_event(&event).await;
             drop((fan_out, write));
         });

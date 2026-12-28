@@ -34,7 +34,7 @@ crate::event_media::event_media_store!(
     String,
     events::record_named_files,
     "event_id",
-    "e.event_id=n.event_id",
+    "e.event_id=n.event_id JOIN rooms h ON h.room_id=e.room_id",
     "instr",
     (
         "events t WHERE t.event_id=e.relation_target",
@@ -72,7 +72,8 @@ crate::admin_media::impl_admin_media!(
     "media_id",
     "BIGINT",
     "user_id=",
-    ""
+    "",
+    ("server_name=", "media_id=", "")
 );
 mod oauth;
 mod receipts;

@@ -107,15 +107,17 @@ async fn run(services: &Services) {
     }
 }
 
-/// Removes what is stored of a room that is not here. False when it has come back meanwhile: a
-/// room is only made known under this lock.
-async fn remove_left_over(services: &Services, room_id: &RoomId) -> asaroton_store::Result<bool> {
-    let _guard = services.lock_room(room_id).await;
-    if services.store.room_exists(room_id).await? {
-        return Ok(false);
+/// Removes what is stored of a room that is not here. False when the deletion of it is still at
+/// work, and when it has come back meanwhile: a room is only made known under this lock.
+async fn remove_left_over(services: &Services, room_id: &RoomId) -> asaroton_service::Result<bool> {
+    {
+        let _guard = services.lock_room(room_id).await;
+        if services.store.room_exists(room_id).await? {
+            return Ok(false);
+        }
+        services.store.remove_room(room_id).await?;
     }
-    services.store.purge_room(room_id).await?;
-    Ok(true)
+    services.remove_room_remains(room_id).await
 }
 
 fn millis(d: Duration) -> i64 {

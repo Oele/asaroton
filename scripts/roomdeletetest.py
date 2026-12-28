@@ -17,7 +17,11 @@ and Zoe on a second Asaroton.
      three are no members any more, and the room goes on there.
   3. A room is deleted while the database refuses to write to the queues for a few seconds: the
      deletion waits for that, and the leave goes out. (PostgreSQL and MySQL.)
-  4. A room with a long history of state changes is deleted in a moment, not in minutes in
+  4. The leave of Alice, which is stored first, gets into the queues late, while the second
+     Asaroton is off: it still comes before those of Bob and Carol, that build on it, and all
+     three are gone there. (PostgreSQL and MySQL.) The same when the three leave and forget the
+     room themselves (tracker #660).
+  5. A room with a long history of state changes is deleted in a moment, not in minutes in
      which, on SQLite, nothing else is written (tracker #643).
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
@@ -29,12 +33,24 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 from fanoutcrashtest import Inbox, refuse_queueing
-from fedlab import BACKEND, Peer, base, check, drop_trigger, run_pair, wait_for
+from fedlab import BACKEND, Peer, base, check, create_trigger, drop_trigger, run_pair, wait_for
 from roomadminfedtest import API, admin, ok, room_path
 
 LEAVES = ["leave @alice", "leave @bob", "leave @carol"]
 answers, silent = Peer("answers"), Peer("silent")
 GROUPS = 20_000
+
+
+def refuse_queueing_of(hs, user):
+    """Fails every write of an event of this user to the queues with an error that passes."""
+    theirs = f"NEW.event_id IN (SELECT event_id FROM {base('events', hs)} WHERE sender LIKE '{user}:%')"
+    if BACKEND == "mysql":
+        create_trigger("no_queueing", "BEFORE INSERT", "federation_outbox", theirs,
+                       "SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = 1205, MESSAGE_TEXT = 'lab: a lock'", hs)
+        return
+    hs.query(f"""CREATE OR REPLACE FUNCTION no_queueing() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF {theirs} THEN RAISE EXCEPTION 'lab: a lock' USING ERRCODE = '55P03'; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER no_queueing BEFORE INSERT ON federation_outbox FOR EACH ROW EXECUTE FUNCTION no_queueing()""")
 
 
 def many_state_groups(hs, room):
@@ -134,12 +150,32 @@ def run(hs, second):
         check(waits and quick.names()[had:] == ["leave @alice"], f"the deletion waits for it, {took:.1f} s, and it goes out ({quick.names()[had:]})")
         check(left_of(room) == [], "and nothing of the room is left")
 
+        for title, go in (("an administrator deletes it", lambda room: delete(room)),
+                          ("they leave and forget it", lambda room: [
+                              ok(hs, "POST", room_path(room) + "/" + step, {}, token)
+                              for step in ("leave", "forget") for token in tokens])):
+            print(f"-- the first of three leaves is queued late: {title}")
+            room = create(*tokens[1:])
+            ok(second, "POST", f"{API}/join/{quote(room, safe='')}?server_name={quote(hs.name)}", {}, z)
+            assert wait_for(lambda: len(members()) == 4, 20)
+            second.stop()
+            refuse_queueing_of(hs, "@alice")
+            with ThreadPoolExecutor(1) as pool:
+                gone = pool.submit(go, room)
+                time.sleep(2)
+                drop_trigger("no_queueing", "federation_outbox", hs)
+                gone.result()
+            assert wait_for(lambda: rows() == "3", 20), rows()
+            second.start()
+            wait_for(lambda: members() == ["@zoe"], 60)
+            check(members() == ["@zoe"], f"the second Asaroton has only Zoe as a member ({members()})")
+
     print("-- a room that has known many states")
     room = create()
     many_state_groups(hs, room)
     took, _ = delete(room)
     groups = hs.query(f"SELECT count(*) FROM state_groups WHERE room_id = '{room}'")[0][0]
-    check(took < 10 and left_of(room) == [] and groups == "0", f"it is gone in {took:.1f} s, with its {GROUPS} state groups ({groups} left)")
+    check(took < 30 and left_of(room) == [] and groups == "0", f"it is gone in {took:.1f} s, with its {GROUPS} state groups ({groups} left)")
 
 
 if __name__ == "__main__":

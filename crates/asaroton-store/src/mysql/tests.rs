@@ -1,13 +1,19 @@
 use std::time::Duration;
 
-use ruma::{OwnedServerName, OwnedServerSigningKeyId, device_id, user_id};
+use ruma::{
+    OwnedServerName, OwnedServerSigningKeyId, UserId, device_id, room_id, server_name, user_id,
+};
 use sqlx::{Connection, Executor, MySqlConnection, MySqlPool, mysql::MySqlPoolOptions};
 
 use super::{
     MIGRATOR, MySqlStore,
     migrations::{CREATE_HISTORY, supported_server},
 };
-use crate::{KeyStore, LocalSigningKey, NewDeviceSession, NewUser, RemoteVerifyKey, UserStore};
+use crate::{
+    AdminMediaStore, DestinationState, FederationDiagnostics, FederationStore, KeyStore,
+    LocalSigningKey, MediaInfo, MediaStore, NewDeviceSession, NewUser, Pusher, RemoteVerifyKey,
+    UserStore,
+};
 
 /// Open a restored fixture without migrating or allowing writes.
 pub(super) async fn read_only_store(url: &str) -> MySqlStore {
@@ -411,6 +417,92 @@ async fn a_lock_timeout_and_a_full_table_are_passing_failures() {
         let error = crate::Error::from(error);
         assert_eq!(error.is_transient(), passing, "{error}");
     }
+}
+
+/// Without the hash that has the index, a write locks every row of its table.
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_own_row_test"]
+async fn a_write_waits_for_its_own_row_only() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    let (server, busy) = (server_name!("one.test"), server_name!("busy.test"));
+    let failing = DestinationState {
+        retry_last_ts: Some(1),
+        ..DestinationState::default()
+    };
+    for server in [server, busy] {
+        db.set_destination_state(server, &failing).await.unwrap();
+    }
+    for file in ["file", "busy"] {
+        let file = MediaInfo {
+            server_name: server.to_owned(),
+            media_id: file.into(),
+            user_id: None,
+            content_type: None,
+            size: Some(1),
+            upload_name: None,
+            sha256: None,
+            created_ts: 1,
+            uploaded_ts: Some(1),
+            quarantined: false,
+        };
+        db.create_media(&file).await.unwrap();
+    }
+    let (user, someone) = (user_id!("@ann:one.test"), user_id!("@ben:one.test"));
+    let pusher = |user: &UserId, key: &str| Pusher {
+        enabled: true,
+        device_id: None,
+        user_id: user.to_owned(),
+        app_id: "app".into(),
+        pushkey: key.into(),
+        kind: "http".into(),
+        app_display_name: String::new(),
+        device_display_name: String::new(),
+        profile_tag: None,
+        lang: "en".into(),
+        data: serde_json::json!({}),
+        access_token: None,
+    };
+    for (user, key) in [(user, "mine"), (someone, "mine"), (someone, "busy")] {
+        db.set_pusher(pusher(user, key)).await.unwrap();
+    }
+    let mut other = db.pool.begin().await.unwrap();
+    for lock in [
+        "SELECT id FROM federation_destinations
+          WHERE destination_hash=UNHEX(SHA2('busy.test',256)) FOR UPDATE",
+        "SELECT id FROM media WHERE server_hash=UNHEX(SHA2('one.test',256))
+          AND media_hash=UNHEX(SHA2('busy',256)) FOR UPDATE",
+        "SELECT 1 FROM pushers WHERE user_hash=UNHEX(SHA2('@ben:one.test',256))
+          AND app_hash=UNHEX(SHA2('app',256)) AND pushkey_hash=UNHEX(SHA2('busy',256)) FOR UPDATE",
+    ] {
+        sqlx::query(lock).fetch_one(&mut *other).await.unwrap();
+    }
+    let writes = async {
+        assert!(db.reset_destination_retry(server).await.unwrap());
+        let rooms = [(room_id!("!room:one.test").to_owned(), 3)].into();
+        db.acknowledge_transaction(server, &[], &rooms, 5)
+            .await
+            .unwrap();
+        db.mark_media_accessed("one.test", "file", 9).await.unwrap();
+        let held = db.quarantine_media("one.test", "file", Some("@op:one.test"));
+        assert!(held.await.unwrap());
+        assert!(db.quarantine_media("one.test", "file", None).await.unwrap());
+        db.protect_media("one.test", "file", true).await.unwrap();
+        db.delete_pushers_of_others(user, "app", "mine")
+            .await
+            .unwrap();
+        assert_eq!(db.prune_dead_outbox(0).await.unwrap(), 0);
+    };
+    tokio::time::timeout(Duration::from_secs(10), writes)
+        .await
+        .expect("a write waits for the row of another");
+    other.rollback().await.unwrap();
+    let state = db.destination_state(server).await.unwrap();
+    assert_eq!(state.last_successful_ts, Some(5));
+    let state = db.destination_state(busy).await.unwrap();
+    assert_eq!(state, failing);
+    let pushers = db.pushers(someone).await.unwrap();
+    assert_eq!(pushers, [pusher(someone, "busy")]);
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::StateEventType};
 use sqlx::{PgConnection, Row};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore};
+use crate::room_rows::NOT_LEAVING;
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, Result, StateDelta, StateGroupId, StateStore,
     StoredEvent, StreamOrdering,
@@ -358,9 +359,10 @@ impl StateStore for PostgresStore {
     }
 
     async fn current_state(&self, room_id: &RoomId) -> Result<Vec<CurrentStateEntry>> {
-        let rows = sqlx::query(
-            "SELECT event_type, state_key, event_id FROM current_state_events WHERE room_id = $1",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT event_type, state_key, event_id FROM current_state_events
+              WHERE room_id = $1 AND {NOT_LEAVING}"
+        )))
         .bind(room_id.as_str())
         .fetch_all(&self.pool)
         .await?;
@@ -373,9 +375,10 @@ impl StateStore for PostgresStore {
         event_type: &StateEventType,
         state_key: &str,
     ) -> Result<Option<OwnedEventId>> {
-        let row = sqlx::query(
-            "SELECT event_id FROM current_state_events WHERE room_id = $1 AND event_type = $2 AND state_key = $3",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT event_id FROM current_state_events
+              WHERE room_id = $1 AND event_type = $2 AND state_key = $3 AND {NOT_LEAVING}"
+        )))
         .bind(room_id.as_str())
         .bind(event_type.to_string())
         .bind(state_key)

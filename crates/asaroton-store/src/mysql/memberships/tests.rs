@@ -4,7 +4,7 @@ use ruma::{
     events::TimelineEventType, room_id, server_name, user_id,
 };
 use serde_json::{Value, json};
-use sqlx::{Connection, MySqlConnection};
+use sqlx::{Connection, MySqlConnection, Row as _};
 
 use crate::mysql::{MySqlStore, tests::read_only_store};
 use crate::{CurrentStateDelta, EventState, Membership, PersistEvent, RoomInfo};
@@ -305,5 +305,28 @@ async fn who_is_put_out_of_a_room_has_left_it() {
     let db = MySqlStore::connect(&url, 4).await.unwrap();
     departures::check(&db).await;
     members_by_server::check(&db).await;
+    servers_come_from_their_index(&db).await;
     db.close().await;
+}
+
+/// The members of a room are not read to know its servers.
+async fn servers_come_from_their_index(db: &MySqlStore) {
+    let room = b"!servers:example.org".as_slice();
+    let explain = format!("EXPLAIN {}", super::SERVERS_IN_ROOM);
+    let plan = sqlx::query(sqlx::AssertSqlSafe(explain))
+        .bind(room)
+        .bind(room)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    let of_members: Vec<(String, String)> = plan
+        .iter()
+        .filter(|row| row.get::<Option<String>, _>("table").as_deref() == Some("m"))
+        .map(|row| (row.get("key"), row.get("Extra")))
+        .collect();
+    let [(key, extra)] = of_members.as_slice() else {
+        panic!("{of_members:?}");
+    };
+    assert_eq!(key, "room_memberships_server_idx");
+    assert!(extra.contains("Using index"), "{extra}");
 }

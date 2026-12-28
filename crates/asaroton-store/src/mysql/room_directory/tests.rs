@@ -11,7 +11,7 @@ use sqlx::{Connection, MySqlConnection};
 use crate as asaroton_store;
 use crate::{
     AccountDataStore, CurrentStateDelta, EventState, FederationStore, OldHistory, OutboxKind,
-    PersistEvent, Receipt, RoomAlias, RoomInfo, StateStore, ThreadSubscriptionStore,
+    PersistEvent, Receipt, RoomAlias, RoomInfo, RoomStore, StateStore, ThreadSubscriptionStore,
     mysql::MySqlStore,
 };
 include!("../../../tests/fixtures/room_directory.rs");

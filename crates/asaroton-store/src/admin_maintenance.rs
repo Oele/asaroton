@@ -176,7 +176,8 @@ implement_queries!(
     sqlx::Postgres,
     pool,
     pool,
-    "SELECT e.event_id, e.origin_server_ts AS sent_ms, e.stream_ordering AS stream FROM events e WHERE e.room_id = ",
+    "SELECT e.event_id, e.origin_server_ts AS sent_ms, e.stream_ordering AS stream FROM events e
+       JOIN rooms r ON r.room_id = e.room_id WHERE e.room_id = ",
     ""
 );
 #[cfg(feature = "sqlite")]
@@ -185,7 +186,8 @@ implement_queries!(
     sqlx::Sqlite,
     readers,
     writer,
-    "SELECT e.event_id, e.origin_server_ts AS sent_ms, e.stream_ordering AS stream FROM events e WHERE e.room_id = ",
+    "SELECT e.event_id, e.origin_server_ts AS sent_ms, e.stream_ordering AS stream FROM events e
+       JOIN rooms r ON r.room_id = e.room_id WHERE e.room_id = ",
     ""
 );
 #[cfg(feature = "mysql")]

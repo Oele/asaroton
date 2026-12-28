@@ -1,6 +1,6 @@
 use super::queries::{search, word};
 use crate::mysql::{MIGRATOR, MySqlStore, migrations::CREATE_HISTORY};
-use crate::{EventState, EventStore, OldHistory, PersistEvent, RoomInfo};
+use crate::{EventState, EventStore, OldHistory, PersistEvent, RoomInfo, RoomStore};
 use asaroton_core::{Pdu, SigningKey, canonical, redaction, room_version};
 use ruma::{EventId, OwnedEventId, RoomId, RoomVersionId, UserId, room_id, server_name, user_id};
 use serde_json::{Value, json};

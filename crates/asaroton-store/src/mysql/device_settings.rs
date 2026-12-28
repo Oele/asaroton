@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     DehydratedDeviceChange, DehydratedDeviceUpload, Error, KeyNews, Pusher, Result, now_ts,
+    parse_ids,
 };
 
 async fn device_pk(
@@ -311,17 +312,22 @@ impl MySqlStore {
         app_id: &str,
         pushkey: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM pushers WHERE app_hash=UNHEX(SHA2(?,256)) AND app_id=?
-             AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=? AND user_id<>?",
+        // No index begins with the app, so looked up without a lock on the pushers of everybody.
+        let others: Vec<String> = sqlx::query_scalar(
+            "SELECT CONVERT(user_id USING utf8mb4) FROM pushers
+              WHERE app_hash=UNHEX(SHA2(?,256)) AND app_id=?
+                AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=? AND user_id<>?",
         )
         .bind(app_id.as_bytes())
         .bind(app_id.as_bytes())
         .bind(pushkey.as_bytes())
         .bind(pushkey.as_bytes())
         .bind(user.as_str().as_bytes())
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
+        for other in parse_ids::<OwnedUserId>(others) {
+            self.delete_pusher(&other, app_id, pushkey).await?;
+        }
         Ok(())
     }
 
@@ -381,7 +387,7 @@ impl MySqlStore {
                  AND u.user_id=pushers.user_id AND (u.is_locked OR u.is_deactivated)
              )
              AND EXISTS (
-                 SELECT 1 FROM events e
+                 SELECT 1 FROM events e JOIN rooms r ON r.id=e.room_pk
                  LEFT JOIN room_memberships m ON m.room_pk=e.room_pk
                      AND m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=?
                  WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=? AND e.original_json IS NULL

@@ -80,7 +80,6 @@ pub(super) async fn prune(
                         let deleted: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                             .bind(Json(&targets))
                             .bind(pk)
-                            .bind(old.before)
                             .bind(old.after)
                             .bind(old.before)
                             .bind(old.older_than)
@@ -118,5 +117,32 @@ pub(super) async fn prune(
             }
         }
     }
+    Ok(())
+}
+
+/// Sets aside the events of a room that are queued for other servers ([`KEPT_PDU`](crate::KEPT_PDU)).
+pub(super) async fn keep_events(tx: &mut Transaction<'_, MySql>, pk: i64) -> Result<()> {
+    // Looked up without a lock on the queues of all rooms.
+    let queued: Vec<i64> = sqlx::query_scalar(
+        "SELECT q.id FROM federation_outbox q
+           JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
+          WHERE e.room_pk=?",
+    )
+    .bind(pk)
+    .fetch_all(&mut **tx)
+    .await?;
+    super::by_ids(
+        tx,
+        &format!(
+            "UPDATE {{part}} STRAIGHT_JOIN federation_outbox q FORCE INDEX (PRIMARY)
+                 ON q.id=part.id STRAIGHT_JOIN events e FORCE INDEX (event_identity)
+                 ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
+                SET q.event_id=NULL, q.edu_type='{0}',
+                    q.edu_json=JSON_OBJECT('edu_type','{0}','content',JSON_OBJECT('pdu',e.json))",
+            crate::KEPT_PDU
+        ),
+        &queued,
+    )
+    .await?;
     Ok(())
 }

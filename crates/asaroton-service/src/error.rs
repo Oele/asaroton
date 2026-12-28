@@ -94,6 +94,13 @@ impl Error {
             message,
         )
     }
+    /// A room with this ID was deleted here, and not all of it is gone.
+    pub fn room_is_leaving() -> Self {
+        Self::limit_exceeded(
+            std::time::Duration::from_secs(30),
+            "This homeserver is still removing this room. Try again later.",
+        )
+    }
     pub fn event_too_large() -> Self {
         Self::matrix(
             ErrorKind::TooLarge,

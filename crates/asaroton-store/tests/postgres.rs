@@ -4056,8 +4056,8 @@ async fn a_deleted_room_keeps_no_event_that_was_under_way(pool: PgPool) {
     assert_eq!(left().await, 0);
 
     let d = build_room(&store, &RoomVersionId::V10).await;
-    // The last that a deletion comes to but the events and the room itself.
-    let lock = lock_against_writing(&pool, "state_groups").await;
+    // The last that a deletion comes to before the room itself.
+    let lock = lock_against_writing(&pool, "room_aliases").await;
     let purged = purge(d.room_id.as_ref().unwrap());
     until(&pool, LOCK_WAITERS, 1).await;
     let late = {
@@ -6167,6 +6167,14 @@ mod gone_rooms;
 #[sqlx::test(migrations = "./migrations")]
 async fn a_deleted_room_leaves_its_users_the_event_they_left_with(pool: PgPool) {
     gone_rooms::check(&PostgresStore::from_pool(pool)).await;
+}
+
+#[path = "fixtures/leaving_room.rs"]
+mod leaving_room;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_deleted_room_is_gone_before_its_events_are(pool: PgPool) {
+    leaving_room::check(&PostgresStore::from_pool(pool)).await;
 }
 
 #[path = "fixtures/own_events.rs"]

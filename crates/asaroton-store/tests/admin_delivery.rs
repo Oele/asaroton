@@ -216,6 +216,13 @@ async fn postgres_delivery_and_room_size(pool: sqlx::PgPool) {
     let store = PostgresStore::from_pool(pool.clone());
     check_delivery(&store).await;
     check_maintenance(&store).await;
+    sqlx::query(
+        "INSERT INTO rooms (room_id,room_version,created_ts)
+         VALUES ('!small:test','10',0), ('!large:test','10',0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO events(stream_ordering,event_id,room_id,event_type,sender,origin_server_ts,depth,json,received_ts)
         SELECT i,'$test'||i,CASE WHEN i<4 THEN '!small:test' ELSE '!large:test' END,
            'm.test','@u:test',i,i,'{}',i FROM generate_series(1,60) i").execute(&pool).await.unwrap();
@@ -246,6 +253,11 @@ async fn sqlite_delivery() {
         (1_i64, "!small:test", "{}"),
         (2, "!large:test", "{\"é\":\"☃\"}"),
     ] {
+        sqlx::query("INSERT INTO rooms (room_id,room_version,created_ts) VALUES (?,'10',0)")
+            .bind(room)
+            .execute(&mut conn)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO events(stream_ordering,event_id,room_id,event_type,sender,origin_server_ts,depth,json,received_ts)
             VALUES (?, ?, ?, 'm.test','@operator:test',1,1,?,1)")
             .bind(stream).bind(format!("$e{stream}")).bind(room).bind(payload).execute(&mut conn).await.unwrap();

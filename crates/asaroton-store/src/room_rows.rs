@@ -7,6 +7,11 @@ use ruma::{
 
 use crate::{Error, Membership, Result, RoomAlias, RoomInfo};
 
+/// For `room_memberships` and `current_state_events` on `PostgreSQL` and `SQLite`: of a deleted room
+/// they hold rows for a while ([`RoomStore::remove_room`](crate::RoomStore::remove_room)). On
+/// `MySQL` those are only found by way of `rooms`.
+pub(crate) const NOT_LEAVING: &str = "room_id NOT IN (SELECT room_id FROM deleted_rooms)";
+
 #[derive(sqlx::FromRow)]
 pub(crate) struct RoomRow {
     pub(crate) room_id: String,

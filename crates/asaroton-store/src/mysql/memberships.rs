@@ -18,6 +18,13 @@ pub(super) const MEMBERSHIPS: &str =
      FROM room_memberships m JOIN rooms r ON r.id = m.room_pk
      JOIN events e ON e.id = m.event_pk AND e.room_pk = m.room_pk";
 
+/// Left to itself MySQL takes the index on the members, and reads all of them.
+pub(super) const SERVERS_IN_ROOM: &str = "SELECT CONVERT(s.joined_server USING utf8mb4) FROM (
+         SELECT DISTINCT m.joined_server FROM rooms r
+         JOIN room_memberships m FORCE INDEX (room_memberships_server_idx) ON m.room_pk=r.id
+         WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.joined_server IS NOT NULL
+     ) s";
+
 const WANTED_ROOMS: &str =
     "JOIN JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
        ON r.room_hash=UNHEX(SHA2(CAST(wanted.id AS BINARY),256)) AND r.room_id=CAST(wanted.id AS BINARY)";
@@ -47,15 +54,11 @@ fn joined_or_invited(json: &str) -> Result<bool> {
 impl MySqlStore {
     pub async fn servers_in_room(&self, room: &RoomId) -> Result<Vec<OwnedServerName>> {
         let room = room.as_str().as_bytes();
-        let mut servers = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT CONVERT(m.joined_server USING utf8mb4)
-             FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
-             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.joined_server IS NOT NULL",
-        )
-        .bind(room)
-        .bind(room)
-        .fetch_all(&self.pool)
-        .await?;
+        let mut servers = sqlx::query_scalar::<_, String>(SERVERS_IN_ROOM)
+            .bind(room)
+            .bind(room)
+            .fetch_all(&self.pool)
+            .await?;
         servers.sort_unstable();
         Ok(crate::parse_ids(servers))
     }

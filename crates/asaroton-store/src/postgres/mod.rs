@@ -41,7 +41,7 @@ crate::event_media::event_media_store!(
     String,
     events::record_named_files,
     "event_id",
-    "e.event_id=n.event_id",
+    "e.event_id=n.event_id JOIN rooms h ON h.room_id=e.room_id",
     "strpos",
     (
         "event_relations r JOIN events t ON t.event_id=r.relates_to WHERE r.event_id=e.event_id",
@@ -79,7 +79,8 @@ crate::admin_media::impl_admin_media!(
     "media_id",
     "BIGINT",
     "user_id=",
-    concat!(" FROM ", unflushed!())
+    concat!(" FROM ", unflushed!()),
+    ("server_name=", "media_id=", "")
 );
 mod oauth;
 mod room_turns;
@@ -787,6 +788,10 @@ mod tests {
             (
                 71,
                 "fc5fa844633bb2cc5d64c3af2884e310ccd890af32b38132ff629e182885fa41b8f8c6af31c471efc87ed70f9262ee53",
+            ),
+            (
+                72,
+                "b02823fa0f359c0398999b160a62bd6d7f599786ec02f0da80f743a2187cbedcc1e1f4d79fe235199dcc020e5ac24186",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

@@ -53,6 +53,19 @@ impl Group {
     }
 }
 
+/// One word of each group, the longest one, of which every match has at least one. None if there is
+/// a group that only names what a match does not have.
+pub(super) fn needed(groups: &[Group]) -> Option<Vec<&str>> {
+    groups
+        .iter()
+        .map(|group| {
+            let wanted = group.clauses.iter().filter(|clause| !clause.negative);
+            let words = wanted.flat_map(|clause| &clause.terms);
+            words.map(String::as_str).max_by_key(|word| word.len())
+        })
+        .collect()
+}
+
 /// Matrix search accepts a whitespace conjunction, OR, -"excluded phrases", and
 /// ordinary quoted phrases. Treat punctuation and SQL/FTS operators as data.
 pub(super) fn parse(text: &str) -> Vec<Group> {
