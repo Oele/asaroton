@@ -1196,8 +1196,10 @@ pub enum OutboxKind {
 }
 
 /// The `edu_type` of a queued event whose room was deleted here. The event is gone from the
-/// database, so the row carries it: `content.pdu` is the text of its federation JSON. Such a row
-/// is an EDU because only those carry anything. It goes out as the event that it is.
+/// database, so the row carries it: `content.pdu` is the text of its federation JSON,
+/// `content.room_id` its room and, for a membership, `content.user_id` whose it is. (Rows from
+/// before 30 December 2026 have the text only.) Such a row is an EDU because only those carry
+/// anything. It goes out as the event that it is.
 pub const KEPT_PDU: &str = "org.asaroton.kept_pdu";
 
 /// Retry state for a remote server.

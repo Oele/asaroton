@@ -101,7 +101,8 @@ pub(crate) async fn check(db: &dyn Store, count: impl AsyncFn(String) -> i64) {
     }
     assert_eq!(count("event_txn_ids").await, 2);
     let (again, kinds) = queue().await;
-    let kept = json!({"edu_type":asaroton_store::KEPT_PDU,"content":{"pdu":"{}"}});
+    let kept = json!({"pdu":"{}","room_id":"!alpha:x","user_id":null});
+    let kept = json!({"edu_type":asaroton_store::KEPT_PDU,"content":kept});
     assert_eq!(
         kinds,
         [

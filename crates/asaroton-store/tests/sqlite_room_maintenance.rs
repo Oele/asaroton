@@ -168,10 +168,9 @@ async fn room_removal_is_atomic_and_preserves_other_rooms_even_when_a_transactio
     );
     // The room's queued event is kept in its row, whole.
     assert_eq!(final_queue[1].id, queued[0].id);
-    assert_eq!(
-        final_queue[1].kind,
-        OutboxKind::Edu(json!({"edu_type":asaroton_store::KEPT_PDU,"content":{"pdu":"{}"}}))
-    );
+    let kept = json!({"pdu":"{}","room_id":"!alpha:x","user_id":null});
+    let kept = json!({"edu_type":asaroton_store::KEPT_PDU,"content":kept});
+    assert_eq!(final_queue[1].kind, OutboxKind::Edu(kept));
     let OutboxKind::Edu(typing) = &final_queue[2].kind else {
         panic!("expected typing")
     };

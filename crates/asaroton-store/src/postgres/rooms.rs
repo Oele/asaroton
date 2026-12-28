@@ -647,7 +647,9 @@ impl RoomStore for PostgresStore {
         sqlx::query(
             "UPDATE federation_outbox o
                 SET kind = 'edu', event_id = NULL, edu_json = jsonb_build_object(
-                    'edu_type', $2::text, 'content', jsonb_build_object('pdu', e.json))
+                    'edu_type', $2::text, 'content', jsonb_build_object(
+                        'pdu', e.json, 'room_id', e.room_id,
+                        'user_id', CASE WHEN e.event_type = 'm.room.member' THEN e.state_key END))
                FROM events e WHERE e.event_id = o.event_id AND e.room_id = $1",
         )
         .bind(r)

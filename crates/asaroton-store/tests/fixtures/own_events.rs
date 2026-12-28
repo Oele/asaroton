@@ -8,7 +8,8 @@ use asaroton_core::{
     sticky::{Sticky, StickyMarker},
 };
 use asaroton_store::{
-    Error, EventState, KEPT_PDU, OutboxKind, PersistEvent, RoomInfo, Store, now_ts,
+    DestinationState, Error, EventState, KEPT_PDU, OutboxKind, PersistEvent, RoomInfo, Store,
+    now_ts,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, RoomVersionId, events::TimelineEventType,
@@ -129,7 +130,8 @@ pub(crate) async fn check(db: &dyn Store) {
     assert_eq!(queued[0], before[1]);
     assert_eq!(queued[1].id, before[0].id);
     let pdu = canonical::to_string(&last.to_federation_json());
-    let kept = json!({ "edu_type": KEPT_PDU, "content": { "pdu": pdu } });
+    let kept = json!({ "pdu": pdu, "room_id": room, "user_id": null });
+    let kept = json!({ "edu_type": KEPT_PDU, "content": kept });
     assert_eq!(queued[1].kind, OutboxKind::Edu(kept));
     assert!(db.get_event(last.event_id()).await.unwrap().is_none());
 
@@ -147,4 +149,97 @@ pub(crate) async fn check(db: &dyn Store) {
     assert!(matches!(refused, Err(Error::NotFound("room"))));
     let refused = db.persist_events(vec![late]).await;
     assert!(matches!(refused, Err(Error::NotFound("room"))));
+
+    leaves_wait(db).await;
+}
+
+/// The leaves of deleted rooms stay queued for a server that is down for long: nobody can give it
+/// those later (tracker #701).
+async fn leaves_wait(db: &dyn Store) {
+    let servers = [server_name!("down.test"), server_name!("up.test")].map(ToOwned::to_owned);
+    let day = 24 * 3600 * 1000;
+    let now = now_ts();
+    let failed = DestinationState {
+        failure_ts: Some(now - 8 * day),
+        ..Default::default()
+    };
+    let set = db.set_destination_state(&servers[0], &failed).await;
+    set.unwrap();
+    // From before the row said whose event it is.
+    let old = |n: u32| {
+        let pdu = format!(r#"{{"n":{n}}}"#);
+        json!({ "edu_type": KEPT_PDU, "content": { "pdu": pdu } })
+    };
+    for n in [1, 2] {
+        db.enqueue_edu(&servers, &old(n)).await.unwrap();
+    }
+    let mut expected = vec![old(1), old(2)];
+    for room in [room_id!("!four:here.test"), room_id!("!five:here.test")] {
+        let info = RoomInfo {
+            room_id: room.to_owned(),
+            room_version: RoomVersionId::V10,
+            creator: None,
+            is_public: false,
+            created_ts: 1,
+        };
+        assert!(db.create_room(info).await.unwrap());
+        let group = db.create_state_group(room, None, &Vec::new()).await;
+        let group = group.unwrap();
+        let (ann, ben) = ("@ann:here.test", "@ben:here.test");
+        // Ann puts Ben out, and then leaves herself.
+        for (sender, of, body) in [
+            (ann, Some(ann), "join"),
+            (ben, Some(ben), "join"),
+            (ben, None, "hello"),
+            (ann, Some(ben), "leave"),
+            (ann, Some(ann), "leave"),
+            (ann, None, "not in time"),
+        ] {
+            let pdu = match of {
+                None => message(room, sender, body, now),
+                Some(of) => PduBuilder::new(
+                    OwnedUserId::try_from(sender).unwrap(),
+                    TimelineEventType::RoomMember,
+                )
+                .room_id(room.to_owned())
+                .state_key(of)
+                .content(&json!({ "membership": body }))
+                .unwrap()
+                .build(
+                    &room_version::rules(&RoomVersionId::V10).unwrap(),
+                    &SigningKey::from_seed(&[0x64; 32], "own").unwrap(),
+                    server_name!("here.test"),
+                )
+                .unwrap(),
+            };
+            let saved = PersistEvent {
+                pdu: pdu.clone(),
+                state: EventState::Existing(group),
+                soft_failed: false,
+                backfilled: false,
+                stream_ordering: None,
+                current_state_delta: None,
+                forward_extremities: None,
+            };
+            db.persist_event(saved).await.unwrap();
+            db.enqueue_pdu(&servers, pdu.event_id()).await.unwrap();
+            if body == "leave" {
+                let pdu = canonical::to_string(&pdu.to_federation_json());
+                let kept = json!({ "pdu": pdu, "room_id": room, "user_id": of });
+                expected.push(json!({ "edu_type": KEPT_PDU, "content": kept }));
+            }
+        }
+        db.purge_room(room).await.unwrap();
+    }
+    let queued = async |server| {
+        let items = db.outbox_for(server, 100, 100, &[]).await.unwrap();
+        items.into_iter().map(|i| i.kind).collect::<Vec<_>>()
+    };
+    let before = queued(&servers[1]).await;
+    assert_eq!(before.len(), 2 + 2 * 6);
+    assert_eq!(db.prune_dead_outbox(now - 7 * day).await.unwrap(), 2 * 4);
+    let expected: Vec<_> = expected.into_iter().map(OutboxKind::Edu).collect();
+    assert_eq!(queued(&servers[0]).await, expected);
+    assert_eq!(queued(&servers[1]).await, before);
+    assert_eq!(db.prune_dead_outbox(now - 7 * day).await.unwrap(), 0);
 }

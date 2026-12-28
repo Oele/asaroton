@@ -155,12 +155,21 @@ impl FederationStore for SqliteStore {
                  JOIN dead ON dead.destination = o.destination
                  WHERE o.edu_json ->> '$.edu_type' IN ('m.device_list_update', 'm.signing_key_update')
                  GROUP BY o.destination, o.edu_json ->> '$.edu_type', o.edu_json ->> '$.content.user_id'
+                 UNION ALL
+                 SELECT MAX(o.id) FROM federation_outbox o
+                 JOIN dead ON dead.destination = o.destination
+                 WHERE o.edu_json ->> '$.edu_type' = ?2
+                   AND (o.edu_json ->> '$.content.user_id' IS NOT NULL
+                        OR o.edu_json ->> '$.content.room_id' IS NULL)
+                 GROUP BY o.destination, o.edu_json ->> '$.content.user_id',
+                          COALESCE(o.edu_json ->> '$.content.room_id', o.id)
              )
              DELETE FROM federation_outbox WHERE destination IN (SELECT destination FROM dead)
                AND id NOT IN (SELECT id FROM keep)
                AND (created_ts >= ?1 AND edu_json ->> '$.edu_type' = 'm.direct_to_device') IS NOT TRUE",
         )
         .bind(failing_since)
+        .bind(crate::KEPT_PDU)
         .execute(&self.writer)
         .await?
         .rows_affected())

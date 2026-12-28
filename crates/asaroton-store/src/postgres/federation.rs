@@ -187,6 +187,15 @@ impl FederationStore for PostgresStore {
                  JOIN dead ON dead.destination = o.destination
                  WHERE o.edu_json->>'edu_type' IN ('m.device_list_update', 'm.signing_key_update')
                  GROUP BY o.destination, o.edu_json->>'edu_type', o.edu_json->'content'->>'user_id'
+                 UNION ALL
+                 SELECT max(o.id)
+                 FROM federation_outbox o
+                 JOIN dead ON dead.destination = o.destination
+                 WHERE o.edu_json->>'edu_type' = $2
+                   AND (o.edu_json->'content'->>'user_id' IS NOT NULL
+                        OR o.edu_json->'content'->>'room_id' IS NULL)
+                 GROUP BY o.destination, o.edu_json->'content'->>'user_id',
+                          coalesce(o.edu_json->'content'->>'room_id', o.id::text)
              )
              DELETE FROM federation_outbox o USING dead
              WHERE o.destination = dead.destination
@@ -194,6 +203,7 @@ impl FederationStore for PostgresStore {
                AND (o.created_ts >= $1 AND o.edu_json->>'edu_type' = 'm.direct_to_device') IS NOT TRUE",
         )
         .bind(failing_since)
+        .bind(crate::KEPT_PDU)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected())

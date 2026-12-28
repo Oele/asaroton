@@ -137,8 +137,12 @@ pub(super) async fn keep_events(tx: &mut Transaction<'_, MySql>, pk: i64) -> Res
             "UPDATE {{part}} STRAIGHT_JOIN federation_outbox q FORCE INDEX (PRIMARY)
                  ON q.id=part.id STRAIGHT_JOIN events e FORCE INDEX (event_identity)
                  ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
+                 STRAIGHT_JOIN rooms r ON r.id=e.room_pk
                 SET q.event_id=NULL, q.edu_type='{0}',
-                    q.edu_json=JSON_OBJECT('edu_type','{0}','content',JSON_OBJECT('pdu',e.json))",
+                    q.edu_json=JSON_OBJECT('edu_type','{0}','content',JSON_OBJECT(
+                        'pdu',e.json,'room_id',CONVERT(r.room_id USING utf8mb4),
+                        'user_id',CASE WHEN e.event_type='m.room.member'
+                            THEN CONVERT(e.state_key USING utf8mb4) END))",
             crate::KEPT_PDU
         ),
         &queued,

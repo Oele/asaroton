@@ -152,11 +152,13 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// SQL for the text at `path` in the JSON of `column`. MySQL's functions fail on more than 100
 /// levels of JSON, and with them the whole statement: with more brackets than that it is NULL, as
-/// for what is no JSON.
+/// for what is no JSON, and for a null, of which `JSON_UNQUOTE` would make the text `null`.
 pub(crate) fn json_text(column: &str, path: &str) -> String {
+    let value = format!("JSON_EXTRACT({column},'{path}')");
     format!(
         "CASE WHEN CHAR_LENGTH({column})-CHAR_LENGTH(REPLACE(REPLACE({column},'{{',''),'[',''))<=100
-              THEN IF(JSON_VALID({column}),JSON_UNQUOTE(JSON_EXTRACT({column},'{path}')),NULL) END"
+              THEN IF(JSON_VALID({column}),
+                      IF(JSON_TYPE({value})='NULL',NULL,JSON_UNQUOTE({value})),NULL) END"
     )
 }
 

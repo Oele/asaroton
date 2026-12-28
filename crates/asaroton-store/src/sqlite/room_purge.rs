@@ -123,7 +123,9 @@ impl SqliteStore {
         // +: by the queued events and not by all of the room.
         sqlx::query(
             "UPDATE federation_outbox SET kind = 'edu', event_id = NULL, edu_json = json_object(
-                'edu_type', ?, 'content', json_object('pdu', e.json))
+                'edu_type', ?, 'content', json_object(
+                    'pdu', e.json, 'room_id', e.room_id,
+                    'user_id', CASE WHEN e.event_type = 'm.room.member' THEN e.state_key END))
              FROM events e WHERE e.event_id = federation_outbox.event_id AND +e.room_id = ?",
         )
         .bind(crate::KEPT_PDU)

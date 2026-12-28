@@ -184,20 +184,24 @@ pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> 
     // Read without locks, as ranking the queue takes a while and reads every destination. What
     // is found goes by its own key after that; an enqueue in between is not among it.
     let user = json_text("q.edu_json", "$.content.user_id");
+    // Of a kept event. One without it, or of which it cannot be read, is on its own and stays.
+    let room = json_text("q.edu_json", "$.content.room_id");
+    let kept = crate::KEPT_PDU;
     let dead: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT ranked.id FROM (
-            SELECT q.id, e.room_pk, q.edu_type IN ('m.device_list_update','m.signing_key_update') AS of_devices,
+            SELECT q.id, e.room_pk, q.edu_type IN ('m.device_list_update','m.signing_key_update')
+                    OR (q.edu_type='{kept}' AND ({user} IS NOT NULL OR {room} IS NULL)) AS stays,
                 q.edu_type='m.direct_to_device' AND q.created_ts>=? AS waits,
                 ROW_NUMBER() OVER (
-                    PARTITION BY q.destination_pk, e.room_pk, q.edu_type,
-                        {user} ORDER BY q.id DESC
+                    PARTITION BY q.destination_pk, e.room_pk, q.edu_type, {user},
+                        IF(q.edu_type='{kept}', COALESCE({room}, q.id), NULL) ORDER BY q.id DESC
                 ) AS place
             FROM federation_outbox q JOIN federation_destinations d ON d.id=q.destination_pk
             LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
             WHERE d.failure_ts < ?
          ) ranked
          WHERE ranked.waits IS NOT TRUE
-           AND (ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.of_devices,FALSE)))"
+           AND (ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.stays,FALSE)))"
     )))
     .bind(failing_since)
     .bind(failing_since)
