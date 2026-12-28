@@ -181,7 +181,7 @@ async fn identity_links_follow_the_exact_owner_account_and_credential_revision()
         store.linked_external_identities(owner).await.unwrap(),
         [("Issuer".into(), "subject".into())]
     );
-    users.deactivate_account(owner, false).await.unwrap();
+    users.deactivate_account(owner, false, &[]).await.unwrap();
     users.set_deactivated(owner, false).await.unwrap();
     assert_eq!(
         second

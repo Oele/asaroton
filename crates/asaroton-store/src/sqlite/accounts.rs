@@ -1,15 +1,16 @@
 //! Classic registration and device sessions. The service verifies the password outside the
 //! database and passes its credential version back when issuing the session.
 
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
-use sqlx::Row;
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
+use sqlx::{Row, Sqlite, Transaction, types::Json};
 
-use super::SqliteStore;
+use super::{SqliteStore, device_streams, e2ee::delete_device_keys};
 use crate::account_rows::{
     DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow,
 };
 use crate::{
-    AccessToken, Device, Error, NewDeviceSession, RefreshToken, Result, TokenGrant, User, now_ts,
+    AccessToken, DeletedDevices, Device, Error, KeyNews, NewDeviceSession, RefreshToken, Result,
+    SignOut, TokenGrant, User, now_ts,
 };
 
 #[derive(sqlx::FromRow)]
@@ -60,12 +61,7 @@ impl SqliteStore {
     }
 
     pub async fn set_password_hash(&self, user_id: &UserId, hash: Option<&str>) -> Result<()> {
-        sqlx::query("UPDATE users SET password_hash = ?, credential_version = credential_version + 1 WHERE user_id = ?")
-            .bind(hash)
-            .bind(user_id.as_str())
-            .execute(&self.writer)
-            .await?;
-        Ok(())
+        set_password_hash(&self.writer, user_id, hash).await
     }
 
     pub async fn upgrade_password_hash(
@@ -320,21 +316,6 @@ impl SqliteStore {
         Ok(revoked)
     }
 
-    pub async fn delete_access_tokens_for_user(
-        &self,
-        user: &UserId,
-        except_device: Option<&DeviceId>,
-    ) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM access_tokens WHERE user_id = ?1 AND (?2 IS NULL OR device_id IS NOT ?2)",
-        )
-        .bind(user.as_str())
-        .bind(except_device.map(DeviceId::as_str))
-        .execute(&self.writer)
-        .await?;
-        Ok(())
-    }
-
     pub async fn delete_access_token(&self, token: &str) -> Result<()> {
         sqlx::query("DELETE FROM access_tokens WHERE token = ?")
             .bind(token)
@@ -350,12 +331,96 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn delete_device(&self, user: &UserId, device: &DeviceId) -> Result<()> {
+    pub async fn delete_devices(
+        &self,
+        user: &UserId,
+        devices: &[OwnedDeviceId],
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        delete_device(&mut tx, user, device).await?;
+        let found = sqlx::query_scalar(
+            "SELECT device_id FROM devices
+              WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))
+             UNION SELECT device_id FROM device_keys
+              WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(user.as_str())
+        .bind(Json(devices))
+        .fetch_all(&mut *tx)
+        .await?;
+        delete_devices(&mut tx, user, devices).await?;
+        let gone = record_news_of_deleted(&mut tx, user, found, servers).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(gone)
     }
+
+    pub async fn sign_out(
+        &self,
+        user: &UserId,
+        how: &SignOut,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        let keep = how.keep_device.as_deref().map(DeviceId::as_str);
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT device_id FROM devices WHERE user_id = ? AND device_id IS NOT ?",
+        )
+        .bind(user.as_str())
+        .bind(keep)
+        .fetch_all(&mut *tx)
+        .await?;
+        let devices: Vec<OwnedDeviceId> = found.iter().map(|id| id.as_str().into()).collect();
+        delete_devices(&mut tx, user, &devices).await?;
+        // Those without a device as well.
+        sqlx::query(
+            "DELETE FROM access_tokens WHERE user_id = ?1 AND (?2 IS NULL OR device_id IS NOT ?2)",
+        )
+        .bind(user.as_str())
+        .bind(keep)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(password) = &how.new_password {
+            set_password_hash(&mut *tx, user, Some(&password.hash)).await?;
+            sqlx::query(
+                "DELETE FROM pushers WHERE user_id = ?1 AND NOT COALESCE(
+                     CASE WHEN pusher_device_id IS NULL THEN access_token = ?3
+                          ELSE pusher_device_id = ?2 END, 0)",
+            )
+            .bind(user.as_str())
+            .bind(keep)
+            .bind(&password.keep_token)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let gone = record_news_of_deleted(&mut tx, user, found, servers).await?;
+        tx.commit().await?;
+        Ok(gone)
+    }
+}
+
+async fn set_password_hash(
+    db: impl sqlx::SqliteExecutor<'_>,
+    user: &UserId,
+    hash: Option<&str>,
+) -> Result<()> {
+    sqlx::query("UPDATE users SET password_hash = ?, credential_version = credential_version + 1 WHERE user_id = ?")
+        .bind(hash)
+        .bind(user.as_str())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn record_news_of_deleted(
+    tx: &mut Transaction<'_, Sqlite>,
+    user: &UserId,
+    devices: Vec<String>,
+    servers: &[OwnedServerName],
+) -> Result<DeletedDevices> {
+    let devices: Vec<_> = devices.into_iter().map(OwnedDeviceId::from).collect();
+    let news = KeyNews::of_deleted(user, &devices, servers);
+    let at = device_streams::record_news(tx, user, &news).await?;
+    Ok(DeletedDevices { devices, at })
 }
 
 async fn revoke_device_tokens(
@@ -435,23 +500,31 @@ pub(super) async fn create_device(
     row.try_into()
 }
 
-pub(super) async fn delete_device(
+pub(super) async fn delete_devices(
     conn: &mut sqlx::SqliteConnection,
     user: &UserId,
-    device: &DeviceId,
+    devices: &[OwnedDeviceId],
 ) -> Result<()> {
-    revoke_device_tokens(conn, user, device).await?;
-    sqlx::query("DELETE FROM devices WHERE user_id = ? AND device_id = ?")
-        .bind(user.as_str())
-        .bind(device.as_str())
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("DELETE FROM pushers WHERE user_id = ? AND pusher_device_id = ? AND kind = 'http'")
-        .bind(user.as_str())
-        .bind(device.as_str())
-        .execute(conn)
-        .await?;
-    Ok(())
+    if devices.is_empty() {
+        return Ok(());
+    }
+    for statement in [
+        "DELETE FROM access_tokens
+          WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))",
+        "DELETE FROM refresh_tokens
+          WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))",
+        // The device deletion trigger clears the inboxes in this transaction.
+        "DELETE FROM devices WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))",
+        "DELETE FROM pushers WHERE user_id = ?1 AND kind = 'http'
+            AND pusher_device_id IN (SELECT value FROM json_each(?2))",
+    ] {
+        sqlx::query(statement)
+            .bind(user.as_str())
+            .bind(Json(devices))
+            .execute(&mut *conn)
+            .await?;
+    }
+    delete_device_keys(conn, user, devices).await
 }
 
 fn refresh_token(r: &sqlx::sqlite::SqliteRow) -> Result<RefreshToken> {

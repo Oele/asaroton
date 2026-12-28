@@ -150,7 +150,7 @@ async fn credentials(db: &MySqlStore) {
     // A failure at the final device deletion must also undo credential and address revocation.
     sqlx::raw_sql("CREATE TRIGGER fail_lifecycle_delete BEFORE DELETE ON devices FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture failure'")
         .execute(&db.pool).await.unwrap();
-    assert!(db.deactivate_account(retired, false).await.is_err());
+    assert!(db.deactivate_account(retired, false, &[]).await.is_err());
     sqlx::raw_sql("DROP TRIGGER fail_lifecycle_delete")
         .execute(&db.pool)
         .await
@@ -179,7 +179,7 @@ async fn credentials(db: &MySqlStore) {
             .await,
         Err(Error::StalePasswordCredential)
     ));
-    db.deactivate_account(retired, false).await.unwrap();
+    db.deactivate_account(retired, false, &[]).await.unwrap();
 }
 
 async fn erasings(db: &MySqlStore) {
@@ -224,7 +224,7 @@ async fn erasings(db: &MySqlStore) {
             .await
             .unwrap();
         assert_eq!(published.stream_ordering, position);
-        db.deactivate_account(retired, true).await.unwrap();
+        db.deactivate_account(retired, true, &[]).await.unwrap();
         // Each erasure counts, and hides what came before it.
         let expected: Vec<_> = (1..=position).map(|at| (retired.to_owned(), at)).collect();
         assert_eq!(erased(db).await, expected);

@@ -246,7 +246,10 @@ async fn acknowledge(store: &MySqlStore) {
             .unwrap(),
         44
     );
-    store.delete_device(alice(), &a).await.unwrap();
+    store
+        .delete_devices(alice(), std::slice::from_ref(&a), &[])
+        .await
+        .unwrap();
     store.create_device(alice(), &a, None).await.unwrap();
     assert_eq!(page(store, alice(), &a, 0, i64::MAX, 10).await, []);
     assert_eq!(
@@ -363,7 +366,9 @@ async fn deleted_after_lookup(store: &MySqlStore, peer: &MySqlStore) {
         recipient(bob(), gone, json!("removed")),
         recipient(bob(), live, json!("remote")),
     ];
-    peer.delete_device(bob(), gone).await.unwrap();
+    peer.delete_devices(bob(), &[gone.to_owned()], &[])
+        .await
+        .unwrap();
 
     for (target, position) in [(gone, 0), (live, BATCH_END + 1)] {
         assert_eq!(

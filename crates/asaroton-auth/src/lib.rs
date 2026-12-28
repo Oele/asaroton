@@ -735,7 +735,7 @@ mod tests {
         }
         store.set_locked(user, false).await.unwrap();
         store
-            .delete_device(user, device_id!("CONSOLE"))
+            .delete_devices(user, &[device_id!("CONSOLE").to_owned()], &[])
             .await
             .unwrap();
         for authenticator in [&auth, &other_client] {

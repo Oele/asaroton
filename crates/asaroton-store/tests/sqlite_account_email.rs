@@ -162,7 +162,7 @@ async fn reset_claim_rechecks_address_ownership_even_after_removal_and_reattachm
             .unwrap()
             .is_none()
     );
-    db.deactivate_account(alice, false).await.unwrap();
+    db.deactivate_account(alice, false, &[]).await.unwrap();
     assert!(db.verified_email_owner(MAIL).await.unwrap().is_none());
     assert!(
         !db.put_email_verification(alice, MAIL, "inactive", expires)

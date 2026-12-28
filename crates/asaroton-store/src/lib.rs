@@ -209,12 +209,18 @@ pub trait UserStore:
         until: i64,
         fields: Option<&[String]>,
     ) -> Result<Vec<(OwnedUserId, String)>>;
-    /// Revoke the account's credentials, addresses, devices and pushers and mark it deactivated
-    /// atomically. It is an unfinished departure from then on.
+    /// Revoke the account's credentials, addresses, devices and pushers, tell `servers` of the
+    /// devices and mark the account deactivated, atomically. It is an unfinished departure from
+    /// then on.
     ///
     /// With `erase` it is marked as erased too (`erase: true` on `/account/deactivate`), at the
     /// current end of the events stream. Each erasure is kept: the account can be given back.
-    async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()>;
+    async fn deactivate_account(
+        &self,
+        user_id: &UserId,
+        erase: bool,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices>;
     /// Lifting a deactivation also drops what was still to be done for it.
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()>;
     async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>>;
@@ -315,17 +321,26 @@ pub trait UserStore:
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<()>;
-    /// Delete the device, its tokens and its HTTP pushers in the same transaction.
-    async fn delete_device(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()>;
+    /// Delete those of `devices` that are there, with their tokens, HTTP pushers, inboxes and
+    /// keys, and tell `servers`, in one transaction.
+    async fn delete_devices(
+        &self,
+        user_id: &UserId,
+        devices: &[OwnedDeviceId],
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices>;
+    /// End every session of the user but those of the device to keep, and delete the other
+    /// devices as `delete_devices` does. A new password is set in the same transaction.
+    async fn sign_out(
+        &self,
+        user_id: &UserId,
+        how: &SignOut,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices>;
 
     async fn create_access_token(&self, token: AccessToken) -> Result<()>;
     async fn get_access_token(&self, token: &str) -> Result<Option<AccessToken>>;
     async fn delete_access_token(&self, token: &str) -> Result<()>;
-    async fn delete_access_tokens_for_user(
-        &self,
-        user_id: &UserId,
-        except_device: Option<&DeviceId>,
-    ) -> Result<()>;
     /// Revoke both kinds of credentials together, preserving the device itself.
     async fn delete_device_tokens(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()>;
     async fn create_refresh_token(&self, token: RefreshToken) -> Result<()>;
@@ -1688,14 +1703,6 @@ pub trait E2eeStore: Send + Sync {
     /// Atomically remove a rejected pusher only if it still matches the registration
     /// used for delivery. Return false if the registration changed or disappeared.
     async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool>;
-    /// Delete every pusher of the user except those of `keep_device`. For one from before the
-    /// device was noted with it, the access token it was made with has to be `keep_token`.
-    async fn delete_other_pushers(
-        &self,
-        user_id: &UserId,
-        keep_device: Option<&DeviceId>,
-        keep_token: Option<&str>,
-    ) -> Result<()>;
     async fn pushers(&self, user_id: &UserId) -> Result<Vec<Pusher>>;
     /// Every user with at least one HTTP pusher.
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>>;

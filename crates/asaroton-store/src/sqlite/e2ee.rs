@@ -77,7 +77,7 @@ impl E2eeStore for SqliteStore {
 
     async fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        delete_device_keys(&mut tx, user_id, device_id).await?;
+        delete_device_keys(&mut tx, user_id, &[device_id.to_owned()]).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -212,7 +212,9 @@ impl E2eeStore for SqliteStore {
         for (device, keys) in &change.devices {
             match keys {
                 Some(keys) => set_device_keys(&mut tx, user_id, device, keys).await?,
-                None => delete_device_keys(&mut tx, user_id, device).await?,
+                None => {
+                    delete_device_keys(&mut tx, user_id, std::slice::from_ref(device)).await?;
+                }
             }
         }
         for (key_type, key) in &change.of_user {
@@ -422,11 +424,7 @@ impl E2eeStore for SqliteStore {
                 (previous.map(|(id, _)| OwnedDeviceId::from(id)), true)
             }
         };
-        if let Some(old) = &removed {
-            // The device deletion trigger clears the inbox in this transaction.
-            accounts::delete_device(&mut tx, user, old).await?;
-            delete_device_keys(&mut tx, user, old).await?;
-        }
+        accounts::delete_devices(&mut tx, user, removed.as_slice()).await?;
         accounts::create_device(&mut tx, user, device, upload.display_name.as_deref()).await?;
         set_dehydrated_device(&mut tx, user, device, &upload.device_data).await?;
         keys::add_one_time_keys(&mut tx, user, device, &upload.one_time_keys).await?;
@@ -455,10 +453,8 @@ impl E2eeStore for SqliteStore {
         let Some(old) = old.map(OwnedDeviceId::from) else {
             return Ok(None);
         };
-        // The device deletion trigger clears the inbox in this transaction.
-        accounts::delete_device(&mut tx, user_id, &old).await?;
-        delete_device_keys(&mut tx, user_id, &old).await?;
         let removed = Some(old);
+        accounts::delete_devices(&mut tx, user_id, removed.as_slice()).await?;
         let news = KeyNews::of_deleted(user_id, removed.as_slice(), servers);
         let at = device_streams::record_news(&mut tx, user_id, &news).await?;
         tx.commit().await?;
@@ -541,25 +537,6 @@ impl E2eeStore for SqliteStore {
             .bind(pushkey)
             .execute(&self.writer)
             .await?;
-        Ok(())
-    }
-
-    async fn delete_other_pushers(
-        &self,
-        user_id: &UserId,
-        keep_device: Option<&DeviceId>,
-        keep_token: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM pushers WHERE user_id = ?1 AND NOT COALESCE(
-                 CASE WHEN pusher_device_id IS NULL THEN access_token = ?3
-                      ELSE pusher_device_id = ?2 END, 0)",
-        )
-        .bind(user_id.as_str())
-        .bind(keep_device.map(DeviceId::as_str))
-        .bind(keep_token)
-        .execute(&self.writer)
-        .await?;
         Ok(())
     }
 
@@ -729,21 +706,28 @@ pub(super) async fn delete_key_signatures(
     Ok(())
 }
 
-async fn delete_device_keys(
+pub(super) async fn delete_device_keys(
     conn: &mut sqlx::SqliteConnection,
     user_id: &UserId,
-    device_id: &DeviceId,
+    devices: &[OwnedDeviceId],
 ) -> Result<()> {
-    for table in ["device_keys", "one_time_keys", "fallback_keys"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {table} WHERE user_id = ?1 AND device_id = ?2"
-        )))
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .execute(&mut *conn)
-        .await?;
+    for statement in [
+        "DELETE FROM device_keys
+          WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))",
+        "DELETE FROM one_time_keys
+          WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))",
+        "DELETE FROM fallback_keys
+          WHERE user_id = ?1 AND device_id IN (SELECT value FROM json_each(?2))",
+        "DELETE FROM key_signatures
+          WHERE target_user_id = ?1 AND target_key_id IN (SELECT value FROM json_each(?2))",
+    ] {
+        sqlx::query(statement)
+            .bind(user_id.as_str())
+            .bind(Json(devices))
+            .execute(&mut *conn)
+            .await?;
     }
-    delete_key_signatures(conn, user_id, device_id.as_str()).await
+    Ok(())
 }
 
 async fn set_dehydrated_device(

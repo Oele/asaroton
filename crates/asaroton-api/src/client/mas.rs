@@ -371,7 +371,7 @@ pub async fn delete_device(
             require_mas(&services, &headers)?;
             let u = existing_user(&services, body_str(&body, "localpart")?).await?;
             let device_id = device_id_of(&body)?;
-            services.delete_device_fully(&u.user_id, &device_id).await?;
+            services.delete_devices(&u.user_id, &[device_id]).await?;
             Ok((StatusCode::NO_CONTENT, json!({})))
         }
         .await,
@@ -427,13 +427,11 @@ pub async fn sync_devices(
                 .map(OwnedDeviceId::from)
                 .collect();
             let existing = services.store.list_devices(&u.user_id).await?;
-            for d in &existing {
-                if !wanted.contains(&d.device_id) {
-                    services
-                        .delete_device_fully(&u.user_id, &d.device_id)
-                        .await?;
-                }
-            }
+            let unwanted: Vec<_> = (existing.iter())
+                .map(|d| d.device_id.clone())
+                .filter(|id| !wanted.contains(id))
+                .collect();
+            services.delete_devices(&u.user_id, &unwanted).await?;
             let mut created = false;
             for d in &wanted {
                 if !existing.iter().any(|e| e.device_id == *d) {

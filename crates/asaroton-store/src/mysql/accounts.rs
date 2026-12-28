@@ -163,6 +163,24 @@ pub(super) async fn lock_login_account(
     Ok(account.id)
 }
 
+pub(super) async fn set_password_hash(
+    db: impl sqlx::MySqlExecutor<'_>,
+    user: &UserId,
+    hash: Option<&str>,
+) -> Result<()> {
+    let identity = user.as_str().as_bytes();
+    sqlx::query(
+        "UPDATE users SET password_hash=?, credential_version=credential_version+1
+         WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
+    )
+    .bind(hash)
+    .bind(identity)
+    .bind(identity)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 impl MySqlStore {
     /// Create an account with the administrator and guest flags supplied by the caller.
     pub async fn create_user(&self, user: NewUser) -> Result<User> {
@@ -228,17 +246,7 @@ impl MySqlStore {
 
     /// Replace or remove the hash and invalidate earlier password checks.
     pub async fn set_password_hash(&self, user: &UserId, hash: Option<&str>) -> Result<()> {
-        let identity = user.as_str().as_bytes();
-        sqlx::query(
-            "UPDATE users SET password_hash=?, credential_version=credential_version+1
-             WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
-        )
-        .bind(hash)
-        .bind(identity)
-        .bind(identity)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        set_password_hash(&self.pool, user, hash).await
     }
 
     /// Replace the hash representation only if both its previous bytes and its

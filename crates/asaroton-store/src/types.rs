@@ -91,6 +91,30 @@ pub struct NewDeviceSession<'a> {
     pub refresh_token: Option<&'a str>,
 }
 
+/// Devices that were deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeletedDevices {
+    pub devices: Vec<OwnedDeviceId>,
+    /// The place of the news of them in the stream of device list changes.
+    pub at: Option<i64>,
+}
+
+/// How a user is signed out of every device, or of every other one.
+#[derive(Clone, Debug, Default)]
+pub struct SignOut {
+    /// It stays, with its sessions.
+    pub keep_device: Option<OwnedDeviceId>,
+    pub new_password: Option<NewPassword>,
+}
+
+/// With a new password the pushers go that are not of `SignOut::keep_device`. Of one from before
+/// the device was noted with it, the access token it was made with has to be `keep_token`.
+#[derive(Clone, Debug)]
+pub struct NewPassword {
+    pub hash: String,
+    pub keep_token: Option<String>,
+}
+
 /// Committed revocations from a password reset for cache eviction.
 #[derive(Debug, PartialEq, Eq)]
 pub struct EmailResetResult {

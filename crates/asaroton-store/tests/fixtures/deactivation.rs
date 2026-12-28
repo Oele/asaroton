@@ -1,7 +1,7 @@
 // What a deactivation leaves to be done, and what an erasure deletes, on every database alike.
 async fn check_departures(db: &dyn asaroton_store::Store) {
-    use asaroton_store::{BackupKey, NewUser, Pusher, UnfinishedDeparture};
-    use ruma::{UserId, device_id, room_id, server_name, user_id};
+    use asaroton_store::{BackupKey, NewPassword, NewUser, Pusher, SignOut, UnfinishedDeparture};
+    use ruma::{DeviceId, UserId, device_id, room_id, server_name, user_id};
     use serde_json::json;
 
     let (ann, bob) = (user_id!("@ann:here.test"), user_id!("@bob:here.test"));
@@ -53,17 +53,28 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
             ("c old", None, Some("now")),
             ("d old, other session", None, Some("other")),
             ("e old, no token", None, None),
+            ("f old, token in capitals", None, Some("NOW")),
         ] {
             db.set_pusher(pusher(user, key, device, token)).await.unwrap();
         }
     }
-    db.delete_other_pushers(ann, Some(phone), Some("now")).await.unwrap();
+    let new_password = async |keep: Option<&DeviceId>, token: Option<&str>| {
+        let how = SignOut {
+            keep_device: keep.map(ToOwned::to_owned),
+            new_password: Some(NewPassword {
+                hash: "new".into(),
+                keep_token: token.map(str::to_owned),
+            }),
+        };
+        db.sign_out(ann, &how, &[]).await.unwrap();
+    };
+    new_password(Some(phone), Some("now")).await;
     assert_eq!(keys(ann).await, ["a phone", "c old"]);
-    db.delete_other_pushers(ann, Some(phone), None).await.unwrap();
+    new_password(Some(phone), None).await;
     assert_eq!(keys(ann).await, ["a phone"]);
-    db.delete_other_pushers(ann, None, None).await.unwrap();
+    new_password(None, None).await;
     assert_eq!(keys(ann).await, [""; 0]);
-    assert_eq!(keys(bob).await.len(), 5);
+    assert_eq!(keys(bob).await.len(), 6);
 
     // What there is to delete of each.
     for user in [ann, bob] {
@@ -90,7 +101,7 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
     // Without an erasure nothing is erased, and the account's rooms are still to be left.
     assert_eq!(db.unfinished_departures().await.unwrap(), []);
     for user in [ann, bob] {
-        db.deactivate_account(user, false).await.unwrap();
+        db.deactivate_account(user, false, &[]).await.unwrap();
         assert_eq!(keys(user).await, [""; 0]);
     }
     let unfinished = async || -> Vec<UnfinishedDeparture> {
@@ -104,7 +115,7 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
     assert_eq!(db.erased_users().await.unwrap(), []);
 
     // Asked for once more with an erasure, before the first was finished.
-    db.deactivate_account(ann, true).await.unwrap();
+    db.deactivate_account(ann, true, &[]).await.unwrap();
     let marked = db.erased_users().await.unwrap();
     assert_eq!(marked.iter().map(|e| &*e.user_id).collect::<Vec<_>>(), [ann]);
     db.departure_finished(&first[0]).await.unwrap();
@@ -112,7 +123,7 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
     assert!(second[0].erase && second[0].since_ts >= first[0].since_ts);
     assert_eq!(second[1], first[1]);
     // The erasure stays asked for.
-    db.deactivate_account(ann, false).await.unwrap();
+    db.deactivate_account(ann, false, &[]).await.unwrap();
     let last = unfinished().await;
     assert!(last[0].erase);
     assert_eq!(db.erased_users().await.unwrap(), marked);
@@ -134,7 +145,7 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
     // Giving the account back ends it, and nothing of nobody is unfinished.
     db.set_deactivated(bob, false).await.unwrap();
     let nobody = user_id!("@nobody:here.test");
-    db.deactivate_account(nobody, true).await.unwrap();
+    db.deactivate_account(nobody, true, &[]).await.unwrap();
     assert_eq!(unfinished().await, []);
     assert_eq!(db.erased_users().await.unwrap(), marked);
 

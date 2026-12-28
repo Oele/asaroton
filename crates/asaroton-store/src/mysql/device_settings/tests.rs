@@ -71,12 +71,16 @@ async fn write(db: &MySqlStore) {
         .set_dehydrated_device(user, phone, &encrypted())
         .await
         .unwrap();
-    db.delete_device(user, spare).await.unwrap();
+    db.delete_devices(user, &[spare.to_owned()], &[])
+        .await
+        .unwrap();
     assert_eq!(
         store.dehydrated_device(user).await.unwrap(),
         Some((phone.to_owned(), encrypted()))
     );
-    db.delete_device(user, phone).await.unwrap();
+    db.delete_devices(user, &[phone.to_owned()], &[])
+        .await
+        .unwrap();
     db.create_device(user, phone, None).await.unwrap();
     assert!(store.dehydrated_device(user).await.unwrap().is_none());
     store
@@ -106,10 +110,9 @@ async fn write(db: &MySqlStore) {
         .set_pusher(destination(other, &pusher.pushkey, None))
         .await
         .unwrap();
-    store
-        .delete_other_pushers(user, Some(device_id!("ONE")), Some("keep"))
-        .await
-        .unwrap();
+    for key in [&format!("{} ", pusher.pushkey), "legacy"] {
+        store.delete_pusher(user, "org.example", key).await.unwrap();
+    }
     assert_eq!(
         store.pushers(user).await.unwrap(),
         std::slice::from_ref(&pusher)
@@ -125,7 +128,10 @@ async fn write(db: &MySqlStore) {
         })
         .await
         .unwrap();
-    store.delete_other_pushers(other, None, None).await.unwrap();
+    store
+        .delete_pusher(other, "org.example", "mail")
+        .await
+        .unwrap();
     assert_eq!(store.pushers(other).await.unwrap(), Vec::<Pusher>::new());
     store
         .set_pusher(Pusher {
@@ -140,7 +146,8 @@ async fn write(db: &MySqlStore) {
             .add_device_list_change(user, Some(phone))
             .await
             .unwrap(),
-        1
+        // After two devices of this account and one of the pushers' check that went.
+        4
     );
     let at = store
         .add_to_device_message(user, phone, sender, "m.room.encrypted", &json!({"old":1}))
@@ -355,7 +362,7 @@ async fn verify(db: &MySqlStore) {
         ),
         // After the owner's key: a dehydrated device that is new, one that is gone, and the one in
         // its place. The uploads that failed have no news.
-        (3, 4, ignore.stream_id + 1)
+        (3, 7, ignore.stream_id + 1)
     );
     assert_eq!(
         store.get_push_rules(user).await.unwrap(),
@@ -366,7 +373,7 @@ async fn verify(db: &MySqlStore) {
             .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 0, streams.device_lists)
             .await
             .unwrap(),
-        [user, user_id!("@recovery:local.test")]
+        [recipient, user, user_id!("@recovery:local.test")]
     );
     let rows = store
         .to_device_messages(user, phone, 0, streams.to_device, 8)

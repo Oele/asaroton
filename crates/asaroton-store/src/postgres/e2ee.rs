@@ -6,7 +6,7 @@ use sqlx::{Connection, PgConnection, Row, postgres::PgRow};
 
 use super::{
     PostgresStore,
-    users::{insert_device, remove_device},
+    users::{insert_device, remove_devices},
 };
 use crate::SyncStream as Stream;
 use crate::{
@@ -15,25 +15,23 @@ use crate::{
     UserKeysChange, now_ts, parse_ids,
 };
 
-async fn remove_device_keys(
+pub(super) async fn remove_device_keys(
     conn: &mut PgConnection,
     user_id: &UserId,
-    device_id: &DeviceId,
+    devices: &[OwnedDeviceId],
 ) -> Result<()> {
-    for table in ["device_keys", "one_time_keys", "fallback_keys"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"
-        )))
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .execute(&mut *conn)
-        .await?;
+    for statement in [
+        "DELETE FROM device_keys WHERE user_id = $1 AND device_id = ANY($2)",
+        "DELETE FROM one_time_keys WHERE user_id = $1 AND device_id = ANY($2)",
+        "DELETE FROM fallback_keys WHERE user_id = $1 AND device_id = ANY($2)",
+        "DELETE FROM key_signatures WHERE target_user_id = $1 AND target_key_id = ANY($2)",
+    ] {
+        sqlx::query(statement)
+            .bind(user_id.as_str())
+            .bind(super::strings(devices))
+            .execute(&mut *conn)
+            .await?;
     }
-    sqlx::query("DELETE FROM key_signatures WHERE target_user_id = $1 AND target_key_id = $2")
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .execute(conn)
-        .await?;
     Ok(())
 }
 
@@ -417,7 +415,7 @@ impl E2eeStore for PostgresStore {
 
     async fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.begin().await?;
-        remove_device_keys(&mut tx, user_id, device_id).await?;
+        remove_device_keys(&mut tx, user_id, &[device_id.to_owned()]).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -607,7 +605,10 @@ impl E2eeStore for PostgresStore {
                         Some(keys) => {
                             write_device_keys(&mut tx, &user_id, device, keys, true).await?;
                         }
-                        None => remove_device_keys(&mut tx, &user_id, device).await?,
+                        None => {
+                            remove_device_keys(&mut tx, &user_id, std::slice::from_ref(device))
+                                .await?;
+                        }
                     }
                 }
                 for (key_type, key) in &change.of_user {
@@ -933,10 +934,7 @@ impl E2eeStore for PostgresStore {
                     return Ok(None);
                 }
                 let removed = previous.filter(|_| !same);
-                if let Some(old) = &removed {
-                    remove_device(&mut tx, user, old).await?;
-                    remove_device_keys(&mut tx, user, old).await?;
-                }
+                remove_devices(&mut tx, user, removed.as_slice()).await?;
                 write_dehydrated_device(&mut tx, user, device, &upload.device_data).await?;
                 insert_one_time_keys(&mut tx, user, device, &upload.one_time_keys).await?;
                 write_fallback_keys(&mut tx, user, device, &upload.fallback_keys).await?;
@@ -966,9 +964,8 @@ impl E2eeStore for PostgresStore {
                 let Some(old) = lock_dehydrated_device(&mut tx, &user).await? else {
                     return Ok(None);
                 };
-                remove_device(&mut tx, &user, &old).await?;
-                remove_device_keys(&mut tx, &user, &old).await?;
                 let removed = Some(old);
+                remove_devices(&mut tx, &user, removed.as_slice()).await?;
                 let news = KeyNews::of_deleted(&user, removed.as_slice(), &servers);
                 let at = write_key_news(&mut tx, &user, &news).await?;
                 tx.commit().await?;
@@ -1092,25 +1089,6 @@ impl E2eeStore for PostgresStore {
             .bind(pushkey)
             .execute(&self.pool)
             .await?;
-        Ok(())
-    }
-
-    async fn delete_other_pushers(
-        &self,
-        user_id: &UserId,
-        keep_device: Option<&DeviceId>,
-        keep_token: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM pushers WHERE user_id = $1 AND NOT COALESCE(
-                 CASE WHEN pusher_device_id IS NULL THEN access_token = $3
-                      ELSE pusher_device_id = $2 END, FALSE)",
-        )
-        .bind(user_id.as_str())
-        .bind(keep_device.map(DeviceId::as_str))
-        .bind(keep_token)
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 

@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 use asaroton_store::{
-    DehydratedDeviceUpload, E2eeStore, KeyNews, NewUser, OneTimeKeyRow, Pusher, Result,
-    sqlite::SqliteStore,
+    DehydratedDeviceUpload, E2eeStore, KeyNews, NewPassword, NewUser, OneTimeKeyRow, Pusher,
+    Result, SignOut, sqlite::SqliteStore,
 };
 use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::json;
@@ -142,9 +142,7 @@ async fn device_deletion_removes_device_keys_and_dehydration_but_preserves_cross
         [key.algorithm.as_str()]
     );
 
-    // The device-management service removes the device and its credentials in this order.
-    db.delete_device(alice, a).await?;
-    e2ee.delete_device_keys(alice, a).await?;
+    db.delete_devices(alice, &[a.to_owned()], &[]).await?;
     assert_eq!(e2ee.get_device_keys(alice, a).await?, None);
     assert_eq!(e2ee.dehydrated_device(alice).await?, None);
     assert_eq!(e2ee.owner_signed_devices().await?, Vec::new());
@@ -389,10 +387,23 @@ async fn pusher_changes_preserve_other_users_and_respect_the_issuing_token() -> 
     let db = SqliteStore::connect(&url).await?;
     let e2ee: &dyn E2eeStore = &db;
     assert_eq!(e2ee.users_with_pushers().await?, [alice.to_owned()]);
-    e2ee.delete_other_pushers(alice, Some(device_id!("ONE")), Some("keep"))
-        .await?;
+    let new_password = |keep_token: Option<&str>| {
+        Some(NewPassword {
+            hash: "new".into(),
+            keep_token: keep_token.map(str::to_owned),
+        })
+    };
+    let how = SignOut {
+        keep_device: Some(device_id!("ONE").to_owned()),
+        new_password: new_password(Some("keep")),
+    };
+    db.sign_out(alice, &how, &[]).await?;
     assert_eq!(e2ee.pushers(alice).await?, [updated]);
-    e2ee.delete_other_pushers(alice, None, None).await?;
+    let how = SignOut {
+        keep_device: None,
+        new_password: new_password(None),
+    };
+    db.sign_out(alice, &how, &[]).await?;
     assert_eq!(
         e2ee.users_with_pushers().await?,
         Vec::<ruma::OwnedUserId>::new()

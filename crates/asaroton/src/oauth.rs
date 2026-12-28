@@ -126,12 +126,47 @@ pub struct AsarotonHost {
     mail: Option<mail::MailQueue>,
 }
 
-fn failed(e: impl std::fmt::Display) -> HostError {
-    HostError::Failed(e.to_string())
+/// For what goes wrong here and is not the visitor's doing. Lithostroton answers that it cannot be
+/// done now and may leave it at that, so the log is told of it here.
+fn failed<E: std::error::Error + 'static>(doing: &'static str) -> impl FnOnce(E) -> HostError {
+    move |e| fault(doing, with_sources(&e))
 }
 
-fn host_error(e: asaroton_service::Error) -> HostError {
-    match e {
+fn fault(doing: &'static str, error: String) -> HostError {
+    HostError::Failed(logged(doing, error))
+}
+
+fn logged(doing: &'static str, error: String) -> String {
+    tracing::error!(doing, error, "a request to the OAuth server failed");
+    error
+}
+
+/// The error and what is behind it. When a database does not take a value it can name it, and it
+/// may be what the visitor typed: of such an error there is only the code.
+fn with_sources(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if let Some(sqlx::Error::Database(db)) = e.downcast_ref::<sqlx::Error>()
+            && let Some(code) = db.code()
+            && code.len() == 5
+            && (code.starts_with("22") || code.starts_with("23"))
+        {
+            return text.replace(db.message(), &format!("a value was not taken ({code})"));
+        }
+        // Most errors have the text of their source in their own.
+        let this = e.to_string();
+        if !text.contains(&this) {
+            text = format!("{text}: {this}");
+        }
+        next = e.source();
+    }
+    text
+}
+
+/// `failed`, but for what the visitor can do something about.
+fn host_error(doing: &'static str) -> impl FnOnce(asaroton_service::Error) -> HostError {
+    move |e| match e {
         asaroton_service::Error::Matrix {
             kind: ruma::api::error::ErrorKind::UserInUse,
             ..
@@ -145,12 +180,17 @@ fn host_error(e: asaroton_service::Error) -> HostError {
         asaroton_service::Error::Auth(asaroton_auth::AuthError::Locked) => {
             refused("This account has been locked.")
         }
-        e => failed(e),
+        e => failed(doing)(e),
     }
 }
 
 fn parse_user(user_id: &str) -> Option<OwnedUserId> {
     OwnedUserId::try_from(user_id).ok()
+}
+
+/// A user that Lithostroton has from here.
+fn known_user(user_id: &str) -> Result<OwnedUserId, HostError> {
+    parse_user(user_id).ok_or_else(|| fault("reading a user ID", "not a user ID".to_owned()))
 }
 
 /// A hash to check a password against when the user does not exist, so that a refusal takes
@@ -187,7 +227,7 @@ impl AsarotonHost {
         }
         self.services
             .validate_public_localpart(localpart)
-            .map_err(host_error)
+            .map_err(host_error("checking a username"))
     }
 
     async fn password_user(
@@ -221,7 +261,7 @@ impl AsarotonHost {
             .services
             .check_sign_in(client.as_deref(), &user_id, password)
             .await
-            .map_err(host_error)?
+            .map_err(host_error("checking a password"))?
             .filter(|(u, _)| !u.is_deactivated && !u.is_locked);
         if let (Some((user, _)), Some(client)) = (&checked, &client) {
             self.services.signed_in_from(&user.user_id, client);
@@ -242,7 +282,7 @@ impl AsarotonHost {
         new: NewSession,
         version: Option<i64>,
     ) -> Result<Tokens, HostError> {
-        let user_id = parse_user(&new.user_id).ok_or_else(|| failed("not a user ID"))?;
+        let user_id = known_user(&new.user_id)?;
         let session = self
             .services
             .create_oauth_session(
@@ -254,7 +294,7 @@ impl AsarotonHost {
                 version,
             )
             .await
-            .map_err(host_error)?;
+            .map_err(host_error("starting a session"))?;
         tokens(session)
     }
 
@@ -265,7 +305,7 @@ impl AsarotonHost {
         if store
             .get_password_hash(user_id)
             .await
-            .map_err(failed)?
+            .map_err(failed("looking up a password"))?
             .is_some()
         {
             return Ok(true);
@@ -280,7 +320,7 @@ impl AsarotonHost {
         Ok(store
             .get_password_hash(&folded)
             .await
-            .map_err(failed)?
+            .map_err(failed("looking up a password"))?
             .is_some())
     }
 
@@ -289,7 +329,7 @@ impl AsarotonHost {
         match self.services.auth.remaining_account_validity(user_id).await {
             Ok(_) => Ok(true),
             Err(asaroton_auth::AuthError::AccountExpired) => Ok(false),
-            Err(e) => Err(failed(e)),
+            Err(e) => Err(failed("checking the validity of an account")(e)),
         }
     }
 
@@ -307,7 +347,7 @@ impl AsarotonHost {
             .store
             .get_device(user_id, device_id)
             .await
-            .map_err(failed)?
+            .map_err(failed("looking up a device"))?
             .is_none()
         {
             return Ok(None);
@@ -328,7 +368,7 @@ impl AsarotonHost {
 fn tokens(session: asaroton_service::account::Session) -> Result<Tokens, HostError> {
     let refresh_token = session
         .refresh_token
-        .ok_or_else(|| failed("a session without a refresh token"))?;
+        .ok_or_else(|| fault("starting a session", "no refresh token".to_owned()))?;
     Ok(Tokens {
         access_token: session.access_token,
         refresh_token,
@@ -348,7 +388,7 @@ fn refreshed_tokens(
         Ok(session) => tokens(session).map(Some),
         // Unknown, expired, or no longer permitted: the client has to sign in again.
         Err(asaroton_service::Error::Matrix { status, .. }) if status.is_client_error() => Ok(None),
-        Err(e) => Err(failed(e)),
+        Err(e) => Err(failed("refreshing a session")(e)),
     }
 }
 
@@ -359,11 +399,11 @@ fn expired(expires_ts: Option<i64>) -> bool {
 #[async_trait]
 impl AccountDeactivation for AsarotonHost {
     async fn deactivate_account(&self, user_id: &str, erase: bool) -> Result<(), HostError> {
-        let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+        let user_id = known_user(user_id)?;
         self.services
             .deactivate(&user_id, erase)
             .await
-            .map_err(failed)
+            .map_err(failed("deactivating an account"))
     }
 }
 
@@ -375,7 +415,7 @@ impl ExternalIdentities for AsarotonHost {
             .store
             .lookup_external_identity(issuer, subject)
             .await
-            .map_err(failed)?;
+            .map_err(failed("looking up an external identity"))?;
         Ok(account
             .filter(|(user, _)| self.services.is_local(user))
             .map(|(user, display_name)| User {
@@ -392,7 +432,7 @@ impl ExternalIdentities for AsarotonHost {
             .store
             .linked_external_identities(&user)
             .await
-            .map_err(failed)
+            .map_err(failed("listing the external identities of a user"))
     }
 
     async fn account_revision(&self, user_id: &str) -> Result<Option<String>, HostError> {
@@ -404,7 +444,7 @@ impl ExternalIdentities for AsarotonHost {
             .store
             .active_credential_version(&user)
             .await
-            .map_err(failed)?
+            .map_err(failed("reading the version of the credentials"))?
             .map(|v| v.to_string()))
     }
 
@@ -422,7 +462,7 @@ impl ExternalIdentities for AsarotonHost {
             .store
             .link_external_identity(&user, &identity.issuer, &identity.subject, revision)
             .await
-            .map_err(failed)
+            .map_err(failed("linking an external identity"))
     }
 
     async fn unlink(
@@ -440,7 +480,7 @@ impl ExternalIdentities for AsarotonHost {
             .store
             .unlink_external_identity(&user, issuer, subject, revision)
             .await
-            .map_err(failed)
+            .map_err(failed("unlinking an external identity"))
     }
 }
 
@@ -454,7 +494,7 @@ impl AdminAuthorization for AsarotonHost {
             .store
             .oauth_admin_client_allowed(&user, client_id, &self.services.config.oauth_admin_clients)
             .await
-            .map_err(failed)
+            .map_err(failed("checking administrator access"))
     }
 
     async fn create_admin_session(
@@ -479,7 +519,7 @@ impl AdminAuthorization for AsarotonHost {
                 version,
             )
             .await
-            .map_err(host_error)?;
+            .map_err(host_error("starting an administrator session"))?;
         tokens(session)
     }
 
@@ -522,7 +562,13 @@ impl Host for AsarotonHost {
             Err(e) => return Err(e),
         };
         Ok(
-            if self.services.store.user_exists(&id).await.map_err(failed)? {
+            if self
+                .services
+                .store
+                .user_exists(&id)
+                .await
+                .map_err(failed("checking a username"))?
+            {
                 Availability::Taken
             } else {
                 Availability::Available
@@ -588,7 +634,7 @@ impl Host for AsarotonHost {
                     .map(RegistrationEmail::VerifiedAddress),
             )
             .await
-            .map_err(host_error)?;
+            .map_err(host_error("registering an account"))?;
         if let Some(client) = asaroton_api::ratelimit::page_client() {
             self.services.signed_in_from(&user.user_id, &client);
         }
@@ -621,7 +667,7 @@ impl Host for AsarotonHost {
             .store
             .get_user(&user_id)
             .await
-            .map_err(failed)?;
+            .map_err(failed("looking up a user"))?;
         Ok(user
             .filter(|u| !u.is_deactivated && !u.is_locked)
             .map(|u| User {
@@ -636,7 +682,11 @@ impl Host for AsarotonHost {
 
     async fn token_status(&self, token: &str) -> Result<TokenStatus, HostError> {
         let store = &self.services.store;
-        if let Some(at) = store.get_access_token(token).await.map_err(failed)? {
+        if let Some(at) = store
+            .get_access_token(token)
+            .await
+            .map_err(failed("looking up an access token"))?
+        {
             let (Some(device_id), None) = (&at.device_id, &at.puppets_user_id) else {
                 return Ok(TokenStatus::Unknown);
             };
@@ -653,7 +703,11 @@ impl Host for AsarotonHost {
                 },
             );
         }
-        if let Some(rt) = store.get_refresh_token(token).await.map_err(failed)? {
+        if let Some(rt) = store
+            .get_refresh_token(token)
+            .await
+            .map_err(failed("looking up a refresh token"))?
+        {
             if expired(rt.expires_ts) {
                 return Ok(TokenStatus::Unknown);
             }
@@ -669,7 +723,11 @@ impl Host for AsarotonHost {
         }
         // A replaced refresh token is deleted once its successor is used. A session of an
         // ordinary login does not come here.
-        if let Some(rt) = self.services.replaced_by(token).await.map_err(failed)?
+        if let Some(rt) = self
+            .services
+            .replaced_by(token)
+            .await
+            .map_err(failed("looking up a replaced refresh token"))?
             && matches!(rt.grant, TokenGrant::Oauth { .. })
             && let Some(session) = self.session(&rt.user_id, &rt.device_id, rt.grant).await?
         {
@@ -692,15 +750,15 @@ impl Host for AsarotonHost {
             .store
             .device_oauth(&user_id, &device_id)
             .await
-            .map_err(failed)?
+            .map_err(failed("looking up a device"))?
             .is_none()
         {
             return Ok(());
         }
         self.services
-            .delete_device_fully(&user_id, &device_id)
+            .delete_devices(&user_id, &[device_id])
             .await
-            .map_err(failed)
+            .map_err(failed("deleting a device"))
     }
 
     async fn devices(&self, user_id: &str) -> Result<Vec<Device>, HostError> {
@@ -709,11 +767,15 @@ impl Host for AsarotonHost {
         };
         let store = &self.services.store;
         let mut out = Vec::new();
-        for d in store.list_devices(&user_id).await.map_err(failed)? {
+        for d in store
+            .list_devices(&user_id)
+            .await
+            .map_err(failed("listing the devices of a user"))?
+        {
             let client_id = store
                 .device_oauth(&user_id, &d.device_id)
                 .await
-                .map_err(failed)?
+                .map_err(failed("looking up a device"))?
                 .and_then(|(client, _)| client);
             out.push(Device {
                 device_id: d.device_id.to_string(),
@@ -734,14 +796,14 @@ impl Host for AsarotonHost {
         user_id: &str,
         display_name: Option<&str>,
     ) -> Result<(), HostError> {
-        let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+        let user_id = known_user(user_id)?;
         // From the account pages as from the API: a suspended account keeps its name (v1.13).
         if self
             .services
             .store
             .get_user(&user_id)
             .await
-            .map_err(failed)?
+            .map_err(failed("looking up a user"))?
             .is_some_and(|u| u.is_suspended)
         {
             return Err(refused(
@@ -751,18 +813,18 @@ impl Host for AsarotonHost {
         self.services
             .set_display_name(&user_id, display_name)
             .await
-            .map_err(failed)
+            .map_err(failed("changing a display name"))
     }
 
     async fn allow_cross_signing_reset(&self, user_id: &str) -> Result<(), HostError> {
-        let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+        let user_id = known_user(user_id)?;
         self.services
             .approve_cross_signing_reset(
                 &user_id,
                 asaroton_service::cross_signing_reset::ResetAuthority::EmbeddedOauth,
             )
             .await
-            .map_err(failed)?;
+            .map_err(failed("allowing a cross-signing reset"))?;
         Ok(())
     }
 
@@ -770,11 +832,11 @@ impl Host for AsarotonHost {
     /// user's other sessions stay signed in, as a change through the API without
     /// `logout_devices` does; a password the server refuses comes back with the reason.
     async fn set_password(&self, user_id: &str, new_password: &str) -> Result<(), HostError> {
-        let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+        let user_id = known_user(user_id)?;
         self.services
             .change_password(&user_id, new_password, false, None, None)
             .await
-            .map_err(host_error)
+            .map_err(host_error("changing a password"))
     }
 
     async fn authenticate(&self, access_token: &str) -> Result<Option<String>, HostError> {
@@ -789,7 +851,7 @@ impl Host for AsarotonHost {
                 Err(refused("The account validity period has ended."))
             }
             Err(asaroton_auth::AuthError::Locked) => Err(refused("This account has been locked.")),
-            Err(e) => Err(failed(e)),
+            Err(e) => Err(failed("checking an access token")(e)),
         }
     }
 
@@ -821,8 +883,8 @@ fn secs(t: Option<SystemTime>) -> Option<f64> {
     })
 }
 
-fn store_failed(e: impl std::fmt::Display) -> StoreError {
-    StoreError(e.to_string())
+fn store_failed(doing: &'static str) -> impl FnOnce(asaroton_store::Error) -> StoreError {
+    move |e| StoreError(logged(doing, with_sources(&e)))
 }
 
 #[async_trait]
@@ -837,14 +899,14 @@ impl Store for KvStore {
         self.store
             .oauth_kv_insert(kind, key, value, secs(expires_at))
             .await
-            .map_err(store_failed)
+            .map_err(store_failed("adding to the OAuth state"))
     }
 
     async fn get(&self, kind: &str, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         self.store
             .oauth_kv_get(kind, key)
             .await
-            .map_err(store_failed)
+            .map_err(store_failed("reading the OAuth state"))
     }
 
     async fn replace(
@@ -858,28 +920,28 @@ impl Store for KvStore {
         self.store
             .oauth_kv_replace(kind, key, expected, value, secs(expires_at))
             .await
-            .map_err(store_failed)
+            .map_err(store_failed("changing the OAuth state"))
     }
 
     async fn take(&self, kind: &str, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         self.store
             .oauth_kv_take(kind, key)
             .await
-            .map_err(store_failed)
+            .map_err(store_failed("taking from the OAuth state"))
     }
 
     async fn delete(&self, kind: &str, key: &str) -> Result<(), StoreError> {
         self.store
             .oauth_kv_delete(kind, key)
             .await
-            .map_err(store_failed)
+            .map_err(store_failed("deleting from the OAuth state"))
     }
 
     async fn purge_expired(&self) -> Result<(), StoreError> {
         self.store
             .oauth_kv_purge_expired()
             .await
-            .map_err(store_failed)
+            .map_err(store_failed("cleaning up the OAuth state"))
     }
 }
 
@@ -890,7 +952,7 @@ mod tests {
     use asaroton_service::{Services, account::Registration, config::LegacyMedia};
     use asaroton_store::PostgresStore;
 
-    use super::AsarotonHost;
+    use super::{AsarotonHost, HostError, failed, host_error};
 
     #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
     async fn ordinary_account_satisfies_lithostroton_host_contract(
@@ -932,6 +994,108 @@ mod tests {
         )
         .await?;
         Ok(())
+    }
+
+    /// What the database says when an address is there twice, on MySQL with the address.
+    #[derive(Debug)]
+    struct Twice;
+
+    impl std::fmt::Display for Twice {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "1062 (23000): {}",
+                sqlx::error::DatabaseError::message(self)
+            )
+        }
+    }
+
+    impl std::error::Error for Twice {}
+
+    impl sqlx::error::DatabaseError for Twice {
+        fn message(&self) -> &'static str {
+            "Duplicate entry 'typed@example.org' for key 'address'"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some("23000".into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    #[test]
+    fn a_failure_is_in_the_log_and_what_the_visitor_typed_is_not() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let log = tracing_subscriber::fmt()
+            .json()
+            .with_writer(std::sync::Mutex::new(writer))
+            .finish();
+        let database =
+            |e: sqlx::Error| asaroton_service::Error::from(asaroton_store::Error::from(e));
+        tracing::subscriber::with_default(log, || {
+            let broken = std::io::Error::other("the disk is full");
+            let answer = host_error("changing a password")(database(sqlx::Error::Io(broken)));
+            assert!(matches!(answer, HostError::Failed(_)));
+            let twice = asaroton_store::Error::from(sqlx::Error::Database(Box::new(Twice)));
+            let answer = failed("confirming an email address")(twice);
+            assert!(!answer.to_string().contains("typed"));
+            // The visitor's own doing.
+            let taken = asaroton_service::Error::matrix(
+                ruma::api::error::ErrorKind::UserInUse,
+                http::StatusCode::BAD_REQUEST,
+                "typed",
+            );
+            assert!(matches!(
+                host_error("registering an account")(taken),
+                HostError::Taken
+            ));
+            let weak = asaroton_service::Error::forbidden("typed");
+            assert!(matches!(
+                host_error("changing a password")(weak),
+                HostError::Refused(_)
+            ));
+        });
+        let text = std::io::read_to_string(reader).unwrap();
+        assert!(!text.contains("typed"), "{text}");
+        let lines: Vec<serde_json::Value> = (text.lines())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let told: Vec<[&str; 3]> = (lines.iter())
+            .map(|line| {
+                let field = |name| line["fields"][name].as_str().unwrap();
+                [
+                    line["level"].as_str().unwrap(),
+                    field("doing"),
+                    field("error"),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                [
+                    "ERROR",
+                    "changing a password",
+                    "database error: error communicating with database: the disk is full"
+                ],
+                [
+                    "ERROR",
+                    "confirming an email address",
+                    "database error: error returned from database: 1062 (23000): \
+                     a value was not taken (23000)"
+                ],
+            ]
+        );
     }
 
     #[test]

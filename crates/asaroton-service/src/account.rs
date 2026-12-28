@@ -5,10 +5,10 @@ use asaroton_auth::{
     verify_password,
 };
 use asaroton_store::{
-    Device, KeyNews, NewDeviceSession, NewUser, RefreshRotation, RegistrationEmail, User,
-    UserKeysChange, now_ts,
+    DeletedDevices, Device, KeyNews, NewDeviceSession, NewPassword, NewUser, RefreshRotation,
+    RegistrationEmail, SignOut, User, UserKeysChange, now_ts,
 };
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
 use sha2::{Digest, Sha256};
 
 use crate::{Error, Result, Services, allowances::Allowance};
@@ -780,17 +780,20 @@ impl Services {
 
     /// Invalidate one session (the token's device is deleted too, per spec).
     pub async fn logout(&self, sender: &Sender) -> Result<()> {
+        if let Some(device_id) = &sender.device_id {
+            // The token goes with it. On its own before it, nobody could ask for the rest again.
+            return self
+                .delete_devices(&sender.user_id, std::slice::from_ref(device_id))
+                .await;
+        }
         self.store.delete_access_token(&sender.token).await?;
         self.auth.forget_token(&sender.token);
-        if let Some(device_id) = &sender.device_id {
-            self.delete_device_fully(&sender.user_id, device_id).await?;
-        }
         Ok(())
     }
 
     /// Invalidate every session of the user.
     pub async fn logout_all(&self, user_id: &UserId) -> Result<()> {
-        self.delete_all_devices(user_id, None).await
+        self.sign_out(user_id, SignOut::default()).await
     }
 
     /// Change a password, optionally logging out every other device.
@@ -803,65 +806,61 @@ impl Services {
         keep_token: Option<&str>,
     ) -> Result<()> {
         let hash = self.hash_new_password(new_password).await?;
-        self.store.set_password_hash(user_id, Some(&hash)).await?;
-        if logout_others {
-            self.store
-                .delete_other_pushers(user_id, keep_device, keep_token)
-                .await?;
-            self.delete_all_devices(user_id, keep_device).await?;
+        if !logout_others {
+            return Ok(self.store.set_password_hash(user_id, Some(&hash)).await?);
         }
+        let how = SignOut {
+            keep_device: keep_device.map(ToOwned::to_owned),
+            new_password: Some(NewPassword {
+                hash,
+                keep_token: keep_token.map(ToOwned::to_owned),
+            }),
+        };
+        self.sign_out(user_id, how).await
+    }
+
+    async fn sign_out(&self, user_id: &UserId, how: SignOut) -> Result<()> {
+        let _turn = self.own_keys_turn(user_id).await;
+        let servers = self.servers_told_of_keys(user_id).await?;
+        let gone = self.store.sign_out(user_id, &how, &servers).await?;
+        self.devices_are_gone(user_id, &gone, &servers).await;
         Ok(())
     }
 
-    /// Ends every session of the user but that of `keep`, and removes the devices with their keys.
-    async fn delete_all_devices(&self, user_id: &UserId, keep: Option<&DeviceId>) -> Result<()> {
-        let mut gone = Vec::new();
-        for d in self.store.list_devices(user_id).await? {
-            if Some(d.device_id.as_ref()) != keep {
-                self.store.delete_device(user_id, &d.device_id).await?;
-                gone.push(d.device_id);
-            }
-        }
-        self.store
-            .delete_access_tokens_for_user(user_id, keep)
-            .await?;
-        self.auth.forget_user(user_id);
-        // The sessions have ended: what goes wrong from here on is no reason to say otherwise.
-        if let Err(e) = self.remove_keys_of_deleted(user_id, &gone).await {
-            tracing::warn!(%user_id, error = %e, "the keys of deleted devices are still there; they are removed at the next start");
-        }
-        Ok(())
-    }
-
-    /// The second half of deleting devices: their keys go, and who has them in a list hears of it.
-    async fn remove_keys_of_deleted(
-        &self,
-        user_id: &UserId,
-        devices: &[OwnedDeviceId],
-    ) -> Result<()> {
+    /// Delete devices with their sessions and keys. Who has them in a list hears of it.
+    pub async fn delete_devices(&self, user_id: &UserId, devices: &[OwnedDeviceId]) -> Result<()> {
         if devices.is_empty() {
             return Ok(());
         }
         let _turn = self.own_keys_turn(user_id).await;
         let servers = self.servers_told_of_keys(user_id).await?;
-        let change = UserKeysChange {
-            devices: devices.iter().map(|d| (d.clone(), None)).collect(),
-            news: KeyNews::of_deleted(user_id, devices, &servers),
-            ..UserKeysChange::default()
-        };
-        if let Some(at) = self.store.change_user_keys(user_id, &change).await? {
-            self.wake_for_keys(user_id, at, &servers);
-        }
-        for device_id in devices {
-            self.delete_device_notification_settings(user_id, device_id)
-                .await?;
-        }
+        let gone = (self.store.delete_devices(user_id, devices, &servers)).await?;
+        self.devices_are_gone(user_id, &gone, &servers).await;
         Ok(())
     }
 
-    /// Until 27 December 2026, signing out everywhere and changing the password left the keys of
-    /// the devices behind, and nobody was told. Runs at every start: it also finds what a request
-    /// left that was going on while its device was deleted.
+    /// For what the store has deleted.
+    async fn devices_are_gone(
+        &self,
+        user_id: &UserId,
+        gone: &DeletedDevices,
+        servers: &[OwnedServerName],
+    ) {
+        self.auth.forget_user(user_id);
+        if let Some(at) = gone.at {
+            self.wake_for_keys(user_id, at, servers);
+        }
+        // It is done: what goes wrong from here on is no reason to say otherwise.
+        for device_id in &gone.devices {
+            if let Err(e) = (self.delete_device_notification_settings(user_id, device_id)).await {
+                tracing::warn!(%user_id, %device_id, error = %e, "could not delete the notification settings of a deleted device");
+            }
+        }
+    }
+
+    /// Until 29 December 2026 a deleted device and its keys went in two steps, and what failed or
+    /// stopped in between left the keys behind, with nobody told. Runs at every start: it also
+    /// finds what a request left that was going on while its device was deleted.
     pub async fn remove_keys_without_device(&self) -> Result<usize> {
         let mut found: std::collections::BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> =
             std::collections::BTreeMap::new();
@@ -872,7 +871,17 @@ impl Services {
         }
         let count = found.values().map(Vec::len).sum();
         for (user, devices) in found {
-            self.remove_keys_of_deleted(&user, &devices).await?;
+            let turn = self.own_keys_turn(&user).await;
+            let servers = self.servers_told_of_keys(&user).await?;
+            let change = UserKeysChange {
+                devices: devices.iter().map(|d| (d.clone(), None)).collect(),
+                news: KeyNews::of_deleted(&user, &devices, &servers),
+                ..UserKeysChange::default()
+            };
+            let at = self.store.change_user_keys(&user, &change).await?;
+            let gone = DeletedDevices { devices, at };
+            self.devices_are_gone(&user, &gone, &servers).await;
+            drop(turn);
             // Every user's change goes to all servers in their rooms.
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
@@ -903,15 +912,11 @@ impl Services {
         for token in reset.revoked_access_tokens {
             self.auth.forget_token(&token);
         }
-        if let Some(at) = reset.at {
-            self.wake_for_keys(user_id, at, &servers);
-        }
-        // The code is spent: a failure here must not invite the user to retry with it.
-        for device_id in &reset.deleted_devices {
-            if let Err(e) = (self.delete_device_notification_settings(user_id, device_id)).await {
-                tracing::warn!(%user_id, %device_id, error = %e, "could not delete the notification settings of a deleted device");
-            }
-        }
+        let gone = DeletedDevices {
+            devices: reset.deleted_devices,
+            at: reset.at,
+        };
+        self.devices_are_gone(user_id, &gone, &servers).await;
         Ok(true)
     }
 
@@ -1038,14 +1043,6 @@ fn unknown_token_data(soft_logout: bool) -> ruma::api::error::UnknownTokenErrorD
 }
 
 impl Services {
-    /// Delete a device, its tokens and keys, and announce the device-list change.
-    pub async fn delete_device_fully(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
-        self.store.delete_device(user_id, device_id).await?;
-        self.auth.forget_user(user_id);
-        self.remove_keys_of_deleted(user_id, &[device_id.to_owned()])
-            .await
-    }
-
     pub(crate) async fn delete_device_notification_settings(
         &self,
         user_id: &UserId,

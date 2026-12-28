@@ -159,7 +159,7 @@ pub(crate) async fn check(db: &dyn Store) {
     assert_eq!(gone(ben, 0).await.len(), 1);
 
     // It goes with the account, and with time.
-    db.deactivate_account(ben, false).await.unwrap();
+    db.deactivate_account(ben, false, &[]).await.unwrap();
     assert!(gone(ben, 0).await.is_empty());
     let now = now_ts();
     db.purge_room(other).await.unwrap();

@@ -1,10 +1,10 @@
 //! Account deactivation, moderation and the historical account-erasure boundary.
-use ruma::UserId;
+use ruma::{OwnedServerName, UserId};
 use sqlx::{AssertSqlSafe, MySql, Transaction};
 
-use super::{MySqlStore, accounts::lock_account_id, streams};
+use super::{MySqlStore, accounts::lock_account_id, sessions::record_news_of_deleted, streams};
 use crate::{
-    Erasure, Error, Result, SyncStream, UnfinishedDeparture,
+    DeletedDevices, Erasure, Error, Result, SyncStream, UnfinishedDeparture,
     account_rows::{decode_departure, erasures},
     now_ts,
 };
@@ -15,7 +15,13 @@ mod profiles;
 mod tests;
 
 impl MySqlStore {
-    pub async fn deactivate_account(&self, user: &UserId, erase: bool) -> Result<()> {
+    pub async fn deactivate_account(
+        &self,
+        user: &UserId,
+        erase: bool,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        let mut gone = DeletedDevices::default();
         let mut tx = self.pool.begin().await?;
         // Sample committed events while holding the same stream lock as live
         // and backfill writes, which take it before any account.
@@ -26,6 +32,12 @@ impl MySqlStore {
         // committing. A session either precedes this deletion or sees its verdict.
         if let Some(pk) = lock_account_id(&mut tx, user).await? {
             super::account_email::lock_owned_mailboxes(&mut tx, pk).await?;
+            let devices = sqlx::query_scalar(
+                "SELECT CONVERT(device_id USING utf8mb4) FROM devices WHERE user_pk=? FOR UPDATE",
+            )
+            .bind(pk)
+            .fetch_all(&mut *tx)
+            .await?;
             sqlx::query(
                 "UPDATE users SET is_deactivated=TRUE, password_hash=NULL,
                          credential_version=credential_version+1 WHERE id=?",
@@ -70,9 +82,10 @@ impl MySqlStore {
             .bind(now_ts())
             .execute(&mut *tx)
             .await?;
+            gone = record_news_of_deleted(&mut tx, user, devices, servers).await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(gone)
     }
 
     async fn set_account_flag(
@@ -95,7 +108,8 @@ impl MySqlStore {
 
     pub async fn set_deactivated(&self, user: &UserId, deactivated: bool) -> Result<()> {
         if deactivated {
-            return self.deactivate_account(user, false).await;
+            self.deactivate_account(user, false, &[]).await?;
+            return Ok(());
         }
         let mut tx = self.pool.begin().await?;
         for statement in [

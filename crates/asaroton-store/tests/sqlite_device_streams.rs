@@ -50,7 +50,8 @@ async fn delete_after_selection(
     let kept = &selected[1].device_id;
     // The device ID still exists on another account.
     seed_devices(db, user_id!("@bob:local.test"), &[removed]).await?;
-    db.delete_device(user, removed).await?;
+    db.delete_devices(user, std::slice::from_ref(removed), &[])
+        .await?;
     Ok((removed.clone(), kept.clone()))
 }
 
@@ -403,7 +404,9 @@ async fn existing_session_can_retry_a_lost_page_and_ack_only_that_devices_messag
             .unwrap(),
         Vec::<ToDeviceMessage>::new()
     );
-    db.delete_device(alice, a).await.unwrap();
+    db.delete_devices(alice, &[a.to_owned()], &[])
+        .await
+        .unwrap();
     assert_eq!(
         db.to_device_messages(alice, a, 0, future, 1).await.unwrap(),
         Vec::<ToDeviceMessage>::new()

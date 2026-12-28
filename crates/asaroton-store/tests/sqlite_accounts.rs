@@ -114,7 +114,9 @@ async fn classic_session_and_device_survive_reopen_and_revoke_together() {
     db.create_device_session(session(id, device_id!("B"), "other", None))
         .await
         .unwrap();
-    db.delete_device(id, device).await.unwrap();
+    db.delete_devices(id, &[device.to_owned()], &[])
+        .await
+        .unwrap();
     assert!(db.get_access_token("again").await.unwrap().is_none());
     assert!(db.get_refresh_token("again-ref").await.unwrap().is_none());
     assert!(db.get_device(id, device).await.unwrap().is_none());
