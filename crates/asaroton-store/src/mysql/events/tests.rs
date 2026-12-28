@@ -14,7 +14,7 @@ use serde_json::json;
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
-use crate::{Error, EventState, PersistEvent, RoomInfo};
+use crate::{Error, EventState, PersistEvent, PersistedEvent, RoomInfo};
 
 fn builder(room: &RoomId, prev: &[&Pdu], auth: &[&Pdu]) -> PduBuilder {
     PduBuilder::new(
@@ -229,9 +229,13 @@ async fn graph_room_identity_and_missing_predecessors() {
     );
     let position = store.persist_timeline_event(&write(&late)).await.unwrap();
     assert_eq!(position.stream_ordering, 3);
+    assert!(position.written);
     assert_eq!(
         store.persist_timeline_event(&write(&late)).await.unwrap(),
-        position
+        PersistedEvent {
+            written: false,
+            ..position
+        }
     );
     assert_eq!(
         store.missing_prev_events(room).await.unwrap(),

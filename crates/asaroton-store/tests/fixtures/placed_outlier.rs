@@ -23,7 +23,7 @@ pub(crate) async fn check(db: &dyn Store) {
     };
     assert!(db.create_room(info).await.unwrap());
     let group = (db.create_state_group(room, None, &Vec::new()).await).unwrap();
-    let store = async |kind: TimelineEventType, content: Value, state: EventState| {
+    let write = async |kind: TimelineEventType, content: Value, state, rejected| {
         let is_name = kind == TimelineEventType::RoomName;
         let mut builder = PduBuilder::new(user_id!("@a:here.test").to_owned(), kind)
             .room_id(room.to_owned())
@@ -35,8 +35,9 @@ pub(crate) async fn check(db: &dyn Store) {
         }
         let rules = room_version::rules(&RoomVersionId::V11).unwrap();
         let key = SigningKey::from_seed(&[97; 32], "placed").unwrap();
+        let pdu = (builder.build(&rules, &key, server_name!("here.test"))).unwrap();
         let event = PersistEvent {
-            pdu: (builder.build(&rules, &key, server_name!("here.test"))).unwrap(),
+            pdu: pdu.with_rejected(rejected),
             state,
             soft_failed: false,
             backfilled: false,
@@ -46,6 +47,7 @@ pub(crate) async fn check(db: &dyn Store) {
         };
         db.persist_event(event).await.unwrap()
     };
+    let store = async |kind, content, state| write(kind, content, state, false).await;
     let in_room = || EventState::Existing(group);
     let root = json!({ "msgtype": "m.text", "body": "the first" });
     let root = store(TimelineEventType::RoomMessage, root, in_room()).await;
@@ -53,16 +55,49 @@ pub(crate) async fn check(db: &dyn Store) {
     let name = json!({ "name": "walrus", "m.relates_to": about });
     let message = json!({ "msgtype": "m.text", "body": "walrus", "m.relates_to": about });
 
-    let early = store(
-        TimelineEventType::RoomName,
-        name.clone(),
-        EventState::Outlier,
-    )
-    .await;
+    let outlier = async || {
+        let kind = TimelineEventType::RoomName;
+        store(kind, name.clone(), EventState::Outlier).await
+    };
+    let early = outlier().await;
+    assert!(early.written);
+    assert!(!outlier().await.written);
     let message = store(TimelineEventType::RoomMessage, message, in_room()).await;
-    let placed = store(TimelineEventType::RoomName, name, in_room()).await;
+    let placed = store(TimelineEventType::RoomName, name.clone(), in_room()).await;
     assert_eq!(placed.event_id, early.event_id);
     assert!(placed.stream_ordering > message.stream_ordering);
+    assert!(placed.written);
+    // It keeps its place from then on.
+    let again = store(TimelineEventType::RoomName, name.clone(), in_room()).await;
+    assert_eq!(again.stream_ordering, placed.stream_ordering);
+    assert!(!again.written);
+
+    // An event that is stored as rejected, and is accepted after all.
+    let late = async |rejected| {
+        let content = json!({ "msgtype": "m.text", "body": "judged twice" });
+        write(TimelineEventType::RoomMessage, content, in_room(), rejected).await
+    };
+    let refused = late(true).await;
+    assert!(refused.written);
+    assert!(!late(true).await.written);
+    let accepted = late(false).await;
+    assert!(accepted.written);
+    assert!(accepted.stream_ordering > refused.stream_ordering);
+    assert_eq!(accepted.state_group, Some(group));
+    for rejected in [false, true] {
+        let again = late(rejected).await;
+        assert!(!again.written);
+        assert_eq!(again.stream_ordering, accepted.stream_ordering);
+    }
+    // An accepted outlier that fails when it is to be placed: nothing is written.
+    let cited = async |state, rejected| {
+        let content = json!({ "msgtype": "m.text", "body": "only cited" });
+        write(TimelineEventType::RoomMessage, content, state, rejected).await
+    };
+    assert!(cited(EventState::Outlier, false).await.written);
+    let failed = cited(in_room(), true).await;
+    assert!(!failed.written);
+    assert_eq!(failed.state_group, None);
 
     let newest_first = [placed.event_id, message.event_id];
     let ids = |events: Vec<StoredEvent>| -> Vec<_> {

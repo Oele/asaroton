@@ -10,7 +10,15 @@ use serde_json::json;
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
-use crate::{EventState, PersistEvent, RoomInfo};
+use crate::{EventState, PersistEvent, PersistedEvent, RoomInfo};
+
+/// What a later write of the same event gives.
+fn as_it_was(stored: &PersistedEvent) -> PersistedEvent {
+    PersistedEvent {
+        written: false,
+        ..stored.clone()
+    }
+}
 
 fn message(depth: u32, prev: Option<&Pdu>) -> Pdu {
     let ids = prev.map(|pdu| pdu.event_id().to_owned());
@@ -68,6 +76,7 @@ async fn promotions(store: &MySqlStore, peer: &MySqlStore, root: &Pdu, group: i6
         .await
         .unwrap();
     assert_eq!((outlier.stream_ordering, outlier.state_group), (2, None));
+    assert!(outlier.written);
     let before = signed_row(store, &auth).await;
     assert_eq!(
         before.2.as_slice(),
@@ -81,7 +90,10 @@ async fn promotions(store: &MySqlStore, peer: &MySqlStore, root: &Pdu, group: i6
     ));
     // Failing timeline auth cannot replace an accepted outlier that other auth relies on.
     let rejected = write(&auth.with_rejected(true), EventState::Existing(group));
-    assert_eq!(store.persist_event(rejected).await.unwrap(), outlier);
+    assert_eq!(
+        store.persist_event(rejected).await.unwrap(),
+        as_it_was(&outlier)
+    );
     let known = store.get_event(auth.event_id()).await.unwrap().unwrap();
     assert!(known.outlier);
     assert!(!known.pdu.rejected());
@@ -94,8 +106,11 @@ async fn promotions(store: &MySqlStore, peer: &MySqlStore, root: &Pdu, group: i6
         store.persist_event(place.clone()),
         peer.persist_event(place)
     );
-    let placed = a.unwrap();
-    assert_eq!(b.unwrap(), placed);
+    let (a, b) = (a.unwrap(), b.unwrap());
+    // One of them placed it, and the other found it there.
+    let (placed, found) = if a.written { (a, b) } else { (b, a) };
+    assert!(placed.written);
+    assert_eq!(found, as_it_was(&placed));
     assert_eq!(
         (placed.stream_ordering, placed.state_group),
         (3, Some(group))
@@ -118,6 +133,7 @@ async fn promotions(store: &MySqlStore, peer: &MySqlStore, root: &Pdu, group: i6
         .await
         .unwrap();
     assert_eq!(placed.stream_ordering, 5);
+    assert!(first.written && placed.written);
     let known = store.get_event(bad.event_id()).await.unwrap().unwrap();
     assert!(known.pdu.rejected());
     assert!(!known.outlier);
@@ -126,7 +142,7 @@ async fn promotions(store: &MySqlStore, peer: &MySqlStore, root: &Pdu, group: i6
             .persist_event(write(&bad, EventState::Existing(group)))
             .await
             .unwrap(),
-        placed
+        as_it_was(&placed)
     );
     let live = store
         .room_events_since(root.room_id(), 3, 5, 10)
@@ -211,7 +227,11 @@ async fn backfill(store: &MySqlStore, peer: &MySqlStore, root: &Pdu, group: i64)
         (committed[0].stream_ordering, committed[1].stream_ordering),
         (-4, -3)
     );
-    assert_eq!(store.persist_events(batch).await.unwrap(), committed);
+    assert!(committed[0].written && committed[1].written);
+    assert_eq!(
+        store.persist_events(batch).await.unwrap(),
+        committed.iter().map(as_it_was).collect::<Vec<_>>()
+    );
     let rolled = message(12, None);
     assert!(
         store

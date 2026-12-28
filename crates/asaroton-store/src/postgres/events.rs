@@ -136,7 +136,7 @@ async fn persist_one(
                 "an event of another room has the same ID".into(),
             ));
         }
-        let existing = PersistedEvent::new(
+        let existing = PersistedEvent::as_it_was(
             pdu.event_id().to_owned(),
             row.get("stream_ordering"),
             row.get("state_group"),

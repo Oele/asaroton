@@ -261,7 +261,7 @@ async fn persist_one(
             || (!old.outlier && !newly_accepted)
             || (old.outlier && !old.rejected && pdu.rejected())
         {
-            return Ok(PersistedEvent::new(
+            return Ok(PersistedEvent::as_it_was(
                 id.to_owned(),
                 old.stream_ordering,
                 old.state_group,

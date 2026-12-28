@@ -245,7 +245,7 @@ async fn write_event(
         let place_outlier = old.outlier && (old.rejected || !pdu.rejected());
         let newly_accepted = old.rejected && !pdu.rejected();
         if outlier || !(place_outlier || newly_accepted) {
-            return Ok(PersistedEvent::new(
+            return Ok(PersistedEvent::as_it_was(
                 pdu.event_id().to_owned(),
                 old.stream_ordering,
                 old.state_group,

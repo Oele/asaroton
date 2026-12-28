@@ -12,7 +12,17 @@ use sqlx::{Connection, MySqlConnection};
 use tokio::time::timeout;
 
 use super::{MySqlStore, events::persist_one};
-use crate::{CurrentStateDelta, EventState, Membership, PersistEvent, RoomInfo, StateStore};
+use crate::{
+    CurrentStateDelta, EventState, Membership, PersistEvent, PersistedEvent, RoomInfo, StateStore,
+};
+
+/// What a later write of the same event gives.
+fn as_it_was(stored: &PersistedEvent) -> PersistedEvent {
+    PersistedEvent {
+        written: false,
+        ..stored.clone()
+    }
+}
 
 struct Timeline {
     key: SigningKey,
@@ -109,9 +119,10 @@ impl Timeline {
         let join_write = state_write(&self.join, Some(create_group));
         let second = store.persist_timeline_event(&join_write).await.unwrap();
         assert_eq!(second.stream_ordering, 2);
+        assert!(second.written);
         assert_eq!(
             store.persist_timeline_event(&join_write).await.unwrap(),
-            second
+            as_it_was(&second)
         );
         let join_group = second.state_group.unwrap();
         assert_ne!(create_group, join_group);
@@ -247,10 +258,11 @@ async fn check_publication(
     .await
     .unwrap();
     assert_eq!(reader.stream_positions().await.unwrap().events, 4);
+    assert!(held.written && published.written);
     // Duplicate writes preserve both original positions and the final current-state projections.
     assert_eq!(
         writer.persist_timeline_events(&writes).await.unwrap(),
-        [held, published]
+        [as_it_was(&held), as_it_was(&published)]
     );
     assert_eq!(reader.stream_positions().await.unwrap().events, 4);
 }

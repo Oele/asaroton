@@ -4,7 +4,7 @@
 
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    CurrentStateDelta, EventState, PersistEvent, RoomInfo, StateStore, StoredEvent,
+    CurrentStateDelta, EventState, PersistEvent, PersistedEvent, RoomInfo, StateStore, StoredEvent,
     sqlite::SqliteStore,
 };
 use ruma::{
@@ -14,6 +14,14 @@ use ruma::{
 };
 use serde_json::json;
 use tempfile::{TempDir, tempdir};
+
+/// What a later write of the same event gives.
+fn as_it_was(stored: &PersistedEvent) -> PersistedEvent {
+    PersistedEvent {
+        written: false,
+        ..stored.clone()
+    }
+}
 
 struct Room {
     _directory: TempDir,
@@ -167,7 +175,11 @@ async fn later_failure_rolls_back_the_batch_and_its_sync_position() {
     assert_eq!(stored[1].event_id, second.event_id());
     assert!(stored[0].stream_ordering > before);
     assert!(stored[1].stream_ordering > stored[0].stream_ordering);
-    assert_eq!(room.writer.persist_events(batch).await.unwrap(), stored);
+    assert!(stored[0].written && stored[1].written);
+    assert_eq!(
+        room.writer.persist_events(batch).await.unwrap(),
+        stored.iter().map(as_it_was).collect::<Vec<_>>()
+    );
     let upto = room.reader.stream_positions().await.unwrap().events;
     let visible = room
         .reader
@@ -241,11 +253,12 @@ async fn accepted_outlier_and_rejected_state_reenter_the_timeline_at_fresh_posit
         1
     );
 
+    assert!(initial[0].written && initial[1].written);
     // A failed placement cannot turn an already accepted auth outlier into a rejection.
     let refused = write(&first.with_rejected(true), EventState::Existing(room.group));
     assert_eq!(
         room.writer.persist_event(refused).await.unwrap(),
-        initial[0]
+        as_it_was(&initial[0])
     );
     let old = room
         .reader
@@ -267,7 +280,7 @@ async fn accepted_outlier_and_rejected_state_reenter_the_timeline_at_fresh_posit
     assert!(recovered.stream_ordering > promoted.stream_ordering);
     assert_eq!(
         room.writer.persist_event(accepted).await.unwrap(),
-        recovered
+        as_it_was(&recovered)
     );
     let upto = room.reader.stream_positions().await.unwrap().events;
     let visible = room

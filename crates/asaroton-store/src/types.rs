@@ -727,6 +727,15 @@ pub struct PersistedEvent {
     pub event_id: OwnedEventId,
     pub stream_ordering: StreamOrdering,
     pub state_group: Option<StateGroupId>,
+    /// It was written with this call: stored, or given its place in the timeline. Otherwise it was
+    /// here before, and keeps the position and the state group that it had. Nothing else that came
+    /// with it was written then either.
+    ///
+    /// So it is true as well for an outlier that gets its place, and for an event that was stored as
+    /// rejected and is accepted after all: both get the position and the state group given here, and
+    /// the changes of the room's state that came with them are made. It is false for an accepted
+    /// outlier that fails its checks when it is to get a place, as that stays what it was.
+    pub written: bool,
     /// The event is a redaction that could not be applied yet: clients do not see it.
     pub held_back: bool,
     /// The event as it was stored, if a redaction was already waiting for it.
@@ -746,9 +755,22 @@ impl PersistedEvent {
             event_id,
             stream_ordering,
             state_group,
+            written: true,
             held_back: false,
             redacted: None,
             released: Vec::new(),
+        }
+    }
+
+    /// Of an event that is left as it was.
+    pub(crate) fn as_it_was(
+        event_id: OwnedEventId,
+        stream_ordering: StreamOrdering,
+        state_group: Option<StateGroupId>,
+    ) -> Self {
+        Self {
+            written: false,
+            ..Self::new(event_id, stream_ordering, state_group)
         }
     }
 }
