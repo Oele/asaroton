@@ -162,6 +162,42 @@ pub(crate) async fn create_state_group(
     Ok(id)
 }
 
+/// Writes what changes in the current state, and the memberships that go with it. A list that is read
+/// in two places is kept, and one place reads all of it for each entry of the other: with the first
+/// join of a room, everybody for everybody.
+const WRITE_CURRENT_STATE: &str = "WITH up AS (
+        SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[], $16::text[])
+            AS u(event_type, state_key, event_id, membership)
+     ),
+     m AS (
+        SELECT * FROM UNNEST($7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::bigint[], $13::text[], $15::bigint[])
+            AS m(event_id, membership, sender, display_name, avatar_url, stream_ordering, user_id, counts_from)
+     ),
+     mem AS (
+        INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering)
+        SELECT $1, m.user_id, m.membership, m.event_id, m.sender, m.display_name, m.avatar_url,
+               GREATEST(m.stream_ordering, CASE
+                   WHEN old.event_id = m.event_id THEN old.stream_ordering
+                   WHEN EXISTS (SELECT 1 FROM current_state_events WHERE room_id = $1) THEN m.counts_from
+               END)
+        FROM m LEFT JOIN room_memberships old ON old.room_id = $1 AND old.user_id = m.user_id
+        ON CONFLICT (room_id, user_id) DO UPDATE SET membership = EXCLUDED.membership,
+            event_id = EXCLUDED.event_id, sender = EXCLUDED.sender,
+            display_name = EXCLUDED.display_name, avatar_url = EXCLUDED.avatar_url,
+            stream_ordering = EXCLUDED.stream_ordering, forgotten = FALSE
+     ),
+     cur AS (
+        INSERT INTO current_state_events (room_id, event_type, state_key, event_id, membership)
+        SELECT $1, up.event_type, up.state_key, up.event_id, up.membership FROM up
+        ON CONFLICT (room_id, event_type, state_key) DO UPDATE SET event_id = EXCLUDED.event_id,
+            membership = EXCLUDED.membership
+     ),
+     gone AS (
+        DELETE FROM current_state_events
+        WHERE room_id = $1 AND (event_type, state_key) IN (SELECT t, k FROM UNNEST($5::text[], $6::text[]) AS r(t, k))
+     )
+     DELETE FROM room_memberships WHERE room_id = $1 AND user_id = ANY($14)";
+
 /// `at`: the position of the event that brings the change. A membership counts from there when its
 /// own event came in earlier, as one of the state at a gap does: until then nobody was told of it.
 /// In a room that is new here they keep the order of their events.
@@ -252,60 +288,29 @@ pub(crate) async fn apply_current_state_delta(
         m_avatars.push(text("avatar_url"));
         m_orderings.push(row.get::<i64, _>("stream_ordering"));
     }
-    sqlx::query(
-        "WITH up AS (
-            SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[]) AS u(event_type, state_key, event_id)
-         ),
-         m AS (
-            SELECT * FROM UNNEST($7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::bigint[], $13::text[], $15::bigint[])
-                AS m(event_id, membership, sender, display_name, avatar_url, stream_ordering, user_id, counts_from)
-         ),
-         mem AS (
-            INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering)
-            SELECT $1, m.user_id, m.membership, m.event_id, m.sender, m.display_name, m.avatar_url,
-                   GREATEST(m.stream_ordering, CASE
-                       WHEN old.event_id = m.event_id THEN old.stream_ordering
-                       WHEN EXISTS (SELECT 1 FROM current_state_events WHERE room_id = $1) THEN m.counts_from
-                   END)
-            FROM m LEFT JOIN room_memberships old ON old.room_id = $1 AND old.user_id = m.user_id
-            ON CONFLICT (room_id, user_id) DO UPDATE SET membership = EXCLUDED.membership,
-                event_id = EXCLUDED.event_id, sender = EXCLUDED.sender,
-                display_name = EXCLUDED.display_name, avatar_url = EXCLUDED.avatar_url,
-                stream_ordering = EXCLUDED.stream_ordering, forgotten = FALSE
-         ),
-         cur AS (
-            INSERT INTO current_state_events (room_id, event_type, state_key, event_id, membership)
-            SELECT $1, up.event_type, up.state_key, up.event_id,
-                   CASE WHEN up.event_type = 'm.room.member' THEN
-                        (SELECT m.membership FROM m WHERE m.event_id = up.event_id)
-                   END
-            FROM up
-            ON CONFLICT (room_id, event_type, state_key) DO UPDATE SET event_id = EXCLUDED.event_id,
-                membership = EXCLUDED.membership
-         ),
-         gone AS (
-            DELETE FROM current_state_events
-            WHERE room_id = $1 AND (event_type, state_key) IN (SELECT t, k FROM UNNEST($5::text[], $6::text[]) AS r(t, k))
-         )
-         DELETE FROM room_memberships WHERE room_id = $1 AND user_id = ANY($14)",
-    )
-    .bind(room_id.as_str())
-    .bind(&up_types)
-    .bind(&up_keys)
-    .bind(&up_ids)
-    .bind(&rm_types)
-    .bind(&rm_keys)
-    .bind(&m_ids)
-    .bind(&m_memberships)
-    .bind(&m_senders)
-    .bind(&m_names)
-    .bind(&m_avatars)
-    .bind(&m_orderings)
-    .bind(&m_users)
-    .bind(&gone)
-    .bind(&m_from)
-    .execute(&mut *conn)
-    .await?;
+    let named: std::collections::HashMap<_, _> = m_ids.iter().zip(&m_memberships).collect();
+    let up_memberships: Vec<Option<&String>> = (up_types.iter().zip(&up_ids))
+        .map(|(ty, id)| named.get(id).copied().filter(|_| ty == "m.room.member"))
+        .collect();
+    sqlx::query(WRITE_CURRENT_STATE)
+        .bind(room_id.as_str())
+        .bind(&up_types)
+        .bind(&up_keys)
+        .bind(&up_ids)
+        .bind(&rm_types)
+        .bind(&rm_keys)
+        .bind(&m_ids)
+        .bind(&m_memberships)
+        .bind(&m_senders)
+        .bind(&m_names)
+        .bind(&m_avatars)
+        .bind(&m_orderings)
+        .bind(&m_users)
+        .bind(&gone)
+        .bind(&m_from)
+        .bind(&up_memberships)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -534,6 +539,27 @@ impl StateStore for PostgresStore {
         apply_current_state_delta(&mut tx, room_id, delta, None).await?;
         tx.commit().await?;
         noted.done(0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_current_state_is_written_in_one_pass(pool: sqlx::PgPool) -> Result<()> {
+        let statement = (2..=16)
+            .rev()
+            .fold(WRITE_CURRENT_STATE.to_owned(), |sql, n| {
+                sql.replace(&format!("${n}"), "'{}'")
+            });
+        let explain = format!("EXPLAIN (COSTS OFF) {}", statement.replace("$1", "''"));
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
+            .fetch_all(&pool)
+            .await?;
+        let again = plan.iter().find(|step| step.contains("CTE Scan"));
+        assert!(again.is_none(), "{plan:#?}");
         Ok(())
     }
 }
