@@ -16,6 +16,7 @@ use serde_json::{Value, json, value::to_raw_value};
 use super::{Arrival, Outcome};
 use crate::{
     Federation, FederationConfig,
+    around::state_map,
     join::resident_tests::{Remote, config, create_room, invite, register},
     missing::StatesAfter,
 };
@@ -70,12 +71,12 @@ impl Room {
     }
 
     pub(super) async fn state(&self) -> StateMap {
-        let current = self.fed.current_state_pdus(&self.id).await.unwrap();
-        asaroton_core::state::state_map_from_pdus(current.values())
+        let current = self.fed.services.store.current_state(&self.id);
+        state_map(current.await.unwrap())
     }
 
     /// The event that holds in the room now.
-    async fn holds(&self, kind: &str, key: &str) -> Option<OwnedEventId> {
+    pub(super) async fn holds(&self, kind: &str, key: &str) -> Option<OwnedEventId> {
         let place = (StateEventType::from(kind), key.to_owned());
         self.state().await.get(&place).cloned()
     }
@@ -96,6 +97,16 @@ impl Room {
         prev: &EventId,
         state: &StateMap,
     ) -> Pdu {
+        self.event_after((sender, kind, key), content, &[prev.to_owned()], state)
+    }
+
+    pub(super) fn event_after(
+        &mut self,
+        (sender, kind, key): (&UserId, &str, Option<&str>),
+        content: &Value,
+        prevs: &[OwnedEventId],
+        state: &StateMap,
+    ) -> Pdu {
         let raw = to_raw_value(content).unwrap();
         let auth = auth::select_auth_events(&kind.into(), sender, key, &raw, state, &self.rules);
         let event = PduBuilder::new(sender.to_owned(), kind)
@@ -104,7 +115,7 @@ impl Room {
             .unwrap()
             .depth(UInt::from(50_u8))
             .origin_server_ts(self.next_moment())
-            .prev_events([prev.to_owned()])
+            .prev_events(prevs.to_vec())
             .auth_events(auth.unwrap());
         let event = match key {
             Some(key) => event.state_key(key),

@@ -40,6 +40,10 @@ if BACKEND not in BACKENDS:
 # runner that does not know it counts the script as failed rather than passed.
 SKIPPED = 77
 
+# What a server built for tests says when a check of its own does not hold. It goes on all the same,
+# so nothing else has to show it.
+OWN_CHECK_FAILED = ("what was known of the room's state does not hold",)
+
 failures = []
 
 
@@ -578,6 +582,16 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
                 self.proc.kill()
                 self.proc.wait()
             self.proc = None
+            self.no_own_check_failed()
+
+    def no_own_check_failed(self):
+        """Fails the lab, whatever it looks at itself, when the server found itself wrong."""
+        if not os.path.exists(self.log):
+            return
+        said = [line.strip() for text in OWN_CHECK_FAILED for line in self.log_lines(text)]
+        if said:
+            failures.append("a check of the server itself failed")
+            raise RuntimeError(f"a check of the server itself failed ({len(said)} times), see {self.log}: {said[0]}")
 
     def log_lines(self, needle):
         """The lines of the server's log that have `needle`. A thread of its own writes the log:

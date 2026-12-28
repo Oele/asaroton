@@ -682,7 +682,7 @@ impl Federation {
     /// cannot check it today does not make it invalid, and a stored rejection is passed on to
     /// everything that cites the event later.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn persist_joined_room(
+    pub(crate) async fn persist_joined_room(
         &self,
         room_id: &RoomId,
         version: &RoomVersionId,
@@ -870,6 +870,7 @@ impl Federation {
         auth::check_against_state(&join, rules, &state_hash)
             .map_err(|e| Error::Rejected(format!("join event not authorised: {e}")))?;
 
+        self.known_states.forget(room_id);
         let before_group = services
             .store
             .create_state_group(

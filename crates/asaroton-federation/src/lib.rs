@@ -11,6 +11,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod appservice;
+mod around;
 mod ask;
 pub mod backfill;
 pub mod client;
@@ -121,6 +122,8 @@ pub struct Federation {
     pub(crate) previews: url_preview::Previews,
     /// History that is asked of other servers.
     pub(crate) history: backfill::History,
+    /// What the events before say of the states of their rooms.
+    known_states: around::Known,
     /// The state after events that are missing, as other servers told it, keyed by room and event:
     /// the state at a gap is needed more than once while the events around it are processed. An
     /// answer is about the room that was asked for, whatever room the event is in.
@@ -210,6 +213,7 @@ impl Federation {
             joins_in_progress: remote_joins::RemoteJoins::default(),
             sender,
             event_cache: event_cache::EventCache::default(),
+            known_states: around::Known::default(),
             previews: url_preview::Previews::default(),
             history: backfill::History::default(),
             state_after_cache: dashmap::DashMap::new(),
