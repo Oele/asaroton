@@ -681,17 +681,35 @@ impl FederationClient {
         InboundKeys(xm, keys): InboundKeys,
         request: &http::Request<&[u8]>,
     ) -> Result<OwnedServerName> {
-        xm.verify_http_request(request, &self.services.config.server_name, &keys)
-            .map_err(|e| match e {
-                // Nothing to sign: the body is no canonical JSON, which has no fractions.
-                XMatrixVerificationError::Signature(ruma::signatures::VerificationError::Json(
-                    e,
-                )) => asaroton_service::Error::bad_json(format!(
-                    "The request body is not canonical JSON: {e}"
-                ))
-                .into(),
-                e => Error::Unauthorized(format!("bad request signature: {e}")),
-            })?;
+        use ruma::signatures::{VerificationError, verify_canonical_json_bytes};
+
+        let us = &self.services.config.server_name;
+        let bad = |e: String| Error::Unauthorized(format!("bad request signature: {e}"));
+        match xm.verify_http_request(request, us, &keys) {
+            Ok(()) => {}
+            // The body is no canonical JSON.
+            Err(XMatrixVerificationError::Signature(VerificationError::Json(e))) => {
+                let Some(signed) = signed_as_written(&xm, request, us) else {
+                    return Err(asaroton_service::Error::bad_json(format!(
+                        "The request body is not canonical JSON: {e}"
+                    ))
+                    .into());
+                };
+                let key = keys
+                    .get(xm.origin.as_str())
+                    .and_then(|keys| keys.get(xm.key.as_str()))
+                    .ok_or_else(|| bad(format!("no key {}", xm.key)))?;
+                let algorithm = xm.key.algorithm();
+                verify_canonical_json_bytes(
+                    &algorithm,
+                    key.as_bytes(),
+                    xm.sig.as_bytes(),
+                    signed.as_bytes(),
+                )
+                .map_err(|e| bad(e.to_string()))?;
+            }
+            Err(e) => return Err(bad(e.to_string())),
+        }
         Ok(xm.origin)
     }
 
@@ -713,6 +731,28 @@ impl FederationClient {
         let keys = fed.request_key(&xm.origin, &xm.key).await?;
         Ok(InboundKeys(xm, keys))
     }
+}
+
+/// The text that a server signed for a transaction in which some number is no integer of at most
+/// 2^53 - 1. The events and EDUs of a transaction are looked at one by one: those with such a
+/// number hold up none of the others. In other requests they are not taken.
+fn signed_as_written(
+    xm: &XMatrix,
+    request: &http::Request<&[u8]>,
+    destination: &ServerName,
+) -> Option<String> {
+    let uri = request.uri().path_and_query()?.as_str();
+    if !uri.starts_with("/_matrix/federation/v1/send/") {
+        return None;
+    }
+    let body = std::str::from_utf8(request.body()).ok()?;
+    let content = asaroton_core::as_written::canonical(body).ok()?;
+    let method = request.method().as_str();
+    let [destination, method, origin, uri] =
+        [destination.as_str(), method, xm.origin.as_str(), uri].map(serde_json::Value::from);
+    Some(format!(
+        r#"{{"content":{content},"destination":{destination},"method":{method},"origin":{origin},"uri":{uri}}}"#
+    ))
 }
 
 /// Who an incoming request says it is from, and the keys of that server.

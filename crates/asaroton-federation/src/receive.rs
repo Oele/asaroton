@@ -2919,8 +2919,13 @@ impl Federation {
                             tracing::info!(%origin, "not taking in the rest of a to-device message that is too large");
                             break;
                         }
-                        if let Ok(v) = serde_json::from_str(json) {
-                            m.insert(key, v);
+                        match serde_json::from_str(json) {
+                            Ok(v) if asaroton_core::canonical::numbers_are_short(&v) => {
+                                m.insert(key, v);
+                            }
+                            _ => {
+                                tracing::debug!(%origin, %user, "not taking in a to-device message that cannot be stored as it is");
+                            }
                         }
                     }
                     messages.insert(user, m);

@@ -72,6 +72,20 @@ pub fn check(value: &serde_json::Value, levels: usize) -> Result<()> {
     }
 }
 
+/// Whether the numbers in `value` take about as much in a database as they do here. PostgreSQL
+/// writes them without an exponent: 1e300 with 301 digits.
+pub fn numbers_are_short(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Number(n) => n
+            .as_f64()
+            .is_none_or(|n| n == 0.0 || (1e-30..1e30).contains(&n.abs())),
+        Value::Array(items) => items.iter().all(numbers_are_short),
+        Value::Object(fields) => fields.values().all(numbers_are_short),
+        _ => true,
+    }
+}
+
 /// About what the JSON text `json` takes in memory once it is read as values, at most.
 pub fn memory_as_values(json: &[u8]) -> usize {
     let mut memory = json.len();
@@ -276,6 +290,22 @@ mod tests {
         }
         let deep = serde_json::from_str(&nested(8)).unwrap();
         assert!(check(&deep, 8).is_ok() && check(&deep, 7).is_err());
+    }
+
+    #[test]
+    fn a_number_that_takes_many_digits_is_seen() {
+        for (json, short) in [
+            (
+                r#"{"a":[1.5,-0.0,9007199254740993,1e3,-1e-7,"1e300"]}"#,
+                true,
+            ),
+            (r#"{"a":[{"b":1e300}]}"#, false),
+            ("[-1e30]", false),
+            ("[1e-300]", false),
+        ] {
+            let value = serde_json::from_str(json).unwrap();
+            assert_eq!(numbers_are_short(&value), short, "{json}");
+        }
     }
 
     #[test]
