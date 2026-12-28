@@ -9,10 +9,11 @@ an ordinary message into the newer room:
 
   * the ordinary message arrives at once, and Synapse has to send nothing twice;
   * the to-device message arrives with the number as it was sent;
-  * the event is left out.
+  * the event is left out;
+  * a to-device message of 3000 levels is left out, and what is sent after it arrives.
 
-Needs Docker and `openssl`, and what scripts/fedlab.py needs. Takes about half a minute.
-SYNAPSE_IMAGE names another Synapse.
+Needs Docker with the image of Synapse and `openssl`, without which it is skipped (exit code 77),
+and what scripts/fedlab.py needs. Takes about half a minute. SYNAPSE_IMAGE names another Synapse.
 
 Usage: scripts/synapsenumberstest.py [--keep]
 """
@@ -186,11 +187,38 @@ def run(hs):
                     got = [e["content"]["n"] for e in inbox if e["content"].get("mark") == mark]
                     check(got == [json.loads(number)], f"the message arrives with it ({got})")
 
+        began, mark, nested = len(between.seen), uuid.uuid4().hex, "[" * 3000 + "]" * 3000
+        st, r = raw_request(there, "PUT", f"{API}/sendToDevice/org.example.deep/{mark}", f'{{"messages":{{"{alice}":{{"{device}":{{"mark":"{mark}","n":{nested}}}}}}}}}', s)
+        assert st == 200, r
+        time.sleep(1)
+        start, after = time.time(), send("11", "after what is nested deep")
+        arrived = wait_for(lambda: here(rooms["11"], after), 30, 0.1)
+        sent = between.sent(began)
+        check(arrived and all(status == 200 for *_, status, _ in sent), f"a to-device message of 3000 levels: what is sent after it arrives ({time.time() - start:.1f} s, {[x[4] for x in sent]})")
+        check(any(nested.encode() in x[3] for x in sent) and signatures(sent), "Synapse passed it on as it was")
+        sync()
+        check(not any(e["content"].get("mark") == mark for e in inbox), "the message is left out")
+
 
 # What is here of an event with such a number.
 OLD_EVENT = None
 
+
+def missing():
+    """What this lab cannot do without and does not find, or None."""
+    for what, command in (("Docker", ["docker", "info"]), (f"the image {synapse_lab.IMAGE}", ["docker", "image", "inspect", synapse_lab.IMAGE]), ("openssl", ["openssl", "version"])):
+        try:
+            if subprocess.run(command, capture_output=True, timeout=30).returncode == 0:
+                continue
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return what
+
+
 if __name__ == "__main__":
+    if gone := missing():
+        print(f"skipped: {gone} is not there")
+        sys.exit(fedlab.SKIPPED)
     # Synapse finds this server by its name: its address.
     with single_server([], keep_on_failure=True, server_name=None) as hs:
         hs.start()

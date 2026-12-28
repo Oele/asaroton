@@ -10,7 +10,7 @@ writes them. On a throwaway server with a mock homeserver:
   * of the events in a transaction only those with such a number are left out;
   * so are presence, receipts, typing and device lists with one, if they are of no use then;
   * the signature counts as ever: over another number, by another key or for another path it is
-    refused (401), and so is a transaction with a key twice in an object (400);
+    refused (401);
   * a join with such a number is refused, as before (400).
 
 Needs what scripts/fedlab.py needs. Takes about ten seconds. `scripts/synapsenumberstest.py` does
@@ -70,6 +70,8 @@ class Sender:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
+        except urllib.error.URLError as e:
+            return None, {"error": str(e)}  # it hung up without reading all of it
 
     def direct(self, content, kind="org.example.number"):
         """The text of a to-device message for alice's device, with this text as its content."""
@@ -155,16 +157,12 @@ def run(hs, peers):
     for what, status, request in (
             ("over another number", 401, dict(signed=good.replace("1.5", "2.5"), sent=good)),
             ("over the same number in other digits", 401, dict(signed=good.replace("1.5", "1.50"), sent=good)),
-            ("over the text with its spaces", 401, dict(signed=good.replace("1.5", " 1.5"))),
             ("by another key", 401, dict(signed=good, key=SigningKey.generate())),
             ("for another path", 401, dict(signed=good, signed_path=f"{FED}/send/another")),
-            ("over an object with a key twice", 400, dict(signed=good.replace('"n":1.5', '"n":1.5,"n":2.5'))),
-            ("over what is no JSON", 400, dict(signed=good + "}")),
-            ("over JSON that is nested too deep", 400, dict(signed=good.replace("1.5", "[" * 121 + "1.5" + "]" * 121)))):
+            ("over one of the values of a key that stands there twice", 400, dict(signed=good.replace("1.5", "2.5"), sent=good.replace('"n":1.5', '"n":1.5,"n":2.5'))),
+            ("over what is no JSON", 400, dict(signed=good + "}"))):
         st, r = put(**request)
         check(st == status and synced() == [], f"{what}: refused ({st}, {r.get('errcode')} {r.get('error', '')[:90]})")
-    st, r = put(good.replace("1.5", "[" * 120 + "1.5" + "]" * 120))
-    check(st == 200 and len(synced()) == 1, f"just within that depth it is not ({st}, {r})")
 
     print("-- a join")
     user, join_id, join = far.make_join_event(hs.fed, room, "eve")

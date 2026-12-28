@@ -270,8 +270,12 @@ def run(hs, peers):
     check(st == 200 and len(r["pdus"]) == 20 and not any(r["pdus"].values()), f"twenty messages full of braces are taken ({st} {str(r)[:120]})")
     st, r = send(member, x=[0] * 2_000_000)
     check(st == 200, f"a transaction with 2,000,000 numbers more is taken ({st} {str(r)[:120]})")
+    with open(f"/proc/{hs.proc.pid}/clear_refs", "w") as f:
+        f.write("5")
+    before = memory("VmHWM")
     st, r = send(member, x=[{"": 0}] * 900_000)
-    check(st == 413, f"one with 900,000 objects is not, though it is under the limit in bytes ({st} {str(r)[:120]})")
+    grown = memory("VmHWM") - before
+    check(st == 200 and grown < 100, f"one with 900,000 objects as well, and it costs little ({st} {str(r)[:120]}, {grown:.0f} MB)")
     path = "/_matrix/federation/v1/rtc/livekit/get_token"
 
     def post(size, auth=None):
