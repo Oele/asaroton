@@ -794,30 +794,43 @@ fn is_content_error(message: &str) -> bool {
         || m.contains("must be")
 }
 
+/// The aliases that the content of an `m.room.canonical_alias` event names.
+pub(super) fn named_aliases(content: &Value) -> Result<Vec<&str>> {
+    let mut aliases: Vec<&str> = Vec::new();
+    if let Some(a) = content.get("alias") {
+        match a {
+            Value::Null => {}
+            Value::String(s) if s.is_empty() => {}
+            Value::String(s) => aliases.push(s),
+            _ => return Err(Error::bad_json("`alias` must be a string.")),
+        }
+    }
+    if let Some(alt) = content.get("alt_aliases") {
+        let Some(list) = alt.as_array() else {
+            return Err(Error::bad_json("`alt_aliases` must be an array."));
+        };
+        for a in list {
+            match a.as_str() {
+                Some(s) => aliases.push(s),
+                None => return Err(Error::bad_json("`alt_aliases` entries must be strings.")),
+            }
+        }
+    }
+    Ok(aliases)
+}
+
+pub(super) fn bad_alias(alias: &str) -> Error {
+    Error::matrix(
+        ruma::api::error::ErrorKind::BadAlias,
+        http::StatusCode::BAD_REQUEST,
+        format!("Room alias {alias} does not point to this room."),
+    )
+}
+
 impl Services {
     /// `m.room.canonical_alias`: every alias named must be well-formed and point at this room.
     async fn validate_canonical_alias(&self, room_id: &RoomId, content: &Value) -> Result<()> {
-        let mut aliases: Vec<&str> = Vec::new();
-        if let Some(a) = content.get("alias") {
-            match a {
-                Value::Null => {}
-                Value::String(s) if s.is_empty() => {}
-                Value::String(s) => aliases.push(s),
-                _ => return Err(Error::bad_json("`alias` must be a string.")),
-            }
-        }
-        if let Some(alt) = content.get("alt_aliases") {
-            let Some(list) = alt.as_array() else {
-                return Err(Error::bad_json("`alt_aliases` must be an array."));
-            };
-            for a in list {
-                match a.as_str() {
-                    Some(s) => aliases.push(s),
-                    None => return Err(Error::bad_json("`alt_aliases` entries must be strings.")),
-                }
-            }
-        }
-        for a in aliases {
+        for a in named_aliases(content)? {
             let alias = ruma::OwnedRoomAliasId::try_from(a)
                 .map_err(|_| Error::invalid_param(format!("Invalid room alias: {a}")))?;
             let target = if alias.server_name() == self.config.server_name {
@@ -830,11 +843,7 @@ impl Services {
                     .map(|(r, _)| r)
             };
             if target.as_deref() != Some(room_id) {
-                return Err(Error::matrix(
-                    ruma::api::error::ErrorKind::BadAlias,
-                    http::StatusCode::BAD_REQUEST,
-                    format!("Room alias {a} does not point to this room."),
-                ));
+                return Err(bad_alias(a));
             }
         }
         Ok(())

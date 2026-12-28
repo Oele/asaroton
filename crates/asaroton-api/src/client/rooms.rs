@@ -7,7 +7,11 @@ use asaroton_service::directory::Wanted;
 use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
     federation_hooks::{RemoteJoin, RemotePublicRooms},
-    rooms::{create::CreateRoomRequest, membership::OtherMembership, timeline::StreamToken},
+    rooms::{
+        create::{CreateRoomRequest, initial_state_from_raw, invitations_among},
+        membership::OtherMembership,
+        timeline::StreamToken,
+    },
 };
 use asaroton_store::{Direction, StoredEvent};
 use ruma::{
@@ -95,14 +99,16 @@ pub async fn create(
         .as_ref()
         .map(json_from_raw)
         .transpose()?;
-    let initial_state = asaroton_service::rooms::create::initial_state_from_raw(&b.initial_state)?;
+    let mut initial_state = initial_state_from_raw(&b.initial_state)?;
+    let mut invite = b.invite.clone();
+    invite.extend(invitations_among(&mut initial_state)?);
     if let Some(name) = &b.room_alias_name {
         services.appservices.check_new_alias(
             &format!("#{name}:{}", services.server_name()),
             acting_appservice(&services, sender).as_deref(),
         )?;
     }
-    crate::ratelimit::count_invites(&services, sender, &b.invite).await?;
+    crate::ratelimit::count_invites(&services, sender, &invite).await?;
     let request = CreateRoomRequest {
         creator: sender.user_id.clone(),
         room_version: parse_room_version(b.room_version.as_ref())?,
@@ -111,7 +117,7 @@ pub async fn create(
         name: b.name.clone(),
         topic: b.topic.clone(),
         room_alias_name: b.room_alias_name.clone(),
-        invite: b.invite.clone(),
+        invite,
         is_direct: b.is_direct,
         creation_content,
         power_level_content_override: pl_override,

@@ -10,6 +10,7 @@ On a throwaway server that lets a user send four messages and invite five people
     invitations is;
   * a room with six people at once is refused as such, before it is made; naming somebody twice, or
     oneself, does not count;
+  * people invited in the `initial_state` of a room are counted with those;
   * an account that an administrator freed is not counted.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
@@ -30,7 +31,7 @@ def run(hs, peers):
     query(f"UPDATE {base('users')} SET is_admin = true WHERE user_id = '{root}'")
     guests = [hs.register(f"guest{n}")[0] for n in range(6)]
     users = {}
-    for name in ("alice", "carol"):
+    for name in ("alice", "carol", "erin"):
         user, token = hs.register(name)
         _, r = hs.req("POST", API + "/createRoom", {}, token)
         users[name] = user, token, r["room_id"]
@@ -97,6 +98,17 @@ def run(hs, peers):
     assert st == 200, r
     st, r = create(c, *guests)
     check(st == 200, f"an account that an administrator freed invites six ({st}, {r})")
+
+    def as_state(user):
+        return {"type": "m.room.member", "state_key": user, "content": {"membership": "invite"}}
+
+    _, e, _ = users["erin"]
+    before = rooms(e)
+    st, r = hs.req("POST", API + "/createRoom", {"invite": guests[:3], "initial_state": [as_state(user) for user in guests[3:]]}, e)
+    check(st == 400 and rooms(e) == before, f"six people, of whom three in the state of a new room, are refused as well ({st}, {r})")
+    st, r = hs.req("POST", API + "/createRoom", {"invite": guests[:1], "initial_state": [as_state(user) for user in guests[1:3]]}, e)
+    invited = query(f"SELECT count(*) FROM room_memberships WHERE room_id = '{r.get('room_id')}' AND membership = 'invite'")
+    check(st == 200 and invited == [["3"]], f"three that way are invited ({st}, {invited})")
 
 
 if __name__ == "__main__":
