@@ -109,12 +109,21 @@ impl InviteFilter {
 }
 
 impl Services {
+    /// Whether this is an account with which the server itself invites people. What a user has set
+    /// about invites is not about those.
+    pub(crate) fn invites_for_the_server(&self, inviter: &UserId) -> bool {
+        self.announcer.get().is_some_and(|user| user == inviter)
+    }
+
     /// Whether `invitee` (a local user) accepts an invite from `inviter`.
     pub async fn invite_decision(
         &self,
         invitee: &UserId,
         inviter: &UserId,
     ) -> Result<InviteDecision> {
+        if self.invites_for_the_server(inviter) {
+            return Ok(InviteDecision::Allow);
+        }
         Ok(self.invite_filter(invitee).await?.decide(inviter))
     }
 

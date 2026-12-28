@@ -79,7 +79,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | POST | `media/delete`, `media/{server}/delete`, `purge_media_cache` | Removes eligible old uploads or cached remote media. |
 | GET | `event_reports`, `user_reports` | Lists stored reports. |
 | GET, DELETE | `event_reports/{id}`, `user_reports/{id}` | Reads or deletes one report. |
-| GET | `server_announcements`, `server_announcements/{configId}` | Reads configured broadcast rooms and their metadata. |
+| GET | `server_announcements`, `server_announcements/{configId}` | Reads configured broadcast rooms and their metadata. The accounts of `allowed_user_ids` are put in their room when the server starts, whatever they have set about invitations. When that cannot be done for one of them (who is banned from the room, for example), the log has an `ERROR` line with the room, the account and the reason, and the server starts without that speaker. The same goes for a name, topic, picture or power levels that cannot be set: an administrator who gave themselves the power in the room with `make_room_admin` has to give it up before the levels are set from the configuration again. |
 | POST | `server_announcements/{configId}/send` | Publishes to a configured broadcast room. |
 | PUT | `server_announcements/{configId}/send/{txnId}` | Supplies a transaction ID for replay protection. |
 | POST | `user/{user}/redact` | Starts a durable job under the signed-in operator’s room permissions, with inclusive time filters and a per-room event limit. |

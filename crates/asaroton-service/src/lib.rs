@@ -203,6 +203,8 @@ pub struct Services {
     pub(crate) guest_access: rooms::guests::GuestAccessChanges,
     /// Transaction IDs that requests are answering right now (see [`txn`]).
     pub(crate) txn_turns: txn::Turns,
+    /// The account that manages the announcement rooms, once it is known to be the server's.
+    pub(crate) announcer: std::sync::OnceLock<ruma::OwnedUserId>,
     pub(crate) announcements:
         std::sync::OnceLock<std::collections::BTreeMap<String, ruma::OwnedRoomId>>,
     /// What a room directory search matches on, kept up to date (see [`directory`]).
@@ -326,6 +328,7 @@ impl Services {
             removals: admin::Removals::default(),
             guest_access: rooms::guests::GuestAccessChanges::default(),
             txn_turns: txn::Turns::default(),
+            announcer: std::sync::OnceLock::new(),
             announcements: std::sync::OnceLock::new(),
             directory_text: directory::DirectoryText::default(),
             people: people::People::default(),

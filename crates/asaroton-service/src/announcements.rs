@@ -43,6 +43,15 @@ pub struct AnnouncementRoom {
     pub excluded_user_ids: Vec<OwnedUserId>,
 }
 
+/// What the rules of a room refuse at the start, which goes on then. Any other failure stops it, as
+/// one of the database.
+fn refusal<T>(done: Result<T>) -> Result<Option<Error>> {
+    match done {
+        Err(error) if error.is_refusal() => Ok(Some(error)),
+        done => done.map(|_| None),
+    }
+}
+
 impl Services {
     pub fn announcement_manager(&self) -> Result<OwnedUserId> {
         let localpart = &self.config.server_announcements.room_management_localpart;
@@ -107,6 +116,9 @@ impl Services {
                 })
                 .await?;
         }
+        self.announcer
+            .set(manager.clone())
+            .map_err(|_| Error::internal("Announcement rooms initialized twice."))?;
         let mut rooms = BTreeMap::new();
         for r in &config.rooms {
             let tag = format!("io.asaroton.announcement.{}", r.id);
@@ -152,14 +164,18 @@ impl Services {
                         MembershipState::Invite | MembershipState::Join | MembershipState::Knock
                     )
                 {
-                    self.set_membership_of_other(
-                        &room,
-                        &manager,
-                        &m.user_id,
-                        OtherMembership::Kick,
-                        None,
-                    )
-                    .await?;
+                    let removed = self
+                        .set_membership_of_other(
+                            &room,
+                            &manager,
+                            &m.user_id,
+                            OtherMembership::Kick,
+                            None,
+                        )
+                        .await;
+                    if let Some(error) = refusal(removed)? {
+                        tracing::error!(room = %r.id, user = %m.user_id, %error, "this account cannot be taken out of the announcement room; the start goes on");
+                    }
                 }
             }
             for (event_type, content) in [
@@ -181,14 +197,17 @@ impl Services {
                         .map_or_else(|| json!({}), |url| json!({"url":url})),
                 ),
             ] {
-                self.send_state(&room, &manager, event_type, "", content, None)
-                    .await?;
+                let sent = self
+                    .send_state(&room, &manager, event_type, "", content, None)
+                    .await;
+                if let Some(error) = refusal(sent)? {
+                    tracing::error!(room = %r.id, event_type, %error, "this cannot be set in the announcement room; the start goes on");
+                }
             }
             for user in &r.allowed_user_ids {
-                let active = (self.store.get_user(user).await?).is_some_and(|u| !u.is_deactivated);
-                if active && !self.is_joined(&room, user).await? {
-                    self.invite_user(&room, &manager, user, None, false).await?;
-                    self.join_local_room(&room, user, None).await?;
+                let added = self.add_speaker(&room, &manager, user).await;
+                if let Some(error) = refusal(added)? {
+                    tracing::error!(room = %r.id, %user, %error, "this account cannot be made a speaker of the announcement room; the start goes on");
                 }
             }
             rooms.insert(r.id.clone(), room);
@@ -196,6 +215,16 @@ impl Services {
         self.announcements
             .set(rooms)
             .map_err(|_| Error::internal("Announcement rooms initialized twice."))?;
+        Ok(())
+    }
+
+    /// Puts a configured speaker in the room, if there is such an account.
+    async fn add_speaker(&self, room: &RoomId, manager: &UserId, user: &UserId) -> Result<()> {
+        let active = (self.store.get_user(user).await?).is_some_and(|u| !u.is_deactivated);
+        if active && !self.is_joined(room, user).await? {
+            self.invite_user(room, manager, user, None, false).await?;
+            self.join_local_room(room, user, None).await?;
+        }
         Ok(())
     }
 
@@ -322,5 +351,19 @@ impl Services {
                 .await?;
         }
         Ok(json!({"room_id":room,"event_id":event}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refusal_lets_the_start_go_on() {
+        let refused = refusal::<()>(Err(Error::forbidden("Not enough power.")));
+        assert_eq!(refused.unwrap().unwrap().to_string(), "Not enough power.");
+        assert!(refusal(Ok(())).unwrap().is_none());
+        let database = asaroton_store::Error::Interrupted("the connection is gone".into());
+        assert!(refusal::<()>(Err(database.into())).is_err());
     }
 }
