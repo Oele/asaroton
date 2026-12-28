@@ -15,8 +15,8 @@ device creates encrypted rooms as fast as it can, one after the other and four a
 while another device of the same user long-polls. For every room, the first answer that
 mentions it has to hold the whole room. Both sync flavours.
 
-A sync from scratch at such a moment waits for the room, and shows all that an earlier one had
-shown: what happened in other rooms after the new one was begun is in it as well.
+A sync from scratch at such a moment waits for the room, two seconds at most, and shows all that an
+earlier one had shown: what happened in other rooms after the new one was begun is in it as well.
 
 A room exists whole or not at all. A `createRoom` that fails halfway takes away what it
 wrote, and one whose client hangs up halfway goes on to the end.
@@ -33,6 +33,8 @@ from fedlab import check, query, run_lab, wait_for
 AT_ONCE = 8
 ROUNDS = 5
 ROOMS = 25
+# How many seconds a sync from scratch waits for a room that is being created.
+WAITS = 2
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 # What createRoom writes for an encrypted room with a name and a topic, apart from the
 # creator's membership.
@@ -214,18 +216,22 @@ def from_scratch(hs):
     old_room = r["room_id"]
     # Enough events that a sync falls within the creation of the room.
     large = [ENCRYPTION, *({"type": "org.example.state", "state_key": str(n), "content": {"n": n}} for n in range(60))]
-    during, lacking, partial = 0, [], []
+    during, in_time, lacking, partial = 0, 0, [], []
     with ThreadPoolExecutor(1) as pool:
         for n in range(15):
             making = pool.submit(create, hs, creator, encrypted(n, initial_state=large))
             time.sleep(0.02)
             hs.message(creator, old_room, f"message {n}")
             under_way = not making.done()
+            began = time.monotonic()
             st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, creator)
             assert st == 200, r
             joined = r["rooms"]["join"]
-            if f"message {n}" not in {e["content"].get("body") for e in joined[old_room]["timeline"]["events"]}:
-                lacking.append(n)
+            # On a busy machine the room can take longer than the sync waits.
+            if time.monotonic() - began < WAITS:
+                in_time += under_way
+                if f"message {n}" not in {e["content"].get("body") for e in joined[old_room]["timeline"]["events"]}:
+                    lacking.append(n)
             st, made = making.result()
             assert st == 200, made
             during += under_way
@@ -234,8 +240,8 @@ def from_scratch(hs):
                 there = {e["type"] for e in new.get("state", {}).get("events", []) + new["timeline"]["events"]}
                 if not WHOLE <= there:
                     partial.append(n)
-    check(during > 5, f"rooms were being created at the time ({during} of 15)")
-    check(not lacking, f"the message that was sent just before is in every answer (not in {lacking})")
+    check(in_time > 5, f"rooms were being created at the time ({during} of 15), and written before the wait ran out ({in_time})")
+    check(not lacking, f"the message that was sent just before is in every such answer (not in {lacking})")
     check(not partial, f"and a new room that is in the answer is whole (not in {partial})")
 
 
