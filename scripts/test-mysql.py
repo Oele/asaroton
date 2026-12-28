@@ -64,6 +64,7 @@ STORE_TESTS = {
     "mysql::session_refresh::tests::rotation_retries_and_acknowledgement_are_atomic": ("refresh", False),
     "mysql::sessions::tests::classic_sessions_are_atomic_and_survive_reopen": ("sessions", False),
     "mysql::sessions::tests::oauth_sessions_survive_reopen": ("oauth_sessions", True),
+    "mysql::state::tests::a_whole_state_is_stored_as_it_was_row_by_row": ("whole_state", False),
     "mysql::state::tests::deep_branches_and_exact_state_keys": ("state", False),
     "mysql::sticky::tests::sticky_and_event_updates_survive_reopen": ("sticky", True),
     "mysql::tests::a_call_dropped_while_its_transaction_begins_leaves_the_connection_clean": ("begin", False),

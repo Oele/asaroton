@@ -244,3 +244,13 @@ async fn a_page_has_what_lies_between_its_ends() {
     let url = format!("sqlite://{}", dir.path().join("pages.db").display());
     bounded_pages::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }
+
+#[path = "fixtures/whole_state.rs"]
+mod whole_state;
+
+#[tokio::test]
+async fn a_whole_state_is_stored_as_it_was_row_by_row() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("whole.db").display());
+    whole_state::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

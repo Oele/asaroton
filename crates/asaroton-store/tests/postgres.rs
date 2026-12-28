@@ -6209,6 +6209,14 @@ async fn a_page_has_what_lies_between_its_ends(pool: PgPool) {
     bounded_pages::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/whole_state.rs"]
+mod whole_state;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_whole_state_is_stored_as_it_was_row_by_row(pool: PgPool) {
+    whole_state::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/awaiting.rs"]
 mod awaiting;
 
