@@ -696,6 +696,10 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   image field, the launcher warns and uses the checksum, unit and HTTP checks. Earlier
   launchers ignore the image field. Each release builds in a temporary directory under
   Cargo’s configured target directory. The launcher removes it after deployment.
+- With a room of more than 100,000 members, count on 2 GiB of memory for Asaroton, and on 4 GiB with
+  several of them; the database comes on top of that. The process stays as large as it was at its
+  peak, though most of that is free inside it and is used again
+  ([measurements](performance.md#whole-states-of-very-large-rooms-2026-12-28)).
 - `scripts/loadtest.py` is a synthetic client swarm for capacity checks and
   `scripts/fuzz.sh` runs the fuzz targets under `fuzz/` (needs the nightly toolchain).
 

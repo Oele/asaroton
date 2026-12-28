@@ -147,6 +147,32 @@ ten starts of the server:
 
 A page with one of those rooms takes 8 ms on SQLite and 13 ms on PostgreSQL (medians of 40).
 
+## Whole states of very large rooms (2026-12-28)
+
+Most events are judged without the whole state of the room. Where all of it is needed, that is one
+entry for everybody who ever was in the room, and each takes memory. So what comes from other servers
+or goes to them reads the whole states of larger rooms a few at a time, counted over all rooms. Events
+that come in, joins of our own users to rooms on other servers, and answers to other servers have
+places of their own. A room with up to 1,000 entries never waits for one, and a room with up to 20,000
+does not wait for a larger one. The events in an answer to another server are read in parts.
+
+The state where branches of a room meet is worked out once for all the events that name the same
+branches. It is worked out again when an event that it rests on has changed, by a redaction for
+instance.
+
+Measured in a generated room with 130,000 members on 2,000 servers, with release builds and PostgreSQL,
+on a machine that was busy with other work (load average 20-40 on 16 cores). Three rounds, one after the
+other in the same process. Before is the version with the changes of "Rooms with very many members"
+only (21e3119):
+
+| At the same moment | Last answer, before | now | Most memory, now |
+|---|---|---|---|
+| Eight joins from other servers, and one that asks for no members | 47-190 s | 56-65 s | 1.1-1.5 GiB |
+| Four requests for the state, four joins, and one join that asks for no members | up to 73 s | 39-42 s | 1.0-1.4 GiB |
+
+Each full answer is 79 MiB of text. Messages in a small room took 0.02-0.04 s beside the eight joins
+(medians), and 1.8 s at most.
+
 ## Follow-up ideas from the benchmark runs
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,
