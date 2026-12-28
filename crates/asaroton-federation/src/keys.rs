@@ -232,6 +232,34 @@ impl Federation {
         Ok(obj)
     }
 
+    /// [`Self::public_keys_for`] for this server itself: its present key, and those of `key_ids`
+    /// that it had before. Our events from before a change of key come back from other servers when
+    /// a room is joined again. The database is not asked for a signature with the present key.
+    async fn our_public_keys(
+        &self,
+        key_ids: &[OwnedServerSigningKeyId],
+        at: i64,
+    ) -> Result<PublicKeySet> {
+        let present = &self.services.signing_key;
+        let mut set = PublicKeySet::new();
+        set.insert(present.key_id().to_string(), present.public_key());
+        if key_ids.is_empty() || key_ids.contains(present.key_id()) {
+            return Ok(set);
+        }
+        for old in self.services.store.local_signing_keys().await? {
+            if key_ids.contains(&old.key_id)
+                && old.expired_ts.is_some_and(|expired| expired >= at)
+                && let Ok(key) = asaroton_core::SigningKey::from_base64_seed(
+                    &old.seed_b64,
+                    old.key_id.key_name().as_str(),
+                )
+            {
+                set.insert(old.key_id.to_string(), key.public_key());
+            }
+        }
+        Ok(set)
+    }
+
     /// Public keys of `server_name` for checking a signature made at `min_valid_until`.
     ///
     /// `key_ids` names the keys the signature at hand was made with. A server changes keys
@@ -250,12 +278,7 @@ impl Federation {
         // key from before a change of policy must not let a former partner back in.
         crate::check_server(&self.services, server_name)?;
         if server_name == self.services.config.server_name {
-            let mut set = PublicKeySet::new();
-            set.insert(
-                self.services.signing_key.key_id().to_string(),
-                self.services.signing_key.public_key(),
-            );
-            return Ok(set);
+            return self.our_public_keys(key_ids, min_valid_until).await;
         }
         // What names no key of the server has no signature of it to check.
         if key_ids.is_empty() {
