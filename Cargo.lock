@@ -2786,7 +2786,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "lithostroton"
 version = "0.1.0"
-source = "git+https://github.com/Oele/lithostroton?rev=9cb544c47d0cee5d6e990d6765b040746d246839#9cb544c47d0cee5d6e990d6765b040746d246839"
+source = "git+https://github.com/Oele/lithostroton?rev=22e4886bfc4c42a51b446c4b3a32b6c6b6e3a3a1#22e4886bfc4c42a51b446c4b3a32b6c6b6e3a3a1"
 dependencies = [
  "async-trait",
  "axum",
