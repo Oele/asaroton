@@ -551,12 +551,12 @@ impl Federation {
                             .and_then(|e| e.as_str())
                             .and_then(|s| OwnedEventId::try_from(s).ok())
                     });
-                match unless_it_panics(self.handle_incoming_pdu(
+                match unless_it_panics(Box::pin(self.handle_incoming_pdu(
                     origin,
                     &room_id,
                     obj,
                     &mut allowance,
-                ))
+                )))
                 .await
                 {
                     // An event that fails the auth rules is kept as rejected, which is a
