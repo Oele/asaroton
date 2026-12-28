@@ -817,8 +817,8 @@ impl Bits {
     }
 }
 
-/// What resolving took, for the log and for tests.
-#[derive(Clone, Copy, Debug, Default)]
+/// What resolving took, for the log and for tests, and what it looked at.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ResolveStats {
     pub(crate) chains: ChainStats,
     /// Events read from the store.
@@ -828,6 +828,8 @@ pub(crate) struct ResolveStats {
     /// Events the run that gave the answer asked for and did not find: ones that are not
     /// stored (auth events never obtained).
     pub(crate) unavailable: usize,
+    /// The events it asked for. With the maps and the links between the events they make the answer.
+    pub(crate) looked_at: HashSet<OwnedEventId>,
     /// Time spent loading events from the store, and in the resolution itself (every run).
     pub(crate) load_time: std::time::Duration,
     pub(crate) resolve_time: std::time::Duration,
@@ -900,7 +902,14 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
         let resolve_started = std::time::Instant::now();
         let (result, missed) = {
             let missed = parking_lot::Mutex::new(HashSet::new());
+            let looked_at = parking_lot::Mutex::new(&mut stats.looked_at);
             let fetch = |id: &EventId| {
+                {
+                    let mut looked_at = looked_at.lock();
+                    if !looked_at.contains(id) {
+                        looked_at.insert(id.to_owned());
+                    }
+                }
                 let p = cache.cached(id);
                 if p.is_none() {
                     missed.lock().insert(id.to_owned());

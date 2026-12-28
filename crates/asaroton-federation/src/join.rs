@@ -877,6 +877,7 @@ impl Federation {
             .map_err(|e| Error::Rejected(format!("join event not authorised: {e}")))?;
 
         self.known_states.forget(room_id);
+        self.event_cache.meetings.forget();
         let before_group = services
             .store
             .create_state_group(

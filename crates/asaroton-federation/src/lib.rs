@@ -30,6 +30,7 @@ pub mod inbound;
 pub mod join;
 pub mod keys;
 mod left_out;
+mod meetings;
 mod missing;
 pub mod notary;
 pub mod outbound;
