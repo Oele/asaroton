@@ -338,6 +338,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_page_is_read_between_its_ends() -> Result<()> {
+        use crate::Direction::{Backwards, Forwards};
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("plan.db").display());
+        let db = SqliteStore::connect(&url).await?;
+        let mut queries = vec![(
+            thread_subscriptions::CHANGES.to_owned(),
+            "thread_subscriptions_stream_idx (user_id=? AND stream_id>? AND stream_id<?)",
+        )];
+        for direction in [Forwards, Backwards] {
+            queries.push((
+                event_reads::range_query(direction),
+                "events_room_stream_idx (room_id=? AND stream_ordering>? AND stream_ordering<?)",
+            ));
+            queries.push((
+                relations::relations_query(false, direction),
+                "event_relations_target_idx (relation_target=? AND stream_ordering>? AND stream_ordering<?)",
+            ));
+        }
+        for (query, bounded) in queries {
+            let explain = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(explain).fetch_all(&db.writer).await?;
+            assert!(
+                plan.iter().any(|(.., step)| step.ends_with(bounded)),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().all(|(.., step)| !step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn opening_waits_for_another_that_makes_the_tables() -> Result<()> {
         use sqlx::Connection as _;
         let dir = tempfile::tempdir().unwrap();

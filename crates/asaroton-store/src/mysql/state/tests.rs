@@ -238,3 +238,15 @@ async fn deep_branches_and_exact_state_keys() {
     assert_eq!(store.state_at_group(tip).await.unwrap(), latest_state);
     store.close().await;
 }
+
+#[path = "../../../tests/fixtures/whole_state.rs"]
+mod whole_state;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_whole_state_test"]
+async fn a_whole_state_is_stored_as_it_was_row_by_row() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let store = MySqlStore::connect(&url, 2).await.unwrap();
+    whole_state::check(&store).await;
+    store.close().await;
+}

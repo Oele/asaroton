@@ -11,6 +11,42 @@ use crate::{Direction, Error, RelationRow, Result, StoredEvent, StreamOrdering, 
 
 const VISIBLE_RELATION: &str = "e.relation_type IS NOT NULL AND e.original_json IS NULL AND NOT e.rejected AND NOT e.soft_failed";
 
+/// The relations of `?2` from `?5` on, up to and with `?6`: both are always given, for SQLite takes
+/// only a plain bound into the index.
+pub(super) fn relations_query(recurse: bool, direction: Direction) -> String {
+    let (cmp_from, cmp_to, order) = match direction {
+        Direction::Forwards => (">", "<=", "ASC"),
+        Direction::Backwards => ("<", ">=", "DESC"),
+    };
+    // Type filters and page bounds apply to results. A matching grandchild
+    // can be reached through a different relation type or an earlier page.
+    // Drive each hop from the matching IDs into the relation-target index.
+    // SQLite preserves the order of the inputs to CROSS JOIN.
+    let source = if recurse {
+        format!(
+            "(
+            WITH RECURSIVE walk(id, depth) AS (
+                VALUES (?2, 0)
+                UNION ALL
+                SELECT e.event_id, walk.depth + 1 FROM walk CROSS JOIN events e ON e.relation_target = walk.id
+                WHERE walk.depth < 3 AND e.room_id = ?1 AND {VISIBLE_RELATION}
+            ) SELECT DISTINCT id FROM walk WHERE depth > 0
+            ) related CROSS JOIN events e ON e.event_id = related.id"
+        )
+    } else {
+        "(SELECT * FROM events WHERE relation_target = ?2) e".to_owned()
+    };
+    format!(
+        "SELECT {EVENT_COLUMNS} FROM {source} JOIN rooms r ON r.room_id = e.room_id
+         WHERE e.room_id = ?1 AND {VISIBLE_RELATION}
+           AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = ?2 AND root.room_id <> ?1)
+           AND (?3 IS NULL OR e.relation_type = ?3) AND (?4 IS NULL OR e.event_type = ?4)
+           AND e.stream_ordering {cmp_from} ?5
+           AND e.stream_ordering {cmp_to} ?6
+         ORDER BY e.stream_ordering {order} LIMIT ?7"
+    )
+}
+
 impl SqliteStore {
     #[allow(clippy::too_many_arguments)]
     pub async fn relations(
@@ -25,46 +61,21 @@ impl SqliteStore {
         direction: Direction,
         limit: usize,
     ) -> Result<Vec<StoredEvent>> {
-        let (cmp_from, cmp_to, order) = match direction {
-            Direction::Forwards => (">", "<=", "ASC"),
-            Direction::Backwards => ("<", ">=", "DESC"),
+        let (first, last) = match direction {
+            Direction::Forwards => (i64::MIN, i64::MAX),
+            Direction::Backwards => (i64::MAX, i64::MIN),
         };
-        // Type filters and page bounds apply to results. A matching grandchild
-        // can be reached through a different relation type or an earlier page.
-        // Drive each hop from the matching IDs into the relation-target index.
-        // SQLite preserves the order of the inputs to CROSS JOIN.
-        let source = if recurse {
-            format!(
-                "(
-                WITH RECURSIVE walk(id, depth) AS (
-                    VALUES (?2, 0)
-                    UNION ALL
-                    SELECT e.event_id, walk.depth + 1 FROM walk CROSS JOIN events e ON e.relation_target = walk.id
-                    WHERE walk.depth < 3 AND e.room_id = ?1 AND {VISIBLE_RELATION}
-                ) SELECT DISTINCT id FROM walk WHERE depth > 0
-                ) related CROSS JOIN events e ON e.event_id = related.id"
-            )
-        } else {
-            "(SELECT * FROM events WHERE relation_target = ?2) e".to_owned()
-        };
-        let rows: Vec<EventRow> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {EVENT_COLUMNS} FROM {source} JOIN rooms r ON r.room_id = e.room_id
-             WHERE e.room_id = ?1 AND {VISIBLE_RELATION}
-               AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = ?2 AND root.room_id <> ?1)
-               AND (?3 IS NULL OR e.relation_type = ?3) AND (?4 IS NULL OR e.event_type = ?4)
-               AND (?5 IS NULL OR e.stream_ordering {cmp_from} ?5)
-               AND (?6 IS NULL OR e.stream_ordering {cmp_to} ?6)
-             ORDER BY e.stream_ordering {order} LIMIT ?7"
-        )))
-        .bind(room_id.as_str())
-        .bind(event_id.as_str())
-        .bind(rel_type)
-        .bind(event_type)
-        .bind(from)
-        .bind(to)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.readers)
-        .await?;
+        let rows: Vec<EventRow> =
+            sqlx::query_as(AssertSqlSafe(relations_query(recurse, direction)))
+                .bind(room_id.as_str())
+                .bind(event_id.as_str())
+                .bind(rel_type)
+                .bind(event_type)
+                .bind(from.unwrap_or(first))
+                .bind(to.unwrap_or(last))
+                .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+                .fetch_all(&self.readers)
+                .await?;
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
 

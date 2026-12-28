@@ -9,6 +9,7 @@ use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::replaced::{GroupRow, Key, StateGroups, find_replaced};
 use crate::room_rows::NOT_LEAVING;
+use crate::state_parts::{ROWS, json_parts, last_entries};
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, EventState, Result, StateDelta, StateGroupId,
     StateStore, StoredEvent, StreamOrdering,
@@ -33,6 +34,10 @@ pub(super) async fn group_for_event(
     }
 }
 
+/// Those of the entries in `?2` whose event is stored in room `?1`, with that type and key.
+const ENTRIES: &str = "json_each(?2) entry CROSS JOIN events e ON e.event_id = entry.value ->> 2
+     WHERE e.room_id = ?1 AND e.event_type = entry.value ->> 0 AND e.state_key = entry.value ->> 1";
+
 async fn create_group(
     conn: &mut SqliteConnection,
     room: &str,
@@ -51,26 +56,24 @@ async fn create_group(
     .await?
     .ok_or(Error::NotFound("room or parent state group"))?;
 
-    let entries: std::collections::BTreeMap<_, _> =
-        delta.iter().map(|(key, id)| (key, id)).collect();
-    for ((ty, key), id) in entries {
-        let written = sqlx::query(
+    let entries = last_entries(delta);
+    let mut written = 0;
+    for part in json_parts(&entries)? {
+        written += sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO state_groups_state (state_group, event_type, state_key, event_id)
-             SELECT ?, event_type, state_key, event_id FROM events
-             WHERE room_id = ? AND event_type = ? AND state_key = ? AND event_id = ?",
-        )
-        .bind(group)
+             SELECT ?3, e.event_type, e.state_key, e.event_id FROM {ENTRIES}"
+        )))
         .bind(room)
-        .bind(ty.to_string())
-        .bind(key)
-        .bind(id.as_str())
+        .bind(part)
+        .bind(group)
         .execute(&mut *conn)
-        .await?;
-        if written.rows_affected() != 1 {
-            return Err(Error::Refused(
-                "state group entry does not match a stored room event".into(),
-            ));
-        }
+        .await?
+        .rows_affected();
+    }
+    if written != entries.len() as u64 {
+        return Err(Error::Refused(
+            "state group entry does not match a stored room event".into(),
+        ));
     }
     Ok(group)
 }
@@ -91,34 +94,33 @@ pub(super) async fn apply_state_delta(
             .await?;
     let at = at.filter(|_| known);
     // Match the room-state contract: last value wins; a removed key stays removed.
-    let upserts: std::collections::BTreeMap<_, _> = delta
-        .upsert
-        .iter()
-        .filter(|(key, _)| !delta.remove.contains(key))
-        .map(|(key, id)| (key, id))
-        .collect();
-    for ((ty, key), id) in upserts {
-        let ty = ty.to_string();
-        let membership = if ty == "m.room.member" {
-            update_membership(conn, room, key, id, at).await?
-        } else {
-            None
-        };
-        let write = sqlx::query(
-            "INSERT INTO current_state_events (room_id, event_type, state_key, event_id, membership)
-             SELECT room_id, event_type, state_key, event_id, ? FROM events
-             WHERE room_id = ? AND event_type = ? AND state_key = ? AND event_id = ?
-             ON CONFLICT (room_id, event_type, state_key) DO UPDATE
-             SET event_id = excluded.event_id, membership = excluded.membership",
-        )
-        .bind(membership)
-        .bind(room)
-        .bind(ty)
-        .bind(key)
-        .bind(id.as_str())
-        .execute(&mut *conn)
-        .await?;
-        if write.rows_affected() != 1 {
+    let kept = delta.upsert.iter();
+    let upserts = last_entries(kept.filter(|(key, _)| !delta.remove.contains(key)));
+    for part in upserts.chunks(ROWS) {
+        let members: Vec<_> = (part.iter())
+            .filter(|(ty, ..)| **ty == StateEventType::RoomMember)
+            .map(|&(_, user, id)| (user, id))
+            .collect();
+        let memberships = update_memberships(conn, room, &members, at).await?;
+        let rows: Vec<_> = (part.iter())
+            .map(|&(ty, key, id)| (ty, key, id, memberships.get(id.as_str())))
+            .collect();
+        let mut written = 0;
+        for part in json_parts(&rows)? {
+            written += sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO current_state_events (room_id, event_type, state_key, event_id, membership)
+                 SELECT e.room_id, e.event_type, e.state_key, e.event_id, entry.value ->> 3
+                   FROM {ENTRIES}
+                 ON CONFLICT (room_id, event_type, state_key) DO UPDATE
+                 SET event_id = excluded.event_id, membership = excluded.membership"
+            )))
+            .bind(room)
+            .bind(part)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        }
+        if written != rows.len() as u64 {
             return Err(Error::Refused(
                 "current state does not match a stored room event".into(),
             ));
@@ -143,60 +145,78 @@ pub(super) async fn apply_state_delta(
     }
     for leave in &delta.left {
         if let Some(user) = leave.state_key() {
-            update_membership(conn, room, user, leave.event_id(), None).await?;
+            update_memberships(conn, room, &[(user, leave.event_id())], None).await?;
         }
     }
     Ok(())
 }
 
-async fn update_membership(
+/// Store what the events of these users make of their memberships, and say it by event. An event
+/// that names none changes nothing.
+async fn update_memberships(
     conn: &mut SqliteConnection,
     room: &str,
-    key: &str,
-    id: &EventId,
+    members: &[(&str, &EventId)],
     at: Option<StreamOrdering>,
-) -> Result<Option<String>> {
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT json, sender, stream_ordering FROM events WHERE event_id = ? AND room_id = ?",
+) -> Result<HashMap<String, String>> {
+    if members.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let events: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT member.value ->> 0, e.event_id, e.json, e.sender, e.stream_ordering
+           FROM json_each(?) member CROSS JOIN events e ON e.event_id = member.value ->> 1
+          WHERE e.room_id = ?",
     )
-    .bind(id.as_str())
+    .bind(serde_json::to_string(members)?)
     .bind(room)
-    .fetch_optional(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    let Some((raw, sender, ordering)) = row else {
-        return Ok(None);
-    };
-    let event: serde_json::Value = asaroton_core::canonical::value_from_stored(&raw)?;
-    let text = |field: &str| {
-        event["content"][field]
-            .as_str()
-            .map(|s| s.replace('\0', ""))
-    };
-    let Some(membership) = text("membership") else {
-        return Ok(None);
-    };
-    sqlx::query(
-        "INSERT INTO room_memberships
-            (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (room_id, user_id) DO UPDATE SET
-            stream_ordering = CASE WHEN event_id = excluded.event_id
-                THEN max(stream_ordering, ?) ELSE excluded.stream_ordering END,
-            membership = excluded.membership, event_id = excluded.event_id, sender = excluded.sender,
-            display_name = excluded.display_name, avatar_url = excluded.avatar_url,
-            forgotten = 0",
-    )
-    .bind(room)
-    .bind(key)
-    .bind(&membership)
-    .bind(id.as_str())
-    .bind(sender)
-    .bind(text("displayname"))
-    .bind(text("avatar_url"))
-    .bind(at.map_or(ordering, |at| at.max(ordering)))
-    .bind(ordering)
-    .execute(&mut *conn)
-    .await?;
-    Ok(Some(membership))
+    let mut rows = Vec::new();
+    let mut memberships = HashMap::new();
+    for (user, id, raw, sender, ordering) in events {
+        let event: serde_json::Value = asaroton_core::canonical::value_from_stored(&raw)?;
+        let text = |field: &str| {
+            event["content"][field]
+                .as_str()
+                .map(|s| s.replace('\0', ""))
+        };
+        let Some(membership) = text("membership") else {
+            continue;
+        };
+        rows.push((
+            user,
+            membership.clone(),
+            id.clone(),
+            sender,
+            text("displayname"),
+            text("avatar_url"),
+            at.map_or(ordering, |at| at.max(ordering)),
+            ordering,
+        ));
+        memberships.insert(id, membership);
+    }
+    for part in json_parts(&rows)? {
+        sqlx::query(
+            "INSERT INTO room_memberships
+                (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering)
+             SELECT ?1, value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4, value ->> 5,
+                    CASE WHEN old.event_id = value ->> 2 THEN max(old.stream_ordering, value ->> 7)
+                         ELSE value ->> 6 END
+               FROM json_each(?2) LEFT JOIN room_memberships old
+                 ON old.room_id = ?1 AND old.user_id = value ->> 0
+              WHERE true
+             ON CONFLICT (room_id, user_id) DO UPDATE SET
+                stream_ordering = excluded.stream_ordering,
+                membership = excluded.membership, event_id = excluded.event_id, sender = excluded.sender,
+                display_name = excluded.display_name, avatar_url = excluded.avatar_url,
+                forgotten = 0",
+        )
+        .bind(room)
+        .bind(part)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(memberships)
 }
 
 type StateKey = (StateEventType, String);

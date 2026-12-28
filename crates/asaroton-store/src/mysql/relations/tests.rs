@@ -447,3 +447,15 @@ async fn an_event_that_gets_its_place_later_is_found_there() {
     placed_outlier::check(&db).await;
     db.close().await;
 }
+
+#[path = "../../../tests/fixtures/bounded_pages.rs"]
+mod bounded_pages;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_pages_test"]
+async fn a_page_has_what_lies_between_its_ends() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    bounded_pages::check(&db).await;
+    db.close().await;
+}

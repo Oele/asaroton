@@ -60,6 +60,8 @@ pub use server_name::{ServerNameStore, claim_database};
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 mod state_changes;
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+mod state_parts;
 pub mod types;
 mod user_directory;
 

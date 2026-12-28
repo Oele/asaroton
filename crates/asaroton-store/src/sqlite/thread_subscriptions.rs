@@ -5,6 +5,11 @@ use sqlx::{Row, sqlite::SqliteRow};
 use super::{SqliteStore, streams};
 use crate::{Error, Result, SyncStream, ThreadSubscription, ThreadSubscriptionStore};
 
+/// Between two bounds that are always given: SQLite takes only a plain one into the index.
+pub(super) const CHANGES: &str = "SELECT * FROM thread_subscriptions
+      WHERE user_id = ?1 AND stream_id > ?2 AND stream_id < ?3 AND (NOT ?4 OR subscribed)
+      ORDER BY stream_id DESC LIMIT ?5";
+
 fn subscription(row: &SqliteRow) -> Result<ThreadSubscription> {
     let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
     Ok(ThreadSubscription {
@@ -86,13 +91,17 @@ impl ThreadSubscriptionStore for SqliteStore {
         limit: usize,
         subscribed_only: bool,
     ) -> Result<Vec<ThreadSubscription>> {
-        sqlx::query(
-            "SELECT * FROM thread_subscriptions WHERE user_id = ?1 AND (?2 IS NULL OR stream_id > ?2)
-             AND (?3 IS NULL OR stream_id < ?3) AND (NOT ?4 OR subscribed)
-             ORDER BY stream_id DESC LIMIT ?5",
-        )
-        .bind(user.as_str()).bind(above).bind(below).bind(subscribed_only).bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.readers).await?.iter().map(subscription).collect()
+        sqlx::query(CHANGES)
+            .bind(user.as_str())
+            .bind(above.unwrap_or(i64::MIN))
+            .bind(below.unwrap_or(i64::MAX))
+            .bind(subscribed_only)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&self.readers)
+            .await?
+            .iter()
+            .map(subscription)
+            .collect()
     }
 
     async fn max_thread_subscription_stream_id(&self) -> Result<i64> {
