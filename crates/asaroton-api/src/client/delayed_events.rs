@@ -9,7 +9,10 @@ use ruma::api::client::{
 };
 use serde_json::{Value, json};
 
-use crate::{AppState, Error, Result, Ruma, RumaResponse, client::rooms, extract::add_cors};
+use crate::{
+    AppState, Error, Result, Ruma, RumaResponse, client::rooms, extract::add_cors,
+    ratelimit::count_state,
+};
 
 /// The query parameter that turns a normal send into a delayed one.
 const DELAY_PARAM: &str = "org.matrix.msc4140.delay";
@@ -126,12 +129,15 @@ pub async fn send_state(
     let sender = req.sender()?;
     let content: Value = serde_json::from_str(req.body.body.json().get())
         .map_err(|e| Error::bad_json(e.to_string()))?;
+    let event_type = req.body.event_type.to_string();
+    let slot = (event_type.as_str(), req.body.state_key.as_str());
+    count_state(&services, sender, slot, &content).await?;
     let delay_id = services
         .schedule_delayed_event(
             &sender.user_id,
             sender.device_id.as_deref(),
             &req.body.room_id,
-            &req.body.event_type.to_string(),
+            &event_type,
             Some(req.body.state_key.clone()),
             content,
             delay_ms,
@@ -265,6 +271,9 @@ async fn schedule_inner(
         .cloned()
         .ok_or_else(|| Error::bad_json("Missing content."))?;
     let sticky = sticky_body(&body)?;
+    if let Some(key) = &state_key {
+        count_state(services, &sender, (event_type, key), &content).await?;
+    }
     Ok(services
         .schedule_delayed_event(
             &sender.user_id,

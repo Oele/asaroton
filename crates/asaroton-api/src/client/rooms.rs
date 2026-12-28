@@ -575,6 +575,9 @@ pub async fn send_state(
     if !content.is_object() {
         return Err(Error::bad_json("Event content must be an object."));
     }
+    let event_type = req.body.event_type.to_string();
+    let slot = (event_type.as_str(), req.body.state_key.as_str());
+    crate::ratelimit::count_state(&services, sender, slot, &content).await?;
     // Setting one's own membership in a room this server is not in is a join (or leave)
     // over federation, like /join would do.
     if req.body.event_type == ruma::events::StateEventType::RoomMember
@@ -626,7 +629,7 @@ pub async fn send_state(
         .send_state(
             &req.body.room_id,
             &sender.user_id,
-            &req.body.event_type.to_string(),
+            &event_type,
             &req.body.state_key,
             content,
             ts,

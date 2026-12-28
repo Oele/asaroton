@@ -171,8 +171,10 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         Method::POST if rest == "keys/signatures/upload" => Some(Class::Signature),
         // Deleting an upload (MSC2278), which an app does after redacting the message.
         Method::DELETE if rest.starts_with("media/") => Some(Class::Message),
+        // A knock asks other servers like a join.
         Method::POST
             if rest.starts_with("join/")
+                || rest.starts_with("knock/")
                 || rest.starts_with("rooms/") && rest.ends_with("/join") =>
         {
             Some(Class::Join)
@@ -376,8 +378,8 @@ async fn user_rate(app: &AppState, user: &UserId, rate: Rate) -> Option<Rate> {
     }
 }
 
-/// Counts the invitations that come with a new room, before it is made, like those to a room that
-/// is there. More of them than one may send at once are refused for good, and not to be tried
+/// Counts invitations that do not come through `/invite`, as many at once as come with a new room,
+/// before anything is done. More of them than one may send at once are refused for good, and not to be tried
 /// again later.
 pub(crate) async fn count_invites(
     app: &AppState,
@@ -402,6 +404,23 @@ pub(crate) async fn count_invites(
     }
     let key = format!("user:{}", sender.user_id);
     (app.limiter.take(Class::Invite, &key, rate, count)).map_err(|wait| limited(wait).into())
+}
+
+/// Counts a state event that is an invitation like one that is asked for by `/invite`, on top of the
+/// message that its path makes it.
+pub(crate) async fn count_state(
+    app: &AppState,
+    sender: &asaroton_auth::Sender,
+    (event_type, state_key): (&str, &str),
+    content: &serde_json::Value,
+) -> crate::Result<()> {
+    if event_type == "m.room.member"
+        && content["membership"] == "invite"
+        && let Ok(invitee) = OwnedUserId::try_from(state_key)
+    {
+        count_invites(app, sender, &[invitee]).await?;
+    }
+    Ok(())
 }
 
 /// Whether nothing is counted for this sender: an application service that opted out, or an account
@@ -552,10 +571,10 @@ mod tests {
             ),
             Some(Class::Message)
         );
-        assert_eq!(
-            classify(&Method::POST, "/_matrix/client/v3/join/!a:b"),
-            Some(Class::Join)
-        );
+        for join in ["join/!a:b", "rooms/!a:b/join", "knock/!a:b"] {
+            let class = classify(&Method::POST, &format!("/_matrix/client/v3/{join}"));
+            assert_eq!(class, Some(Class::Join), "{join}");
+        }
         assert_eq!(
             classify(&Method::POST, "/_matrix/client/v3/rooms/!a:b/invite"),
             Some(Class::Invite)
