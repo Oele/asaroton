@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::StateEventType};
 use sqlx::{PgConnection, Row};
@@ -28,6 +30,22 @@ const STATE_AT_GROUP: &str = "
     SELECT DISTINCT ON (s.event_type, s.state_key) s.event_type, s.state_key, s.event_id
     FROM chain JOIN state_groups_state s ON s.state_group = chain.id
     ORDER BY s.event_type, s.state_key, chain.dist ASC";
+
+/// For each event back along the groups to the first that sets its key. The groups are looked up
+/// one by one: a join could read the whole table at every step.
+const REPLACED_STATE: &str = "
+    WITH RECURSIVE walk (event_id, event_type, state_key, here, found) AS (
+        SELECT e.event_id, e.event_type, e.state_key, own.prev_group, NULL::text
+        FROM events e JOIN state_groups own ON own.id = e.state_group
+        WHERE e.event_id = ANY($1) AND e.state_key IS NOT NULL
+        UNION ALL
+        SELECT w.event_id, w.event_type, w.state_key,
+               (SELECT g.prev_group FROM state_groups g WHERE g.id = w.here),
+               (SELECT s.event_id FROM state_groups_state s
+                WHERE s.state_group = w.here AND s.event_type = w.event_type AND s.state_key = w.state_key)
+        FROM walk w WHERE w.found IS NULL AND w.here IS NOT NULL
+    )
+    SELECT event_id, found FROM walk WHERE found IS NOT NULL";
 
 /// The state of a room holds that room's events only: refuses when `group` is of another room,
 /// or one of `ids` an event of another room. An event that is not stored yet is the one being
@@ -288,6 +306,18 @@ impl StateStore for PostgresStore {
                 group
             }
         }))
+    }
+
+    async fn replaced_state(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<HashMap<OwnedEventId, OwnedEventId>> {
+        let ids: Vec<&str> = event_ids.iter().map(|id| id.as_str()).collect();
+        let rows: Vec<(String, String)> = sqlx::query_as(REPLACED_STATE)
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(crate::pair_of_events).collect()
     }
 
     async fn create_state_group(

@@ -672,15 +672,12 @@ pub async fn state_key(
     req: Ruma<get_state_event_for_key::v3::Request>,
 ) -> Result<get_state_event_for_key::v3::Response> {
     let sender = req.sender()?;
+    let key = (req.body.event_type.clone(), req.body.state_key.clone());
     let state = services
-        .room_state(&req.body.room_id, &sender.user_id)
+        .room_state_for(&req.body.room_id, &sender.user_id, &[key])
         .await?;
     let ev = state
-        .iter()
-        .find(|e| {
-            e.pdu.event_type().to_string() == req.body.event_type.to_string()
-                && e.pdu.state_key() == Some(req.body.state_key.as_str())
-        })
+        .first()
         .ok_or_else(|| Error::not_found("State event not found."))?;
     let value = if req.body.format == get_state_event_for_key::v3::StateEventFormat::Event {
         client_event(ev)
@@ -796,11 +793,10 @@ pub async fn messages(
     // Lazy-loaded membership: the member events of everyone who sent something in the chunk.
     if loads_members_lazily(&req.body.filter) {
         let state = services
-            .room_state_beside_events(&req.body.room_id, &sender.user_id)
+            .members_beside_events(&req.body.room_id, &sender.user_id, &page.events)
             .await?;
         resp.state = state
             .iter()
-            .filter(|e| is_member(e) && is_member_of_senders(e, &page.events))
             .map(|e| raw(&client_event(e)))
             .collect::<Result<Vec<_>>>()?;
     }
@@ -837,21 +833,6 @@ fn loads_members_lazily(filter: &ruma::api::client::filter::RoomEventFilter) -> 
         filter.lazy_load_options,
         ruma::api::client::filter::LazyLoadOptions::Enabled { .. }
     )
-}
-
-fn is_member(state: &StoredEvent) -> bool {
-    state.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
-}
-
-/// Whether the state event `member` is about someone who sent one of `events`.
-fn is_member_of_senders<'a>(
-    member: &StoredEvent,
-    events: impl IntoIterator<Item = &'a StoredEvent>,
-) -> bool {
-    let user = member.pdu.state_key();
-    events
-        .into_iter()
-        .any(|e| Some(e.pdu.sender().as_str()) == user)
 }
 
 pub async fn event_context(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
@@ -24,10 +24,12 @@ fn entry(ty: String, key: String, id: String) -> Result<CurrentStateEntry> {
     })
 }
 
-const KEY_FILTER: &str =
-    "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (
+/// By the hashes, which are what the index has: without them every member of the room is read.
+const KEY_FILTER: &str = "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (
         ty LONGTEXT CHARACTER SET utf8mb4 PATH '$[0]', sk LONGTEXT CHARACTER SET utf8mb4 PATH '$[1]'
-     )) AS wanted WHERE s.event_type = CAST(wanted.ty AS BINARY) AND s.state_key = CAST(wanted.sk AS BINARY))";
+     )) AS wanted WHERE s.type_hash = UNHEX(SHA2(CAST(wanted.ty AS BINARY),256))
+       AND s.key_hash = UNHEX(SHA2(CAST(wanted.sk AS BINARY),256))
+       AND s.event_type = CAST(wanted.ty AS BINARY) AND s.state_key = CAST(wanted.sk AS BINARY))";
 
 #[derive(sqlx::FromRow)]
 struct GroupRow {
@@ -90,6 +92,67 @@ async fn read_group(
         .into_iter()
         .map(|((ty, key), id)| entry(ty, key, id))
         .collect()
+}
+
+/// How many groups one statement goes back: MySQL ends a recursion after 1000 steps.
+const STEPS: usize = 512;
+
+/// The state events that `events` replaced (see [`StateStore::replaced_state`]).
+async fn read_replaced(
+    store: &MySqlStore,
+    events: &[OwnedEventId],
+) -> Result<HashMap<OwnedEventId, OwnedEventId>> {
+    let mut tx = store.pool.begin().await?;
+    // The events with a group left to look at, as pairs of their keys.
+    let mut left: Vec<(i64, StateGroupId)> = sqlx::query_as(
+        "SELECT STRAIGHT_JOIN e.id, g.prev_group
+         FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
+         JOIN events e ON e.event_hash = UNHEX(SHA2(CAST(ids.id AS BINARY),256))
+              AND e.event_id = CAST(ids.id AS BINARY)
+         JOIN state_groups g ON g.id = e.state_group AND g.room_pk = e.room_pk
+         WHERE e.state_key IS NOT NULL AND g.prev_group IS NOT NULL",
+    )
+    .bind(serde_json::to_string(events)?)
+    .fetch_all(&mut *tx)
+    .await?;
+    let sql = format!(
+        "WITH RECURSIVE walk (event_pk, here, found, steps) AS (
+           SELECT asked.event_pk, asked.here, CAST(NULL AS SIGNED), 0
+           FROM JSON_TABLE(?, '$[*]' COLUMNS (event_pk BIGINT PATH '$[0]', here BIGINT PATH '$[1]')) asked
+           UNION ALL
+           SELECT w.event_pk, (SELECT g.prev_group FROM state_groups g WHERE g.id = w.here),
+                  (SELECT s.event_pk FROM events own JOIN state_groups_state s
+                     ON s.type_hash = UNHEX(SHA2(own.event_type,256)) AND s.key_hash = UNHEX(SHA2(own.state_key,256))
+                        AND s.event_type = own.event_type AND s.state_key = own.state_key
+                   WHERE own.id = w.event_pk AND s.state_group = w.here),
+                  w.steps + 1
+           FROM walk w WHERE w.found IS NULL AND w.here IS NOT NULL AND w.steps < {STEPS}
+         )
+         SELECT w.event_pk, w.here, CONVERT(e.event_id USING utf8mb4), CONVERT(f.event_id USING utf8mb4)
+         FROM walk w JOIN events e ON e.id = w.event_pk LEFT JOIN events f ON f.id = w.found
+         WHERE w.found IS NOT NULL OR (w.steps = {STEPS} AND w.here IS NOT NULL)"
+    );
+    let mut replaced = HashMap::new();
+    while !left.is_empty() {
+        let rows: Vec<(i64, Option<StateGroupId>, String, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(serde_json::to_string(&left)?)
+                .fetch_all(&mut *tx)
+                .await?;
+        left.clear();
+        for (key, here, event, found) in rows {
+            match (found, here) {
+                (Some(found), _) => {
+                    let (event, found) = crate::pair_of_events((event, found))?;
+                    replaced.insert(event, found);
+                }
+                (None, Some(here)) => left.push((key, here)),
+                (None, None) => (),
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(replaced)
 }
 
 enum PduFilter<'a> {
@@ -201,6 +264,13 @@ impl StateStore for MySqlStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(before.flatten())
+    }
+
+    async fn replaced_state(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<HashMap<OwnedEventId, OwnedEventId>> {
+        read_replaced(self, event_ids).await
     }
 
     fn state_changed_since(

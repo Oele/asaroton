@@ -2920,16 +2920,25 @@ impl Services {
         Ok(self.store.get_events(&changed).await?)
     }
 
-    /// Current state events that differ from the state as of stream position `since`.
+    /// Current state events that were written after stream position `since`, for who was given
+    /// the state as of there. What is written comes with an event of the room, so nobody passes
+    /// it by who asks for each room that got events. Where it is not known what was written,
+    /// those that differ from the state as of `since`.
     pub(crate) async fn state_changes_since(
         &self,
         room_id: &RoomId,
         since: i64,
     ) -> Result<Vec<StoredEvent>> {
-        Ok(self
-            .state_changes_and_removed(room_id, since, None, None, false)
-            .await?
-            .0)
+        match self.store.state_changed_since(room_id, since) {
+            Some(keys) if keys.is_empty() => Ok(Vec::new()),
+            // Not compared: state resolution can go back to what the newest event had all along,
+            // after a client was given something else.
+            Some(keys) => Ok(self.store.current_state_pdus_for(room_id, &keys).await?),
+            None => Ok(self
+                .state_changes_and_removed(room_id, since, None, None, false)
+                .await?
+                .0),
+        }
     }
 
     /// Current state events that differ from the state as of stream position `since`, and those

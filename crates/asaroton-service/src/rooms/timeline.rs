@@ -6,7 +6,7 @@ use ruma::{
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::{
     Error, Result, Services,
@@ -562,7 +562,10 @@ impl Services {
             .store
             .get_event(event_id)
             .await?
-            .filter(|e| e.pdu.room_id() == room_id && !e.outlier && !e.soft_failed)
+            // Of those that are kept, only what the timeline shows, as in `get_room_event`.
+            .filter(|e| {
+                e.pdu.room_id() == room_id && !e.outlier && !e.pdu.rejected() && !e.soft_failed
+            })
             .ok_or_else(|| Error::not_found("This event is unavailable."))?;
         let limit = limit.min(1000);
         let half = limit / 2;
@@ -616,24 +619,45 @@ impl Services {
         }
     }
 
-    /// The room's state as `room_state` gives it, to go with events that `user` may see;
-    /// nothing where the events are theirs to read and the state is not.
-    pub async fn room_state_beside_events(
+    /// What `room_state` gives for these keys, without reading the rest of the room's state.
+    pub async fn room_state_for(
         &self,
         room_id: &RoomId,
         user: &UserId,
+        keys: &[(StateEventType, String)],
     ) -> Result<Vec<StoredEvent>> {
-        match self.room_state(room_id, user).await {
-            Err(Error::Matrix {
-                status: http::StatusCode::FORBIDDEN,
-                ..
-            }) => Ok(Vec::new()),
-            state => state,
+        self.require_state_readable(room_id, user).await?;
+        match self.state_after_leaving(room_id, user).await? {
+            StateAfterLeaving::Current => {
+                Ok(self.store.current_state_pdus_for(room_id, keys).await?)
+            }
+            StateAfterLeaving::AsOf { group, .. } => {
+                let state = self.store.state_at_group_filtered(group, keys).await?;
+                let ids: Vec<OwnedEventId> = state.into_iter().map(|e| e.event_id).collect();
+                Ok(self.store.get_events(&ids).await?)
+            }
+            StateAfterLeaving::Never => Err(never_a_member()),
         }
     }
 
-    /// The same as of `at`, the position of the last of those events (see `room_state_at`), and
-    /// of that state only what `wanted` picks by its type and state key.
+    /// The memberships as `room_state` gives them of those who sent `events`, which `user` may
+    /// see; nothing where the events are theirs to read and the state is not.
+    pub async fn members_beside_events(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        events: &[StoredEvent],
+    ) -> Result<Vec<StoredEvent>> {
+        let senders: BTreeSet<&UserId> = events.iter().map(|e| e.pdu.sender()).collect();
+        let keys: Vec<_> = (senders.into_iter())
+            .map(|sender| (StateEventType::RoomMember, sender.to_string()))
+            .collect();
+        unless_forbidden(self.room_state_for(room_id, user, &keys).await)
+    }
+
+    /// What `wanted` picks by its type and state key from the room's state as of `at`, the
+    /// position of the last of the events that it goes with (see `room_state_at`); nothing where
+    /// the events are theirs to read and the state is not.
     pub async fn room_state_beside_events_at(
         &self,
         room_id: &RoomId,
@@ -649,7 +673,7 @@ impl Services {
             group => group?,
         };
         let Some(group) = group else {
-            let mut state = self.room_state_beside_events(room_id, user).await?;
+            let mut state = unless_forbidden(self.room_state(room_id, user).await)?;
             state.retain(|e| {
                 let key = e.pdu.state_key().unwrap_or_default();
                 wanted(&e.pdu.event_type().to_string().into(), key)
@@ -744,6 +768,17 @@ enum StateAfterLeaving {
     },
     /// None: they left without having been in the room.
     Never,
+}
+
+/// Nothing where the state is not theirs to read.
+fn unless_forbidden(state: Result<Vec<StoredEvent>>) -> Result<Vec<StoredEvent>> {
+    match state {
+        Err(Error::Matrix {
+            status: http::StatusCode::FORBIDDEN,
+            ..
+        }) => Ok(Vec::new()),
+        state => state,
+    }
 }
 
 fn never_a_member() -> Error {

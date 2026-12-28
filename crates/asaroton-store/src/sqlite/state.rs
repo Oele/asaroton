@@ -1,4 +1,6 @@
 //! Delta state groups and current room state for SQLite.
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
 use sqlx::{SqliteConnection, SqlitePool};
@@ -249,6 +251,21 @@ async fn read_group(
     entries(query.fetch_all(pool).await?)
 }
 
+/// For each event back along the groups to the first that sets its key.
+const REPLACED_STATE: &str = "
+    WITH RECURSIVE walk (event_id, event_type, state_key, here, found) AS (
+        SELECT e.event_id, e.event_type, e.state_key, own.prev_group, NULL
+        FROM events e JOIN state_groups own ON own.id = e.state_group
+        WHERE e.event_id IN (SELECT value FROM json_each(?1)) AND e.state_key IS NOT NULL
+        UNION ALL
+        SELECT w.event_id, w.event_type, w.state_key,
+               (SELECT g.prev_group FROM state_groups g WHERE g.id = w.here),
+               (SELECT s.event_id FROM state_groups_state s
+                WHERE s.state_group = w.here AND s.event_type = w.event_type AND s.state_key = w.state_key)
+        FROM walk w WHERE w.found IS NULL AND w.here IS NOT NULL
+    )
+    SELECT event_id, found FROM walk WHERE found IS NOT NULL";
+
 async fn read_current_pdus(
     pool: &SqlitePool,
     room: &RoomId,
@@ -297,6 +314,17 @@ impl StateStore for SqliteStore {
         .fetch_optional(&self.readers)
         .await?;
         Ok(result.flatten())
+    }
+
+    async fn replaced_state(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<HashMap<OwnedEventId, OwnedEventId>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(REPLACED_STATE)
+            .bind(serde_json::to_string(event_ids)?)
+            .fetch_all(&self.readers)
+            .await?;
+        rows.into_iter().map(crate::pair_of_events).collect()
     }
 
     async fn create_state_group(

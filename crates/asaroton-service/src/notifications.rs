@@ -2,7 +2,7 @@
 //! yet, overall and per thread.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -399,25 +399,38 @@ impl Services {
         Ok(total)
     }
 
-    /// Only cross an edit if the previous join belongs to the same live
-    /// timeline. A missing or outlying join cannot stop the scan further back.
-    async fn continues_membership(&self, ev: &StoredEvent, user: &UserId) -> Result<bool> {
-        let Some(group) = self.store.state_group_before(ev.event_id()).await? else {
-            return Ok(false);
-        };
-        let key = [(StateEventType::RoomMember, user.to_string())];
-        let previous = self.store.state_at_group_filtered(group, &key).await?;
-        let Some(member) = previous.first() else {
-            return Ok(false);
-        };
-        let Some(prev) = self.store.get_event(&member.event_id).await? else {
-            return Ok(false);
-        };
-        Ok(!prev.outlier
-            && !prev.soft_failed
-            && prev.pdu.room_id() == ev.pdu.room_id()
-            && (1..ev.stream_ordering).contains(&prev.stream_ordering)
-            && joins(&prev, user))
+    /// Which of these joins of the user's, their own, go on from a join: a new name or picture.
+    /// Only one in the same live timeline counts: a missing or outlying join cannot stop the
+    /// scan further back.
+    async fn continued_memberships(
+        &self,
+        own: &[&StoredEvent],
+        user: &UserId,
+    ) -> Result<HashSet<OwnedEventId>> {
+        if own.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let ids: Vec<OwnedEventId> = own.iter().map(|ev| ev.event_id().to_owned()).collect();
+        let replaced = self.store.replaced_state(&ids).await?;
+        let before: Vec<OwnedEventId> = replaced.values().cloned().collect();
+        let before: HashMap<OwnedEventId, StoredEvent> = (self.store.get_events(&before).await?)
+            .into_iter()
+            .map(|ev| (ev.event_id().to_owned(), ev))
+            .collect();
+        Ok(own
+            .iter()
+            .filter(|ev| {
+                let prev = replaced.get(ev.event_id()).and_then(|id| before.get(id));
+                prev.is_some_and(|prev| {
+                    !prev.outlier
+                        && !prev.soft_failed
+                        && prev.pdu.room_id() == ev.pdu.room_id()
+                        && (1..ev.stream_ordering).contains(&prev.stream_ordering)
+                        && joins(prev, user)
+                })
+            })
+            .map(|ev| ev.event_id().to_owned())
+            .collect())
     }
 
     /// Which of the user's own events in `window` mark something as read, and in which thread
@@ -609,7 +622,7 @@ impl Services {
             && let Some(first) = newest.last()
             && Some(first.stream_ordering) == member_since
             && joins(first, user)
-            && self.continues_membership(first, user).await?
+            && !(self.continued_memberships(&[first], user).await?).is_empty()
         {
             let older = self
                 .store
@@ -626,17 +639,15 @@ impl Services {
         // A room-wide receipt may predate a rejoin. The extra page
         // above may also span several profile edits and a real join.
         // Discard all earlier counts and never evaluate hidden replies.
-        for (i, ev) in newest
-            .iter()
-            .take(MAX_SCANNED)
-            .enumerate()
-            .skip(inspect_from)
-        {
-            if joins(ev, user) && !self.continues_membership(ev, user).await? {
-                out = UnreadCounts::default();
-                newest.truncate(i);
-                break;
-            }
+        let own: Vec<&StoredEvent> = (newest.iter().take(MAX_SCANNED).skip(inspect_from))
+            .filter(|ev| joins(ev, user))
+            .collect();
+        let continued = self.continued_memberships(&own, user).await?;
+        let begins = |ev: &StoredEvent| joins(ev, user) && !continued.contains(ev.event_id());
+        let hidden = (newest.iter().take(MAX_SCANNED).skip(inspect_from)).position(begins);
+        if let Some(at) = hidden {
+            out = UnreadCounts::default();
+            newest.truncate(inspect_from + at);
         }
         let window = unread_window(newest, &mut out);
         let mut own_reads = None;

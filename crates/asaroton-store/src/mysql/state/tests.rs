@@ -155,6 +155,15 @@ async fn deep_branches_and_exact_state_keys() {
         store.state_group_before(latest.event_id()).await.unwrap(),
         Some(head)
     );
+    // Further back than one statement goes, and by the exact key.
+    let asked = [&create, &old, &sibling, &latest].map(|pdu| pdu.event_id().to_owned());
+    assert_eq!(
+        store.replaced_state(&asked).await.unwrap(),
+        std::collections::HashMap::from([(
+            latest.event_id().to_owned(),
+            old.event_id().to_owned()
+        )])
+    );
     let ty = StateEventType::from("org.example.state");
     let wanted = [(ty.clone(), lower.clone()), (ty.clone(), upper.clone())];
     let inherited = store.state_at_group_filtered(head, &wanted).await.unwrap();

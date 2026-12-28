@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A soft-failed event is kept and not shown to clients.
+"""A soft-failed event is kept and not shown to clients, and neither is a rejected one.
 
 An event that is allowed where it sits in the room's history, but not by the room's state as
 it is now, is soft-failed: stored, counted in state resolution, handed to other servers that
@@ -9,7 +9,8 @@ the checks for its place in history. Shown to clients, the ban would stop nobody
 
 The lab: Alice on the homeserver, Bob on one mock server and Carol on another share a room.
 Alice bans Bob. Bob's server then sends a message, and a reaction to one of Alice's messages,
-that both name the last event from before the ban as their predecessor.
+that both name the last event from before the ban as their predecessor. Before that, Bob has set
+a topic that he may not set: that event is rejected, and kept as well.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -53,10 +54,10 @@ def run(hs, peers):
     past = sent["event_id"]
     clock = [int(time.time() * 1000)]
 
-    def from_bob(kind, content):
+    def from_bob(kind, content, **more):
         clock[0] += 1000
         ev = {"type": kind, "room_id": room_id, "sender": bob, "content": content, "auth_events": [create, power, joined],
-              "prev_events": [past], "depth": 20, "origin_server_ts": clock[0]}
+              "prev_events": [past], "depth": 20, "origin_server_ts": clock[0], **more}
         event_id, ev = signed_event(mock.name, mock.key, "ed25519:k1", ev)
         st, r = mock.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}", {"origin": mock.name, "origin_server_ts": clock[0], "pdus": [ev], "edus": []})
         assert st == 200, (st, r)
@@ -81,6 +82,18 @@ def run(hs, peers):
     welcome = from_bob("m.room.message", {"msgtype": "m.text", "body": "said as a member"})
     since, got = classic(since)
     check(bodies(got.get("timeline", {}).get("events", [])) == ["said as a member"], "a message of Bob arrives")
+
+    print("-- what Bob may not do")
+    topic = from_bob("m.room.topic", {"topic": "set by Bob"}, state_key="")
+    stored = query(f"SELECT rejected, soft_failed, outlier FROM events WHERE event_id = '{topic}'")
+    check(stored == [[SQL_TRUE, SQL_FALSE, SQL_FALSE]], f"his topic is kept, as rejected ({stored})")
+    since, got = classic(since)
+    check(got == {}, f"no sync tells of it ({got})")
+    for path in ("event", "context"):
+        st, r = hs.req("GET", f"{room}/{path}/{q(topic)}", None, token)
+        check(st == 404, f"/{path} does not hand it out ({st})")
+    st, r = hs.req("GET", f"{room}/context/{q(welcome)}?limit=10", None, token)
+    check(st == 200 and r.get("events_after", []) == [], f"nor is it among the events after an earlier one ({st}, {bodies(r.get('events_after', []))})")
 
     print("-- after the ban")
     st, r = hs.req("POST", f"{room}/ban", {"user_id": bob}, token)
