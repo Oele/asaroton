@@ -174,7 +174,7 @@ def run(hs, peers):
             ("another origin", 401, dict(signed=sender.text([], messages[:1], origin="nobody.invalid"))), ("a time that is a text", 400, dict(signed=sender.text([], messages[:1], origin_server_ts="now"))),
             ("two lists of EDUs", 400, dict(signed=good.replace('"edus":', '"edus":[],"edus":'))), ("events that are no list", 400, dict(signed=good.replace('"pdus":[]', '"pdus":{}'))), ("no JSON", 400, dict(signed=good[:-1])), ("many values in a text that has to be read to check its signature", 413, dict(signed=values, sent=values + " ")),
             ("the signature of another key", 401, dict(signed=good, key=SigningKey.generate())), ("the signature of another body", 401, dict(signed=good, sent=good.replace("{}", '{"n":1}'))),
-            ("more than 20 MB", 413, dict(signed=sender.text([], [edu("org.example", '"' + "x" * 21_000_000 + '"')])))):
+            ("more than 50 MB", 413, dict(signed=sender.text([], [edu("org.example", '"' + "x" * 53_000_000 + '"')])))):
         st, r = sender.put(**request)
         check((st == status or status == 413 and st is None) and sender.synced() == [], f"{what}: refused ({st}, {r.get('errcode')} {r.get('error', '')[:90]})")
     st, r = sender.put(sender.text(ordinary[:50], messages[:100]))

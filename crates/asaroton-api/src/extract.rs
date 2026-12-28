@@ -29,7 +29,7 @@ use ruma::{
             DeserializationError, ErrorKind, FromHttpRequestError, LimitExceededErrorData,
             RetryAfter,
         },
-        federation::authentication::ServerSignatures,
+        federation::{authentication::ServerSignatures, transactions::send_transaction_message},
     },
 };
 
@@ -52,8 +52,12 @@ fn is_upload<T: 'static>() -> bool {
 /// ... from someone not authenticated (login, registration and the like): such bodies are
 /// small, and a large one costs the server before it knows who sent it (tracker #141).
 const MAX_UNAUTHENTICATED_BODY_BYTES: usize = 1024 * 1024;
-/// ... on the federation API: a transaction holds at most 50 PDUs of 64 KiB and 100 EDUs.
+/// ... on the federation API.
 const MAX_FEDERATION_BODY_BYTES: usize = 20 * 1024 * 1024;
+/// ... for a transaction: 50 events of 64 KiB and 100 EDUs, for which there is no limit. The other
+/// server sends it again and again if it is refused, and nothing else until then. Synapse takes as
+/// much.
+const MAX_TRANSACTION_BYTES: usize = 50 * 1024 * 1024;
 /// The largest body an endpoint may ask for as a JSON value ([`Ruma::json`]). A JSON value
 /// takes up to ~40 times the size of its text (a 64 MiB array of zeros took 2.4 GB).
 const MAX_JSON_VALUE_BYTES: usize = 1024 * 1024;
@@ -78,6 +82,8 @@ struct LargeBodies {
     time: Duration,
 }
 
+/// When all of it is taken, other large ones have to come again later, which servers do by
+/// themselves. Small ones never wait.
 static OF_SERVERS: LargeBodies = LargeBodies {
     slots: Semaphore::const_new(512),
     time: Duration::from_mins(1),
@@ -769,7 +775,13 @@ where
         let (mut place, mut upload) = (None, None);
         let bytes = if auth == Auth::Server {
             let bytes;
-            (bytes, place) = federation_body(body, MAX_FEDERATION_BODY_BYTES).await?;
+            let limit =
+                if TypeId::of::<T>() == TypeId::of::<send_transaction_message::v1::Request>() {
+                    MAX_TRANSACTION_BYTES
+                } else {
+                    MAX_FEDERATION_BODY_BYTES
+                };
+            (bytes, place) = federation_body(body, limit).await?;
             bytes
         } else if is_upload::<T>() {
             upload = Some(Upload(Mutex::new(body)));

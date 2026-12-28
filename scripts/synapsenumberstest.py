@@ -10,10 +10,11 @@ an ordinary message into the newer room:
   * the ordinary message arrives at once, and Synapse has to send nothing twice;
   * the to-device message arrives with the number as it was sent;
   * the event is left out;
-  * a to-device message of 3000 levels is left out, and what is sent after it arrives.
+  * a to-device message of 3000 levels is left out, and what is sent after it arrives;
+  * so does what is sent after the device keys of 9 MB of five devices.
 
 Needs Docker with the image of Synapse and `openssl`, without which it is skipped (exit code 77),
-and what scripts/fedlab.py needs. Takes about half a minute. SYNAPSE_IMAGE names another Synapse.
+and what scripts/fedlab.py needs. Takes about a minute. SYNAPSE_IMAGE names another Synapse.
 
 Usage: scripts/synapsenumberstest.py [--keep]
 """
@@ -38,7 +39,7 @@ class Between:
     status, answer)`."""
 
     def __init__(self, hs):
-        self.seen, self.port = [], hs.fed_port
+        self.seen, self.port, self.wait = [], hs.fed_port, 0  # seconds before a transaction goes on
         between = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -48,7 +49,9 @@ class Between:
 
             def do_GET(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                there = http.client.HTTPConnection("127.0.0.1", between.port, timeout=60)
+                if "/v1/send/" in self.path:
+                    time.sleep(between.wait)
+                there = http.client.HTTPConnection("127.0.0.1", between.port, timeout=120)
                 there.request(self.command, self.path, body or None, {k: v for k, v in self.headers.items() if k.lower() in ("authorization", "content-type", "host")})
                 answer = there.getresponse()
                 raw = answer.read()
@@ -198,6 +201,27 @@ def run(hs):
         check(any(nested.encode() in x[3] for x in sent) and signatures(sent), "Synapse passed it on as it was")
         sync()
         check(not any(e["content"].get("mark") == mark for e in inbox), "the message is left out")
+
+        # Synapse takes device keys of any size, and sends those of all devices together.
+        devices = [(there.req("GET", f"{API}/account/whoami", None, s)[1]["device_id"], s)]
+        for _ in range(4):
+            st, r = there.req("POST", f"{API}/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "sam"}, "password": "pwpwpwpw"})
+            assert st == 200, r
+            devices.append((r["device_id"], r["access_token"]))
+        began, between.wait = len(between.seen), 15
+        for name, token in devices:
+            keys = "".join(f'"{kind}:{name}":"{"A" * 43}",' for kind in ("curve25519", "ed25519"))[:-1]
+            st, r = raw_request(there, "POST", f"{API}/keys/upload", f'{{"device_keys":{{"algorithms":[],"device_id":"{name}","keys":{{{keys}}},"n":"{"x" * 9_000_000}","signatures":{{}},"user_id":"{sam}"}}}}', token)
+            assert st == 200, r
+        after = send("11", "after the device keys")
+        arrived = wait_for(lambda: here(rooms["11"], after), 120, 0.5)
+        between.wait = 0
+        # What was sent is noted when it is answered, which may be after the message is here.
+        wait_for(lambda: any(b"after the device keys" in x[3] for x in between.sent(began)), 60)
+        sent = between.sent(began)
+        largest = max((len(x[3]) for x in sent), default=0)
+        check(largest > 30_000_000, f"five devices with keys of 9 MB come in a transaction of {largest / 1e6:.0f} MB")
+        check(arrived and all(status == 200 for *_, status, _ in sent), f"what is sent after them arrives ({[(len(x[3]), x[4]) for x in sent]})")
 
 
 # What is here of an event with such a number.
