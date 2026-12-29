@@ -94,9 +94,11 @@ def scenario(backend, binary, work):
 
         # Only the disposable fixture is stopped and rotated. Starting without an
         # active key exercises the normal homeserver key-generation and publication path.
+        # The row of the old key is younger than what it signed, as after a move from Synapse.
         local.stop()
-        run_sql(backend, fixture, 'source', 'UPDATE server_signing_keys SET expired_ts='+
-                str(int(time.time()*1000))+' WHERE expired_ts IS NULL')
+        now = str(int(time.time()*1000))
+        run_sql(backend, fixture, 'source', 'UPDATE server_signing_keys SET created_ts='+now+
+                ', expired_ts='+now+' WHERE expired_ts IS NULL')
         local.start(binary=binary)
         rotated = keys(local)
         (current, current_public), = rotated['verify_keys'].items()

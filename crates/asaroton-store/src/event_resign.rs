@@ -23,14 +23,12 @@ pub trait EventResignStore: Send + Sync {
 pub(crate) struct HistoricalKey {
     pub(crate) key_id: String,
     seed_b64: String,
-    created_ts: i64,
     expired_ts: i64,
 }
 
 pub(crate) struct Verifier {
     id: String,
     public: Base64,
-    created_ts: i64,
     expired_ts: i64,
 }
 
@@ -44,7 +42,6 @@ impl HistoricalKey {
         Ok(Verifier {
             id: self.key_id,
             public: key.public_key(),
-            created_ts: self.created_ts,
             expired_ts: self.expired_ts,
         })
     }
@@ -138,7 +135,9 @@ impl Candidate {
         let bytes = signing::signable_string(&redacted);
         let timestamp = i64::from(raw.get("origin_server_ts")?.as_integer()?);
         if !keys.iter().any(|key| {
-            if !(key.created_ts..=key.expired_ts).contains(&timestamp) {
+            // Its row can be younger than the key: one that came from Synapse has the time of the
+            // import there. That it existed is what the signature shows.
+            if timestamp > key.expired_ts {
                 return false;
             }
             let Some(sig) = signatures
@@ -283,7 +282,7 @@ macro_rules! resign_store {
                     return Ok(true);
                 }
                 let trusted: Vec<HistoricalKey> = sqlx::query_as(concat!(
-                    "SELECT ", $key, " AS key_id,seed_b64,created_ts,expired_ts
+                    "SELECT ", $key, " AS key_id,seed_b64,expired_ts
                      FROM server_signing_keys WHERE expired_ts IS NOT NULL"))
                     .fetch_all(&mut *tx).await?;
                 let verifiers = trusted
@@ -364,12 +363,13 @@ mod tests {
         let current = SigningKey::generate("new").unwrap();
         let other_server = server_name!("elsewhere.test");
         let other_key = SigningKey::generate("other").unwrap();
-        let historical = [Verifier {
-            id: retired.key_id().to_string(),
-            public: retired.public_key(),
-            created_ts: 50,
-            expired_ts: 150,
-        }];
+        let [historical, ended_before] = [100, 99].map(|expired_ts| {
+            [Verifier {
+                id: retired.key_id().to_string(),
+                public: retired.public_key(),
+                expired_ts,
+            }]
+        });
         for version in [RoomVersionId::V1, RoomVersionId::V11, RoomVersionId::V12] {
             let rules = room_version::rules(&version).unwrap();
             let room = if version == RoomVersionId::V12 {
@@ -406,6 +406,10 @@ mod tests {
             assert!(matches!(
                 row.consider(local, &current, &historical, Some(100)),
                 Decision::Skip
+            ));
+            assert!(matches!(
+                row.consider(local, &current, &ended_before, None),
+                Decision::Unverified
             ));
             let Decision::Add(signed) = row.consider(local, &current, &historical, Some(101))
             else {
