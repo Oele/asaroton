@@ -12,6 +12,7 @@ not here, one by one. On a throwaway server with mock servers:
     has none. What rests on an event of that server waits with it, and when the room goes on without
     them after a while, a warning names each, and a later look at that state brings them in. An event
     with a wrong signature, or without one, is left out at once;
+  * a room does not wait for ever when the state lacks another such event each time;
   * in a quiet room, where no next event comes, this server asks again by itself for what had to
     wait, also after a restart, and when the other server could not say what came before it, but
     not a server that the room shuts out by then, nor about a room that nobody here is in;
@@ -51,7 +52,7 @@ def fails(status, code="M_UNKNOWN"):
 
 def run(hs, peers):
     # The first is the notary too.
-    far, late, quiet, silent = peers["far"], peers["late"], peers["quiet"], peers["silent"]
+    far, late, quiet, silent, mute = (peers[label] for label in ("far", "late", "quiet", "silent", "mute"))
     notary = [NO_KEYS]
     far.routes.append((re.compile(r"/_matrix/key/v2/query/"), lambda handler, _match: handler.answer(*notary[0])))
     alice, a = hs.register("alice")
@@ -118,7 +119,7 @@ def run(hs, peers):
     check(took == {} and here == [events[0], events[2]], f"its server answers: they come in with the next look at that state ({took}, {here})")
 
     print("-- a signature that is wrong, or that is not there")
-    for how, server in (("wrong", quiet), ("not there", peers["mute"])):
+    for how, server in (("wrong", quiet), ("not there", mute)):
         there, bob = fresh()
         join = there.member(f"@eve:{server.name}", "join", by=server)
         if server is quiet:
@@ -131,6 +132,19 @@ def run(hs, peers):
         took = there.after_gap(bob)
         joined = there.joined()
         check(took == {} and new in joined and f"@eve:{server.name}" not in joined, f"{how}: that event is left out at once ({took})")
+
+    print("-- another part that cannot be had, each time")
+    there, bob = fresh()
+    began, waited, n = time.monotonic(), 0, 0
+    while waited < 4 * PATIENCE:
+        there.member(f"@user{n}:{mute.name}", "join", by=mute)
+        there.say(bob, "in the gap")
+        took = there.after_gap(bob)
+        waited, n = time.monotonic() - began, n + 1
+        if took == {}:
+            break
+        time.sleep(PATIENCE / 5)
+    check(took == {} and n > 2 and waited > PATIENCE, f"the room goes on after {waited:.0f} s and {n} of them ({took})")
 
     print("-- nothing else is said")
     for how, kind, answer in (("the state", "state_ids", fails(503)), ("a part of it", "ban", fails(429, "M_LIMIT_EXCEEDED")), ("what came before", "missing", hang_up)):

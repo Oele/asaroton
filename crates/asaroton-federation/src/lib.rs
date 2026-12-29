@@ -121,6 +121,8 @@ pub struct Federation {
     >,
     /// Events of a state after a gap that could not be had, and since when.
     state_lacks: dashmap::DashMap<ruma::OwnedEventId, std::time::Instant>,
+    /// Rooms that waited for such events, and since when.
+    state_waits: dashmap::DashMap<ruma::OwnedRoomId, std::time::Instant>,
     /// Auth events a server could not give us, and when that was last tried.
     auth_misses: dashmap::DashMap<(ruma::OwnedServerName, ruma::OwnedEventId), std::time::Instant>,
     /// Events refused since the last hourly report because they were for a room this server
@@ -207,6 +209,7 @@ impl Federation {
             history: backfill::History::default(),
             state_after_cache: dashmap::DashMap::new(),
             state_lacks: dashmap::DashMap::new(),
+            state_waits: dashmap::DashMap::new(),
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
@@ -252,6 +255,9 @@ impl Federation {
                     cache_owner.state_after_cache.clear();
                     cache_owner
                         .state_lacks
+                        .retain(|_, at| at.elapsed() < std::time::Duration::from_hours(24));
+                    cache_owner
+                        .state_waits
                         .retain(|_, at| at.elapsed() < std::time::Duration::from_hours(24));
                     cache_owner
                         .auth_misses

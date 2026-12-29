@@ -2503,7 +2503,7 @@ impl Federation {
                 let given = tokio::time::timeout_at(until, given).await;
                 match given.map_err(too_late)? {
                     Err(e @ Error::Unverified(_)) => {
-                        self.may_go_without(event_id, e, lacking)?;
+                        self.may_go_without(room_id, event_id, e, lacking)?;
                         whole = false;
                         None
                     }
@@ -2531,7 +2531,7 @@ impl Federation {
                     Ok(Some(event)) => self.state_with(state, &event, rules).await?,
                     Ok(None) => state,
                     Err(e @ Error::Unverified(_)) => {
-                        self.may_go_without(event_id, e, lacking)?;
+                        self.may_go_without(room_id, event_id, e, lacking)?;
                         whole = false;
                         state
                     }
@@ -2646,12 +2646,25 @@ impl Federation {
 
     /// Whether the state after a gap may do without an event that cannot be had, for a reason that
     /// may pass: `why`, which is given back if not. Such an event holds up what comes after the gap
-    /// for some time. Then the room goes on: the server of the event may be gone for good.
-    fn may_go_without(&self, id: &ruma::EventId, why: Error, lacking: Lacking) -> Result<()> {
+    /// for some time. Then the room goes on: the server of the event may be gone for good. So it does
+    /// when the room has waited twice as long for one such event after another.
+    fn may_go_without(
+        &self,
+        room_id: &RoomId,
+        id: &ruma::EventId,
+        why: Error,
+        lacking: Lacking,
+    ) -> Result<()> {
         if lacking == Lacking::Waits {
-            let since =
-                *(self.state_lacks.entry(id.to_owned())).or_insert_with(std::time::Instant::now);
-            if since.elapsed() < self.first_recheck_delay() * 5 {
+            let now = std::time::Instant::now();
+            let patience = self.first_recheck_delay() * 5;
+            let since = *self.state_lacks.entry(id.to_owned()).or_insert(now);
+            let mut room = self.state_waits.entry(room_id.to_owned()).or_insert(now);
+            // Another gap, later on.
+            if room.elapsed() >= patience * 6 {
+                *room = now;
+            }
+            if since.elapsed() < patience && room.elapsed() < patience * 2 {
                 return Err(why);
             }
         }
@@ -2742,7 +2755,7 @@ impl Federation {
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) if e.may_pass() => {
                     left_out.insert(id.clone());
-                    if let Err(e) = self.may_go_without(&id, e, Lacking::Waits) {
+                    if let Err(e) = self.may_go_without(room_id, &id, e, Lacking::Waits) {
                         lacking = Some(e);
                         unanswered += 1;
                         if unanswered > MAX_STATE_UNANSWERED {
@@ -2775,7 +2788,7 @@ impl Federation {
                 }
                 Err(e) if e.is_local() => return Err(e),
                 Err(e @ Error::Unverified(_)) => {
-                    if let Err(e) = self.may_go_without(&id, e, unverified) {
+                    if let Err(e) = self.may_go_without(room_id, &id, e, unverified) {
                         lacking = Some(e);
                     }
                     left_out.insert(id);

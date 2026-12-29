@@ -634,11 +634,11 @@ administration API shows none and finds nobody by them: look them up in MAS.
   server. While a part of it cannot be fetched or checked (a server that is too busy, or one that
   does not answer for its keys, also when a notary has none of them), new events of that room wait
   rather than being judged by half a state, for at most five times
-  `federation.unchecked_event_retry_secs`. Then the room goes on without that part, and a warning
-  "going on without an event of the state after a gap" names each event that is left out.
-  The next event of the room brings in those that wait. When none comes, Asaroton asks for them
-  again by itself, at the times given above: for the last twenty that a server sent for a room,
-  as these bring in the ones before them.
+  `federation.unchecked_event_retry_secs`, or ten times that when each new event lacks yet another
+  part. Then the room goes on without it, and a warning "going on without an event of the state
+  after a gap" names each event that is left out. The next event of the room brings in those that
+  wait. When none comes, Asaroton asks for them again by itself, at the times given above: for the
+  last twenty that a server sent for a room, as these bring in the ones before them.
 - Once, from ten minutes after the first start of the version that brings it, Asaroton compares
   the state of each room that it shares with other servers with what one of them has: the state
   before an event which that server sent itself. It asks about one room at a time, with ten
