@@ -1298,10 +1298,11 @@ South-East Asia); double-quoted phrases are matched as one substring. The index 
 term shorter than three characters: PostgreSQL then reads the text of all messages in the rooms
 that are searched, in our measurement a second for half a million, which is what a term costs
 that a tenth of the messages have. SQLite and MySQL have no such index and read them for every
-term. The plain text is stored from the moment substring search is
-enabled; run `asaroton --config ... search-backfill` once (safe while the server runs) to cover
-older messages. Expect the text plus its trigram index to add roughly a third to the size of the
-search table.
+term. In rooms that the user left, or whose history can hide something from a member, the matches
+are gone through up to twice more, to find those that the user may see. The plain text is stored
+from the moment substring search is enabled; run `asaroton --config ... search-backfill` once (safe
+while the server runs) to cover older messages. Expect the text plus its trigram index to add
+roughly a third to the size of the search table.
 
 Filters on what a message is (`contains_url`, and the `net.oele.search_filters` extension's
 message kinds and links; see docs/spec-coverage.md) read each matching event's JSON at query
