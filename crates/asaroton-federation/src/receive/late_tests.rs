@@ -3,14 +3,17 @@
 use std::{collections::HashMap, time::Duration};
 
 use asaroton_core::Pdu;
-use ruma::{OwnedEventId, UserId, api::client::room::create_room::v3::RoomPreset, user_id};
+use ruma::{
+    OwnedEventId, UserId, api::client::room::create_room::v3::RoomPreset, events::StateEventType,
+    user_id,
+};
 use serde_json::json;
 
 use super::{
     Outcome,
     beyond_gap_tests::{MEMBER, Room, gap, is},
 };
-use crate::{join::resident_tests::Remote, left_out::LeftOutEvent};
+use crate::{around::state_map, join::resident_tests::Remote, left_out::LeftOutEvent};
 
 /// A public room after a gap, with a moderator and a member of the other server. Returns what came
 /// first after the gap.
@@ -136,4 +139,39 @@ async fn there_is_a_pause_between_our_events(pool: sqlx::PgPool) {
     // It waits for its time.
     assert!(room.fed.knows_left_out(&room.id, &first));
     assert_eq!(room.listed().await, [first]);
+}
+
+/// Who came in with what was left out wrote something that waited for it, and has no state here. To
+/// take in what comes after that, what came late is looked at, and then the states of the branches:
+/// each of the two takes a place for whole states, and there is one.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn an_event_after_one_that_waited_is_taken_in(pool: sqlx::PgPool) {
+    let (bob, mal) = (user_id!("@bob:remote.test"), user_id!("@mal:remote.test"));
+    let one = user_id!("@one:one.test");
+    let (mut room, first) = after_gap(pool, bob, mal).await;
+    let join = room.joined_in_gap(one).await;
+    room.lacks(&first, &[&join]).await;
+    room.fed.heard_from(&room.id, one.server_name());
+    room.has_all(&first).await;
+
+    let hello = json!({ "msgtype": "m.text", "body": "hello" });
+    let state = room.state().await;
+    let waited = room.event((one, "m.room.message", None), &hello, &first, &state);
+    let next = room.event(
+        (bob, "m.room.message", None),
+        &hello,
+        waited.event_id(),
+        &state,
+    );
+    room.set_aside(waited).await;
+    let taken = tokio::time::timeout(Duration::from_secs(20), room.after_gap(&next, &state));
+    let outcome = taken.await.expect("it waits for itself");
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+    // The state after it has who came in.
+    let store = &room.fed.services.store;
+    let next = store.get_event(next.event_id()).await.unwrap().unwrap();
+    let after = store.state_at_group(next.state_group.unwrap()).await;
+    let after = state_map(after.unwrap());
+    let place = (StateEventType::RoomMember, one.to_string());
+    assert_eq!(after.get(&place).map(|id| &**id), Some(join.event_id()));
 }

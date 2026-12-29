@@ -248,7 +248,7 @@ impl Incoming {
 enum After {
     Group(StateGroupId),
     /// It is stored without one, with the states after its own prev events.
-    Outlier(Pdu, Vec<(StateGroupId, i64)>),
+    Outlier(Pdu, Vec<StateGroupId>),
     /// As another server told it.
     Told(StateMap<OwnedEventId>),
 }
@@ -2199,7 +2199,8 @@ impl Federation {
                 return Ok((self.before_from_group(room_id, group).await?, None));
             }
         }
-        // What is not known here is asked for first: nobody is waited for with a place.
+        // What is not known here is asked for first, and what came late is looked at, which can take
+        // a place of its own: nobody is waited for with a place.
         let mut afters = Vec::new();
         for prev_id in pdu.prev_events() {
             let stored = self.services.store.get_event(prev_id).await?;
@@ -2222,7 +2223,13 @@ impl Federation {
                     match stored.zip(groups) {
                         // Known but without state (rejected or outlier): the state after its own
                         // prev events tells what it was before it.
-                        Some((prev, groups)) => After::Outlier(prev.pdu, groups),
+                        Some((prev, groups)) => {
+                            let mut before = Vec::new();
+                            for (group, at) in groups {
+                                before.push(self.with_late_state(room_id, rules, group, at).await?);
+                            }
+                            After::Outlier(prev.pdu, before)
+                        }
                         None => After::Told(
                             self.remote_state_after(origin, room_id, prev_id, rules, arrival)
                                 .await?,
@@ -2293,8 +2300,7 @@ impl Federation {
                 After::Group(group) => self.add_state(&place, &mut states, group).await?,
                 After::Outlier(event, groups) => {
                     let mut before = States::default();
-                    for (group, at) in groups {
-                        let group = self.with_late_state(room_id, rules, group, at).await?;
+                    for group in groups {
                         self.add_state(&place, &mut before, group).await?;
                     }
                     let state = self.resolve_all(room_id, rules, &before, &[]).await?;

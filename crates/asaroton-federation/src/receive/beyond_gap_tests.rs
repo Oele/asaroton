@@ -187,6 +187,11 @@ impl Room {
     pub(super) async fn in_gap(&self, event: Pdu, state: &mut StateMap) {
         let (kind, key) = event.state_tuple().unwrap();
         state.insert((kind, key.to_owned()), event.event_id().to_owned());
+        self.set_aside(event).await;
+    }
+
+    /// Stores an event without a state.
+    pub(super) async fn set_aside(&self, event: Pdu) {
         let event = PersistEvent {
             pdu: event,
             state: EventState::Outlier,
