@@ -248,7 +248,8 @@ def run(hs, peers):
     st, body, _, took = fetch(hs, token, f"{download}/announced")
     sent = peer.sent.get("announced", 0)
     check(too_large(st, body, 502), f"a remote file announced as larger than the limit is refused ({st} {body if isinstance(body, dict) else ''})")
-    check(sent <= 8 * MIB and took < 5, f"without reading it ({sent // MIB} MiB sent, {took:.1f} s)")
+    # The system takes up to 20 MiB from the other server before this one hangs up.
+    check(sent <= (4 + 16) * MIB and took < 5, f"without reading it ({sent // MIB} MiB sent, {took:.1f} s)")
     check(peer.hits.count(("legacy", "announced")) == 1, f"or asking for it again ({peer.hits.count(('legacy', 'announced'))} times)")
 
     for media_id, how in [("endless", "the legacy endpoint"), ("authendless", "the authenticated endpoint")]:
