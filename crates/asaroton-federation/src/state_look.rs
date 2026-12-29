@@ -208,7 +208,7 @@ impl Federation {
             match self.fetch_event(server, id, &rules).await {
                 Ok(event) => theirs.extend(Theirs::new(room_id, &event, false)),
                 Err(e) if e.is_local() => return Err(e),
-                Err(Error::Unverified(_)) => unread += 1,
+                Err(Error::Unverified(..)) => unread += 1,
                 // The server is not to be had any more.
                 Err(e) if e.may_pass() => {
                     unread += rest;

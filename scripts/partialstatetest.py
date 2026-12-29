@@ -12,6 +12,9 @@ not here, one by one. On a throwaway server with mock servers:
     has none. What rests on an event of that server waits with it, and when the room goes on without
     them after a while, a warning names each, and a later look at that state brings them in. An event
     with a wrong signature, or without one, is left out at once;
+  * a server to which nothing has got through for more than a day is not waited for: the room goes on
+    at once, with the same warnings, and a later look at that state brings in what belongs to it. It
+    is waited for when it has been failing for an hour, or when nothing was ever sent to it;
   * a room does not wait for ever when the state lacks another such event each time;
   * in a quiet room, where no next event comes, this server asks again by itself for what had to
     wait, also after a restart, and when the other server could not say what came before it, but
@@ -27,7 +30,7 @@ Usage: scripts/partialstatetest.py
 """
 import re, socket, time
 
-from fedlab import RoomThere, check, run_lab, wait_for
+from fedlab import RoomThere, base, changed, check, run_lab, wait_for
 
 RETRY_SECS = 2
 # How long an event that cannot be had holds up a room: five times as long.
@@ -36,6 +39,7 @@ PATIENCE = 5 * RETRY_SECS
 KEY_PAUSE = 5
 NO_KEYS = 503, {"errcode": "M_UNKNOWN", "error": "mock"}
 HAS_NONE = 200, {"server_keys": []}
+LABELS = "far", "late", "quiet", "silent", "mute", "gone"
 
 
 def hang_up(handler):
@@ -50,9 +54,16 @@ def fails(status, code="M_UNKNOWN"):
     return lambda handler: handler.answer(status, {"errcode": code, "error": "mock"})
 
 
+def failing(server, hours):
+    """Nothing that is sent to it has got through for so long; the next try is an hour away."""
+    now = int(time.time() * 1000)
+    changed(f"INSERT INTO {base('federation_destinations')} (destination, failure_ts, retry_last_ts, retry_interval_ms)"
+            f" VALUES ('{server.name}', {now - hours * 3_600_000}, {now}, 3600000)")
+
+
 def run(hs, peers):
     # The first is the notary too.
-    far, late, quiet, silent, mute = (peers[label] for label in ("far", "late", "quiet", "silent", "mute"))
+    far, late, quiet, silent, mute, gone = (peers[label] for label in LABELS)
     notary = [NO_KEYS]
     far.routes.append((re.compile(r"/_matrix/key/v2/query/"), lambda handler, _match: handler.answer(*notary[0])))
     alice, a = hs.register("alice")
@@ -103,6 +114,7 @@ def run(hs, peers):
         there.push(there.say(rae, "rae", by=server, auth=there.before[events[2]]))
         check("rae" not in there.said(), f"{how}: who was banned in it is not")
 
+    failing(silent, hours=1)
     there, bob, lou, rae, events, took = with_silent(silent)
     check(bool(took.get("error")), f"a server that stays silent: the room waits ({str(took)[:100]})")
     came = wait_for(lambda: new in there.joined(), 3 * PATIENCE)
@@ -117,6 +129,37 @@ def run(hs, peers):
     state = there.here()
     here = [state.get(("m.room.member", user)) for user in (lou, rae)]
     check(took == {} and here == [events[0], events[2]], f"its server answers: they come in with the next look at that state ({took}, {here})")
+
+    print("-- a server that has been gone for long")
+    failing(gone, hours=30)
+    for server in (gone, mute):
+        for how in ("its own event", "the ban of its user"):
+            there, bob = fresh()
+            server.keys_answer = NO_KEYS
+            rae = f"@rae:{server.name}"
+            there.member(new, "join")
+            at_gap = there.member(rae, "join", by=server)
+            if how != "its own event":
+                at_gap = there.member(bob, "ban", rae)
+            took = there.after_gap(bob)
+            if server is mute:
+                check(bool(took.get("error")) and there.here() == there.state, f"{how} at the gap, nothing known of the server: the room waits ({str(took)[:100]})")
+                continue
+            joined = there.joined()
+            check(took == {} and new in joined and rae not in joined, f"{how} at the gap: the room goes on at once ({took})")
+            check(any(at_gap in line for line in hs.log_lines("going on without an event of the state after a gap")), f"{how}: and the log names it")
+    there, bob, lou, rae, events, took = with_silent(gone)
+    joined = there.joined()
+    check(took == {} and new in joined and lou not in joined, f"in the state after the gap: the room goes on at once ({took})")
+    warned = hs.log_lines("going on without an event of the state after a gap")
+    named = [any(event in line for line in warned) for event in events]
+    check(named == [True] * 3, f"the log names what is left out ({named})")
+    gone.keys_answer = None
+    time.sleep(KEY_PAUSE)
+    took = there.after_gap(bob, there.gap)
+    state = there.here()
+    here = [state.get(("m.room.member", user)) for user in (lou, rae)]
+    check(took == {} and here == [events[0], events[2]], f"its server answers after all: they come in with the next look at that state ({took}, {here})")
 
     print("-- a signature that is wrong, or that is not there")
     for how, server in (("wrong", quiet), ("not there", mute)):
@@ -229,4 +272,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["far", "late", "quiet", "silent", "mute"], run, f"unchecked_event_retry_secs = {RETRY_SECS}")
+    run_lab(list(LABELS), run, f"unchecked_event_retry_secs = {RETRY_SECS}")

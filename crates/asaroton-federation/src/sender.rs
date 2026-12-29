@@ -49,6 +49,8 @@ const MAX_EDUS: usize = 100;
 const MAX_ITEMS: usize = MAX_PDUS + MAX_EDUS;
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_hours(1);
+/// For how long nothing gets through to a server that is gone for long.
+const LONG_GONE: Duration = Duration::from_hours(24);
 /// A local storage failure does not change the destination's retry interval.
 pub(crate) const STORE_RETRY: Duration = Duration::from_secs(5);
 /// Contact from a destination brings its next try forward at most once in this time, so a
@@ -233,6 +235,19 @@ pub fn start(fed: Arc<Federation>) {
 }
 
 impl Federation {
+    /// Whether a server is known to be gone for long (see [`long_gone`]).
+    pub(crate) async fn is_gone_for_long(
+        &self,
+        server: &ServerName,
+    ) -> asaroton_store::Result<bool> {
+        let state = self.services.store.destination_state(server).await?;
+        Ok(long_gone(
+            &state,
+            self.sender.last_contact(server),
+            now_ts(),
+        ))
+    }
+
     /// Wake the ordinary sender after an administrator clears a destination's retry timer.
     pub fn resume_destination(self: &Arc<Self>, destination: &ServerName) {
         self.sender.notify(self, destination, false);
@@ -811,6 +826,13 @@ fn contact_opens_in(
 /// Whether the destination contacted us after the attempt that failed last.
 fn contacted_since_failure(contact: Option<Ts>, state: &DestinationState) -> bool {
     matches!((contact, state.retry_last_ts), (Some(contact), Some(failed)) if contact > failed)
+}
+
+/// Whether nothing gets through to a server for a day, and it was not heard either. Of a server that
+/// nothing is sent to, that is not known.
+fn long_gone(state: &DestinationState, contact: Option<Ts>, now: Ts) -> bool {
+    let long_ago = now - i64::try_from(LONG_GONE.as_millis()).unwrap_or(i64::MAX);
+    state.failure_ts.is_some_and(|since| since < long_ago) && contact.is_none_or(|at| at < long_ago)
 }
 
 /// The time left before a failing destination may be tried again.
@@ -1527,6 +1549,23 @@ mod tests {
         let saved = store.destination_state(peer).await.unwrap();
         assert_eq!(saved, state);
         assert_eq!(saved.last_failure.as_deref(), Some("temporary failure"));
+    }
+
+    #[test]
+    fn a_server_is_long_gone_when_it_fails_for_a_day_and_is_not_heard() {
+        let (now, hour) = (1_800_000_000_000, 3_600_000);
+        let failing = |since: i64| DestinationState {
+            failure_ts: Some(now - since * hour),
+            // It is tried again every hour.
+            retry_last_ts: Some(now - hour),
+            last_successful_ts: Some(now - since * hour),
+            ..DestinationState::default()
+        };
+        assert!(long_gone(&failing(25), None, now));
+        assert!(long_gone(&failing(25), Some(now - 25 * hour), now));
+        assert!(!long_gone(&failing(25), Some(now - hour), now));
+        assert!(!long_gone(&failing(23), None, now));
+        assert!(!long_gone(&DestinationState::default(), None, now));
     }
 
     #[test]

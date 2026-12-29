@@ -272,6 +272,14 @@ fn late_state(origin: &ServerName, event_id: &ruma::EventId) -> Error {
     Error::Transport(origin.to_owned(), why)
 }
 
+fn go_without(id: &ruma::EventId, why: &Error) {
+    tracing::warn!(event_id = %id, error = %why, "going on without an event of the state after a gap");
+}
+
+fn go_without_citing(id: &ruma::EventId, cited: &ruma::EventId) {
+    tracing::warn!(event_id = %id, auth_event = %cited, "going on without an event of the state after a gap: it cannot be checked without one that it cites");
+}
+
 /// The event, if it is one of the room.
 pub(crate) fn of_room(pdu: Pdu, room_id: &RoomId) -> Result<Pdu> {
     if pdu.room_id() == room_id {
@@ -643,7 +651,7 @@ impl Federation {
                             tracing::warn!(%origin, %room_id, error = %e, "failed to process PDU");
                         }
                         if let Some(id) = event_id_hint {
-                            if matches!(e, Error::Waits(_) | Error::Unverified(_)) {
+                            if matches!(e, Error::Waits(_) | Error::Unverified(..)) {
                                 self.come_back_to(origin, &room_id, &id).await;
                             }
                             results.insert(id, Err(e.to_string()));
@@ -846,7 +854,7 @@ impl Federation {
             .await;
         let pdu = match verified {
             // Only for a server in a room that we are in too is it looked at again later.
-            Err(Error::Unverified(why))
+            Err(Error::Unverified(why, _))
                 if !services.store.server_in_room(room_id, origin).await?
                     || !self.we_are_in_room(room_id).await? =>
             {
@@ -1079,7 +1087,7 @@ impl Federation {
                     if e.is_local() {
                         e
                     } else if e.may_pass() || unheard {
-                        Error::Unverified(why)
+                        Error::Unverified(why, Some(server.clone()))
                     } else {
                         Error::Rejected(why)
                     }
@@ -2496,15 +2504,16 @@ impl Federation {
         let stored = self.services.store.get_event(event_id).await?;
         let known = stored.is_some();
         let mut whole = true;
-        let event = match stored {
+        let mut left_out = HashSet::new();
+        let mut without = None;
+        let mut event = match stored {
             Some(stored) => Some(of_room(stored.pdu, room_id)?),
             None => {
                 let given = self.state_event_at_gap(origin, room_id, event_id, rules);
                 let given = tokio::time::timeout_at(until, given).await;
                 match given.map_err(too_late)? {
-                    Err(e @ Error::Unverified(_)) => {
-                        self.may_go_without(room_id, event_id, e, lacking)?;
-                        whole = false;
+                    Err(e @ Error::Unverified(..)) => {
+                        without = Some(self.may_go_without(room_id, event_id, e, lacking).await?);
                         None
                     }
                     given => given?,
@@ -2515,13 +2524,24 @@ impl Federation {
             Some(create) if create.is_create() => StateMap::new(),
             _ => {
                 let left = until.saturating_duration_since(tokio::time::Instant::now());
-                let (state, all) = self
+                let state;
+                (state, left_out) = self
                     .fetch_state_before(origin, room_id, event_id, rules, left, lacking)
                     .await?;
-                whole &= all;
+                whole &= left_out.is_empty();
                 state
             }
         };
+        // Only now is it sure that the room goes on.
+        if let Some(why) = &without {
+            go_without(event_id, why);
+            whole = false;
+        }
+        let mut cites = event.iter().flat_map(Pdu::auth_events);
+        if let Some(cited) = cites.find(|id| left_out.contains(*id)) {
+            go_without_citing(event_id, cited);
+            event = None;
+        }
         let state = match event {
             Some(event) if known => self.state_with(state, &event, rules).await?,
             Some(event) => {
@@ -2530,8 +2550,9 @@ impl Federation {
                 match kept.map_err(too_late)? {
                     Ok(Some(event)) => self.state_with(state, &event, rules).await?,
                     Ok(None) => state,
-                    Err(e @ Error::Unverified(_)) => {
-                        self.may_go_without(room_id, event_id, e, lacking)?;
+                    Err(e @ Error::Unverified(..)) => {
+                        let why = self.may_go_without(room_id, event_id, e, lacking).await?;
+                        go_without(event_id, &why);
                         whole = false;
                         state
                     }
@@ -2618,7 +2639,7 @@ impl Federation {
             return Err(if e.is_local() {
                 e
             } else {
-                Error::Unverified(e.to_string())
+                Error::Unverified(e.to_string(), None)
             });
         }
         let rejected = (self.outlier_is_rejected(&event, room_id, rules).await?).map_err(|id| {
@@ -2645,17 +2666,26 @@ impl Federation {
     }
 
     /// Whether the state after a gap may do without an event that cannot be had, for a reason that
-    /// may pass: `why`, which is given back if not. Such an event holds up what comes after the gap
-    /// for some time. Then the room goes on: the server of the event may be gone for good. So it does
-    /// when the room has waited twice as long for one such event after another.
-    fn may_go_without(
+    /// may pass: `why`, which is given back, as an error if not. Such an event holds up what comes
+    /// after the gap for some time. Then the room goes on: the server of the event may be gone for
+    /// good. So it does when the room has waited twice as long for one such event after another.
+    ///
+    /// A server that is known to be gone for long is not waited for. Large rooms have members on many
+    /// of those, and after an outage of this server each of these rooms has a gap.
+    async fn may_go_without(
         &self,
         room_id: &RoomId,
         id: &ruma::EventId,
         why: Error,
         lacking: Lacking,
-    ) -> Result<()> {
-        if lacking == Lacking::Waits {
+    ) -> Result<Error> {
+        let gone = match &why {
+            Error::Unverified(_, Some(server)) if lacking == Lacking::Waits => {
+                self.is_gone_for_long(server).await?
+            }
+            _ => false,
+        };
+        if lacking == Lacking::Waits && !gone {
             let now = std::time::Instant::now();
             let patience = self.first_recheck_delay() * 5;
             let since = *self.state_lacks.entry(id.to_owned()).or_insert(now);
@@ -2668,15 +2698,14 @@ impl Federation {
                 return Err(why);
             }
         }
-        tracing::warn!(event_id = %id, error = %why, "going on without an event of the state after a gap");
-        Ok(())
+        Ok(why)
     }
 
-    /// The state of the room just before an event: `/state_ids` from the origin, and whether it is
-    /// whole. Makes sure we have all those events (persisting them as outliers), or fails when one
-    /// is not to be had for now, or cannot be checked; what is not valid, or what the origin does
-    /// not have, is left out. What has arrived is stored all the same, so that a next try has less
-    /// to ask for.
+    /// The state of the room just before an event: `/state_ids` from the origin, and the events
+    /// that it goes without. Makes sure we have all others (persisting them as outliers), or fails
+    /// when one is not to be had for now, or cannot be checked; what is not valid, or what the
+    /// origin does not have, is left out. What has arrived is stored all the same, so that a next
+    /// try has less to ask for.
     async fn fetch_state_before(
         &self,
         origin: &ServerName,
@@ -2685,7 +2714,7 @@ impl Federation {
         rules: &RoomVersionRules,
         time: std::time::Duration,
         unverified: Lacking,
-    ) -> Result<(StateMap<OwnedEventId>, bool)> {
+    ) -> Result<(StateMap<OwnedEventId>, HashSet<OwnedEventId>)> {
         let until = tokio::time::Instant::now() + time;
         let req = get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned());
         // Event IDs only: 64 MiB holds a million of them (#156).
@@ -2738,6 +2767,8 @@ impl Federation {
         let mut lacking = None;
         // What is not to be had now, and what cites that and cannot be checked without it.
         let mut left_out: HashSet<OwnedEventId> = HashSet::new();
+        // Told when the room does go on.
+        let mut without: Vec<(OwnedEventId, Error)> = Vec::new();
         loop {
             let Ok(next) = tokio::time::timeout_at(until, results.next()).await else {
                 lacking = Some(late_state(origin, event_id));
@@ -2755,11 +2786,14 @@ impl Federation {
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) if e.may_pass() => {
                     left_out.insert(id.clone());
-                    if let Err(e) = self.may_go_without(room_id, &id, e, Lacking::Waits) {
-                        lacking = Some(e);
-                        unanswered += 1;
-                        if unanswered > MAX_STATE_UNANSWERED {
-                            break;
+                    match self.may_go_without(room_id, &id, e, Lacking::Waits).await {
+                        Ok(why) => without.push((id, why)),
+                        Err(e) => {
+                            lacking = Some(e);
+                            unanswered += 1;
+                            if unanswered > MAX_STATE_UNANSWERED {
+                                break;
+                            }
                         }
                     }
                 }
@@ -2787,16 +2821,22 @@ impl Federation {
                     tracing::warn!(%id, given = %p.event_id(), %origin, "another event was given for one of the state");
                 }
                 Err(e) if e.is_local() => return Err(e),
-                Err(e @ Error::Unverified(_)) => {
-                    if let Err(e) = self.may_go_without(room_id, &id, e, unverified) {
-                        lacking = Some(e);
+                Err(e @ Error::Unverified(..)) => {
+                    left_out.insert(id.clone());
+                    match self.may_go_without(room_id, &id, e, unverified).await {
+                        Ok(why) => without.push((id, why)),
+                        Err(e) => lacking = Some(e),
                     }
-                    left_out.insert(id);
                     continue;
                 }
                 Err(e) => tracing::warn!(%id, error = %e, "could not verify state event"),
             }
             self.state_lacks.remove(&id);
+        }
+        if lacking.is_none() {
+            for (id, why) in &without {
+                go_without(id, why);
+            }
         }
         // Persist in dependency order (auth events first) as outliers. An event whose auth
         // events are rejected is rejected too; one whose auth events are not to be had cannot
@@ -2820,7 +2860,7 @@ impl Federation {
                 Ok(rejected) => rejected,
                 Err(cited) if left_out.contains(&cited) => {
                     if lacking.is_none() {
-                        tracing::warn!(event_id = %p.event_id(), auth_event = %cited, "going on without an event of the state after a gap: it cannot be checked without one that it cites");
+                        go_without_citing(p.event_id(), &cited);
                     }
                     left_out.insert(p.event_id().to_owned());
                     continue;
@@ -2860,7 +2900,7 @@ impl Federation {
                 }
             }
         }
-        Ok((map, left_out.is_empty()))
+        Ok((map, left_out))
     }
 
     /// State resolution over several state maps of one room. With the events that it looked at, and

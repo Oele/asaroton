@@ -28,9 +28,9 @@ pub enum Error {
     #[error("event rejected: {0}")]
     Rejected(String),
     /// An event whose signature could not be checked now, as nobody could be asked for the key of
-    /// its server. That says nothing about the event.
+    /// its server. That says nothing about the event. With the server, if that is known.
     #[error("event rejected: {0}")]
-    Unverified(String),
+    Unverified(String, Option<OwnedServerName>),
     /// What a pushed event builds on cannot be had now, so that the event cannot be judged yet.
     #[error("what the event builds on cannot be had now: {0}")]
     Waits(String),
@@ -91,7 +91,7 @@ impl Error {
         match self {
             Error::Transport(..)
             | Error::Discovery(..)
-            | Error::Unverified(_)
+            | Error::Unverified(..)
             | Error::Waits(_) => true,
             Error::RemoteError { status, .. } => {
                 status.is_server_error() || *status == http::StatusCode::TOO_MANY_REQUESTS
@@ -258,7 +258,7 @@ impl From<Error> for asaroton_service::Error {
                 http::StatusCode::UNAUTHORIZED,
                 m,
             ),
-            Error::Rejected(m) | Error::Unverified(m) | Error::Waits(m) => {
+            Error::Rejected(m) | Error::Unverified(m, _) | Error::Waits(m) => {
                 asaroton_service::Error::matrix(
                     ErrorKind::Forbidden,
                     http::StatusCode::FORBIDDEN,
