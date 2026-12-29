@@ -50,8 +50,16 @@ const MAX_STATE_REMEMBERED: usize = 1000;
 /// When there is too much to remember: how many state keys of one type other than memberships
 /// are still worth remembering.
 const MAX_STATE_PER_TYPE: usize = 100;
+/// How much different `required_state` the lists and room subscriptions of one request may ask for,
+/// and how much a connection keeps of what its rooms were asked with, by
+/// [`RequiredStateSpec::weight`]. matrix-rust-sdk asks for some twenty patterns, which weigh under
+/// 4 KiB, in its list and again for each room that is open. The hundred lists and hundred
+/// subscriptions that `/v4/sync` allows fit in here with as many patterns each, also when no two of
+/// them are the same.
+const MAX_STATE_ASKED: usize = 1024 * 1024;
 
 mod required_state;
+mod saved_rooms;
 pub use required_state::{KeyMatch, RequiredState, RequiredStateSpec, StateMatcher};
 
 // ------------------------------------------------------------------ requests
@@ -59,7 +67,7 @@ pub use required_state::{KeyMatch, RequiredState, RequiredStateSpec, StateMatche
 #[derive(Clone, Debug, Default)]
 pub struct ListRequest {
     pub ranges: Vec<(u64, u64)>,
-    pub required_state: RequiredStateSpec,
+    pub required_state: Arc<RequiredStateSpec>,
     pub timeline_limit: usize,
     pub filters: Option<ListFilters>,
 }
@@ -83,7 +91,7 @@ pub struct ListFilters {
 
 #[derive(Clone, Debug, Default)]
 pub struct RoomSubscriptionRequest {
-    pub required_state: RequiredStateSpec,
+    pub required_state: Arc<RequiredStateSpec>,
     pub timeline_limit: usize,
 }
 
@@ -176,6 +184,44 @@ pub struct SlidingSyncRequest {
     pub lists: BTreeMap<String, ListRequest>,
     pub room_subscriptions: BTreeMap<OwnedRoomId, RoomSubscriptionRequest>,
     pub extensions: ExtensionsRequest,
+}
+
+/// Different specs, each once.
+#[derive(Default)]
+struct Specs(BTreeSet<Arc<RequiredStateSpec>>);
+
+impl Specs {
+    /// Those that the rooms of a connection were asked with.
+    fn of_rooms<'a>(rooms: impl IntoIterator<Item = &'a RoomTrack>) -> Self {
+        let mut seen = HashSet::new();
+        Self(
+            (rooms.into_iter().flat_map(|t| &t.required_state.0))
+                .filter(|spec| seen.insert(Arc::as_ptr(spec)))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn weight(&self) -> usize {
+        self.0.iter().map(|spec| spec.weight()).sum()
+    }
+}
+
+impl SlidingSyncRequest {
+    /// Lets lists and subscriptions that ask for the same state share it, also with the `known`
+    /// specs. Returns those and the ones of the request.
+    fn share_specs(&mut self, mut known: Specs) -> Specs {
+        let of_lists = self.lists.values_mut().map(|l| &mut l.required_state);
+        let of_rooms = (self.room_subscriptions.values_mut()).map(|s| &mut s.required_state);
+        for spec in of_lists.chain(of_rooms) {
+            if let Some(same) = known.0.get(spec) {
+                *spec = Arc::clone(same);
+            } else {
+                known.0.insert(Arc::clone(spec));
+            }
+        }
+        known
+    }
 }
 
 // ------------------------------------------------------------------ results
@@ -368,6 +414,8 @@ struct RoomTrack {
     timeline_upto: i64,
     /// The position of the user's membership event that the connection was told about.
     membership_at: i64,
+    /// In a snapshot it stands apart (see [`saved_rooms`]).
+    #[serde(default, skip_serializing)]
     required_state: RequiredState,
     timeline_limit: usize,
     membership: MembershipState,
@@ -394,16 +442,21 @@ struct Shown {
     /// An avatar with an empty URL is none.
     avatar: Option<String>,
     is_dm: bool,
-    lists: Vec<String>,
+    /// A fingerprint of their names, which are as long as the client likes. A snapshot of format 1
+    /// has none, so its rooms are sent once more with their lists.
+    #[serde(default)]
+    in_lists: u64,
 }
 
 impl Shown {
     fn of(r: &RoomResult) -> Self {
+        let mut names = DefaultHasher::new();
+        r.lists.hash(&mut names);
         Self {
             name: r.name.clone(),
             avatar: r.avatar.clone().filter(|a| !a.is_empty()),
             is_dm: r.is_dm,
-            lists: r.lists.clone(),
+            in_lists: names.finish(),
         }
     }
 }
@@ -535,6 +588,7 @@ fn invite_fingerprint(stripped: &[Value], membership_event: &ruma::EventId) -> u
 struct ConnState {
     seq: u64,
     token: SyncToken,
+    #[serde(with = "saved_rooms")]
     rooms: HashMap<OwnedRoomId, RoomTrack>,
     list_counts: BTreeMap<String, u64>,
     /// The users whose profiles the profiles extension has handed out (MSC4262); `None` while
@@ -664,9 +718,13 @@ impl Default for SlidingSyncConnections {
 
 /// The version of the format [`SlidingSyncConnections::snapshot`] writes. Bump it whenever what
 /// a connection remembers changes shape or meaning (`ConnState` and everything in it): a file
-/// of another version is not taken back, and its clients start over as after any restart. The
-/// test `snapshot_format_is_current` fails until this and its fingerprint change together.
-pub const SNAPSHOT_FORMAT: u32 = 1;
+/// of a later version is not taken back, nor one of before [`OLDEST_FORMAT`], and its clients start
+/// over as after any restart. The test `snapshot_format_is_current` fails until this and its
+/// fingerprint change together.
+pub const SNAPSHOT_FORMAT: u32 = 2;
+/// The oldest version that this build can still read: the first one, for which see [`saved_rooms`]
+/// and [`Shown`].
+const OLDEST_FORMAT: u32 = 1;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Snapshot {
@@ -713,9 +771,9 @@ impl SlidingSyncConnections {
     pub fn restore(&self, bytes: &[u8], now: &SyncToken) -> std::result::Result<usize, String> {
         let head: SnapshotHead =
             serde_json::from_slice(bytes).map_err(|e| format!("unreadable: {e}"))?;
-        if head.format != SNAPSHOT_FORMAT {
+        if !(OLDEST_FORMAT..=SNAPSHOT_FORMAT).contains(&head.format) {
             return Err(format!(
-                "format {} where this build reads {SNAPSHOT_FORMAT}",
+                "format {} where this build reads {OLDEST_FORMAT} to {SNAPSHOT_FORMAT}",
                 head.format
             ));
         }
@@ -1108,6 +1166,19 @@ fn joined(tracks: &HashMap<OwnedRoomId, RoomTrack>) -> impl Iterator<Item = &Own
         .map(|(room_id, _)| room_id)
 }
 
+/// When the rooms of a connection were asked with more different `required_state` than `most`
+/// weighs, those that the answer did not cover are forgotten: such a room is new to the connection
+/// when it comes back. What is left was asked in this request, which has the same bound.
+fn keep_within(
+    most: usize,
+    tracks: &mut HashMap<OwnedRoomId, RoomTrack>,
+    covered: impl Fn(&RoomId) -> bool,
+) {
+    if Specs::of_rooms(tracks.values()).weight() > most {
+        tracks.retain(|room_id, _| covered(room_id));
+    }
+}
+
 /// On the unstable endpoint: where the rooms that an answer did not cover (`covered`) stay
 /// behind, so that a room that comes back gets what changed since (see [`ConnState::handed_out`],
 /// which `at` is).
@@ -1220,7 +1291,12 @@ impl Services {
         answer
     }
 
-    async fn answer_sliding_sync(&self, req: SlidingSyncRequest) -> Result<SlidingSyncResult> {
+    async fn answer_sliding_sync(&self, mut req: SlidingSyncRequest) -> Result<SlidingSyncResult> {
+        if req.share_specs(Specs::default()).weight() > MAX_STATE_ASKED {
+            return Err(Error::invalid_param(
+                "The lists and room subscriptions ask for too much different state.",
+            ));
+        }
         // `offline` on a sync means "do not affect my presence" (a background sync).
         if req.set_presence != PresenceState::Offline {
             self.set_presence(
@@ -1243,6 +1319,9 @@ impl Services {
         };
         let began = std::time::Instant::now();
         let (base, request, nonce) = self.sliding_sync.resolve(&key, req.pos.as_deref())?;
+        if let Some(b) = &base {
+            req.share_specs(Specs::of_rooms(b.rooms.values()));
+        }
         let mut rx = self.notifier.subscribe();
         let (mut result, mut state) = self
             .compute_sliding_sync(&req, base.as_ref())
@@ -1468,6 +1547,7 @@ impl Services {
                 })
                 .collect();
             list_counts.insert(name.clone(), filtered.len() as u64);
+            let required_state = RequiredState::of(&list.required_state);
             for (start, end) in merged(&list.ranges) {
                 let start = usize::try_from(start).unwrap_or(usize::MAX);
                 let end = usize::try_from(end).unwrap_or(usize::MAX);
@@ -1476,7 +1556,7 @@ impl Services {
                     select(
                         &mut selections,
                         m,
-                        &RequiredState::of(&list.required_state),
+                        &required_state,
                         list.timeline_limit,
                         Some(name),
                         false,
@@ -1592,7 +1672,7 @@ impl Services {
                             let now = Shown::of(&r);
                             r.stubs.is_empty()
                                 && t.shown.as_ref().is_some_and(|was| {
-                                    was.lists == now.lists
+                                    was.in_lists == now.in_lists
                                         && (r.invite_state.is_some() || *was == now)
                                 })
                         }
@@ -1640,6 +1720,7 @@ impl Services {
                 rooms.insert(room_id.clone(), r);
             }
         }
+        keep_within(MAX_STATE_ASKED, &mut tracks, |r| selections.contains_key(r));
 
         // Extensions.
         let mut ext = ExtensionsResult::default();
@@ -3429,13 +3510,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_unstable_endpoint_keeps_where_rooms_out_of_scope_were_left() {
-        let room = |n: &str| OwnedRoomId::try_from(format!("!{n}:x.test")).unwrap();
-        let track = || RoomTrack {
+    /// A room on a connection that was asked with this.
+    fn asked_with(required_state: &RequiredState) -> RoomTrack {
+        RoomTrack {
             timeline_upto: 0,
             membership_at: 0,
-            required_state: RequiredState::default(),
+            required_state: required_state.clone(),
             timeline_limit: 1,
             membership: MembershipState::Join,
             notification_count: 0,
@@ -3443,7 +3523,157 @@ mod tests {
             shown: None,
             invite: None,
             state_given: Arc::default(),
+        }
+    }
+
+    /// A few more patterns than matrix-rust-sdk asks for, with a type that says `whose` they are.
+    fn a_spec(whose: &str) -> Arc<RequiredStateSpec> {
+        let types: Vec<String> = (0..24).map(|n| format!("org.x.{whose}.{n:02}")).collect();
+        let pairs = types.iter().map(|ty| (ty.as_str(), ""));
+        Arc::new(RequiredStateSpec::from_unstable(pairs))
+    }
+
+    /// The spec of a room that was asked with one.
+    fn spec_of(track: &RoomTrack) -> &Arc<RequiredStateSpec> {
+        track.required_state.0.first().unwrap()
+    }
+
+    #[test]
+    fn what_is_asked_twice_is_kept_once() {
+        let request = |lists: &[&str], rooms: &[&str]| SlidingSyncRequest {
+            dialect: Dialect::V4,
+            user_id: OwnedUserId::try_from("@a:x.test").unwrap(),
+            device_id: None,
+            conn_id: None,
+            pos: None,
+            timeout: Duration::ZERO,
+            set_presence: PresenceState::Offline,
+            lists: (lists.iter().enumerate())
+                .map(|(n, whose)| {
+                    let list = ListRequest {
+                        ranges: Vec::new(),
+                        required_state: a_spec(whose),
+                        timeline_limit: 1,
+                        filters: None,
+                    };
+                    (n.to_string(), list)
+                })
+                .collect(),
+            room_subscriptions: (rooms.iter().enumerate())
+                .map(|(n, whose)| {
+                    let room = OwnedRoomId::try_from(format!("!{n}:x.test")).unwrap();
+                    let subscription = RoomSubscriptionRequest {
+                        required_state: a_spec(whose),
+                        timeline_limit: 20,
+                    };
+                    (room, subscription)
+                })
+                .collect(),
+            extensions: ExtensionsRequest::default(),
         };
+        let mut one = request(&["a", "a", "b"], &["a"]);
+        let specs = one.share_specs(Specs::default());
+        assert_eq!(specs.0.len(), 2);
+        assert_eq!(specs.weight(), a_spec("a").weight() * 2);
+        let a = Arc::clone(&one.lists["0"].required_state);
+        assert!(Arc::ptr_eq(&a, &one.lists["1"].required_state));
+        assert!((one.room_subscriptions.values()).all(|s| Arc::ptr_eq(&a, &s.required_state)));
+        // The next request on the connection asks for the same.
+        let rooms = [
+            asked_with(&RequiredState::of(&a)),
+            asked_with(&RequiredState::of(&a)),
+        ];
+        let mut next = request(&["a"], &["c"]);
+        next.share_specs(Specs::of_rooms(&rooms));
+        assert!(Arc::ptr_eq(&a, &next.lists["0"].required_state));
+
+        // A hundred lists and a hundred subscriptions, no two of them the same, are fine.
+        let whose: Vec<String> = (0..200).map(|n| format!("client-{n:03}")).collect();
+        let whose: Vec<&str> = whose.iter().map(String::as_str).collect();
+        let mut most = request(&whose[..100], &whose[100..]);
+        let specs = most.share_specs(Specs::default());
+        assert_eq!(specs.0.len(), 200);
+        assert!(specs.weight() <= MAX_STATE_ASKED, "{}", specs.weight());
+    }
+
+    #[test]
+    fn a_connection_keeps_a_bounded_amount_of_what_was_asked() {
+        let room = |n: usize| OwnedRoomId::try_from(format!("!{n}:x.test")).unwrap();
+        let of = |whose: &str| asked_with(&RequiredState::of(&a_spec(whose)));
+        let mut tracks: HashMap<_, _> = (0..4).map(|n| (room(n), of(&n.to_string()))).collect();
+        let most = 4 * a_spec("0").weight();
+        keep_within(most, &mut tracks, |_| false);
+        assert_eq!(tracks.len(), 4);
+        // Rooms with the same take no more; one with something else does.
+        let same = tracks[&room(0)].clone();
+        tracks.extend((4..100).map(|n| (room(n), same.clone())));
+        keep_within(most, &mut tracks, |_| false);
+        assert_eq!(tracks.len(), 100);
+        tracks.insert(room(100), of("new"));
+        keep_within(most, &mut tracks, |r| *r == *room(100) || *r == *room(1));
+        assert_eq!(tracks.len(), 2);
+    }
+
+    #[test]
+    fn a_snapshot_has_what_was_asked_once_and_an_older_one_is_read() {
+        let old = SlidingSyncConnections::default();
+        let key = conn_key("@a:x.test", "D", "main");
+        let (_, request, nonce) = old.resolve(&key, None).unwrap();
+        let mut state = empty_state(1);
+        let mut asked = RequiredState::of(&a_spec("list"));
+        for n in 0..10 {
+            if n == 5 {
+                asked.add(&a_spec("subscription"));
+            }
+            let room = OwnedRoomId::try_from(format!("!{n}:x.test")).unwrap();
+            state.rooms.insert(room, asked_with(&asked));
+        }
+        old.store_pending(&key, state.clone(), request, &nonce);
+        let bytes = old.snapshot();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(text.matches("org.x.list.00").count(), 1);
+        assert_eq!(text.matches("org.x.subscription.00").count(), 1);
+
+        // Format 1 had them in each room.
+        let mut format_1: Value = serde_json::from_slice(&bytes).unwrap();
+        format_1["format"] = json!(1);
+        let rooms = &mut format_1["conns"][0][1]["pending"]["rooms"];
+        let saved = std::mem::take(rooms);
+        for room in saved["rooms"].as_array().unwrap() {
+            let mut track = room[2].clone();
+            let places = room[1].as_array().unwrap().iter();
+            track["required_state"] = places
+                .map(|place| {
+                    let place = usize::try_from(place.as_u64().unwrap()).unwrap();
+                    saved["specs"][place].clone()
+                })
+                .collect();
+            rooms[room[0].as_str().unwrap()] = track;
+        }
+        let format_1 = serde_json::to_vec(&format_1).unwrap();
+        assert!(format_1.len() > 2 * bytes.len());
+
+        let pos = format_pos(&SyncToken::default(), &nonce, 1);
+        for (file, shared) in [(bytes, true), (format_1, false)] {
+            let new = SlidingSyncConnections::default();
+            assert_eq!(new.restore(&file, &SyncToken::default()), Ok(1));
+            let back = new.resolve(&key, Some(&pos)).unwrap().0.unwrap();
+            assert_eq!(back.rooms.len(), 10);
+            for (room, track) in &state.rooms {
+                assert_eq!(back.rooms[room].required_state, track.required_state);
+            }
+            let specs = Specs::of_rooms(back.rooms.values());
+            assert_eq!(specs.0.len(), 2);
+            let first = back.rooms.values().next().unwrap();
+            let same = |t: &RoomTrack| Arc::ptr_eq(spec_of(t), spec_of(first));
+            assert_eq!(back.rooms.values().all(same), shared);
+        }
+    }
+
+    #[test]
+    fn the_unstable_endpoint_keeps_where_rooms_out_of_scope_were_left() {
+        let room = |n: &str| OwnedRoomId::try_from(format!("!{n}:x.test")).unwrap();
+        let track = || asked_with(&RequiredState::default());
         let (seen, out) = (room("seen"), room("out"));
         let mut state = empty_state(1);
         for r in [&seen, &out] {
@@ -3521,6 +3751,7 @@ mod tests {
             &[
                 include_str!("sliding_sync.rs"),
                 include_str!("sliding_sync/required_state.rs"),
+                include_str!("sliding_sync/saved_rooms.rs"),
                 include_str!("sync.rs"),
             ],
             &[
@@ -3529,6 +3760,7 @@ mod tests {
                 "ConnKey",
                 "Dialect",
                 "ConnState",
+                "SavedRooms",
                 "RoomTrack",
                 "Shown",
                 "StateGiven",
@@ -3540,7 +3772,7 @@ mod tests {
                 "SyncToken",
             ],
             SNAPSHOT_FORMAT,
-            &[(1, "71e39e5696cc1a1b")],
+            &[(1, "71e39e5696cc1a1b"), (2, "446fef1b9758eb3b")],
             "SNAPSHOT_FORMAT in sliding_sync.rs",
         );
     }

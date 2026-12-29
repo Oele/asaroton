@@ -290,7 +290,7 @@ pub async fn sliding_sync(
                         .iter()
                         .map(|(a, z)| (u64::from(*a), u64::from(*z)))
                         .collect(),
-                    required_state: required_state(&l.room_details.required_state),
+                    required_state: required_state(&l.room_details.required_state).into(),
                     timeline_limit: limit(l.room_details.timeline_limit),
                     filters: l.filters.as_ref().map(|f| ListFilters {
                         is_dm: f.is_dm,
@@ -315,7 +315,7 @@ pub async fn sliding_sync(
             (
                 id.clone(),
                 RoomSubscriptionRequest {
-                    required_state: required_state(&s.required_state),
+                    required_state: required_state(&s.required_state).into(),
                     timeline_limit: limit(s.timeline_limit),
                 },
             )

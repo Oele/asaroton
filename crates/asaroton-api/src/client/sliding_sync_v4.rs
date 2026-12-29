@@ -136,7 +136,7 @@ fn list(l: &v4::request::List) -> ListRequest {
             l.range
                 .map_or((0, u64::MAX), |(a, z)| (u64::from(a), u64::from(z))),
         ],
-        required_state: required_state(&l.required_state),
+        required_state: required_state(&l.required_state).into(),
         timeline_limit: limit(l.timeline_limit),
         filters: filters(&l.filters),
     }
@@ -251,7 +251,7 @@ fn request(sender: &Sender, b: &v4::Request, raw: Option<&Value>) -> Result<Slid
                 (
                     id.clone(),
                     RoomSubscriptionRequest {
-                        required_state: required_state(&s.required_state),
+                        required_state: required_state(&s.required_state).into(),
                         timeline_limit: limit(s.timeline_limit),
                     },
                 )

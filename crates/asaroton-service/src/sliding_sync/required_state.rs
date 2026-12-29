@@ -5,7 +5,7 @@
 //! One list or subscription asks with one [`RequiredStateSpec`]; a room in several of them gets
 //! their union, a [`RequiredState`].
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use ruma::UserId;
 
@@ -142,30 +142,43 @@ impl RequiredStateSpec {
     fn is_empty(&self) -> bool {
         self.include.is_empty() && !self.lazy_members
     }
+
+    /// About what this takes in memory, in bytes: the text of its patterns, and for each of them
+    /// 128 for the rest.
+    pub(super) fn weight(&self) -> usize {
+        (self.include.iter().chain(&self.exclude))
+            .map(|m| {
+                let key = match &m.key {
+                    KeyMatch::Exact(key) => key.len(),
+                    KeyMatch::Any | KeyMatch::Me => 0,
+                };
+                128 + m.ty.as_ref().map_or(0, String::len) + key
+            })
+            .sum()
+    }
 }
 
-/// A room's demand: the union of the specs of every list and subscription it is in.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RequiredState(BTreeSet<RequiredStateSpec>);
+/// A room's demand: the union of the specs of every list and subscription it is in. A connection
+/// keeps one for each room, so the rooms share the specs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct RequiredState(pub(super) BTreeSet<Arc<RequiredStateSpec>>);
 
 impl RequiredState {
     /// One spec's demand.
-    pub fn of(spec: &RequiredStateSpec) -> Self {
+    pub fn of(spec: &Arc<RequiredStateSpec>) -> Self {
         let mut r = Self::default();
         r.add(spec);
         r
     }
 
-    pub fn add(&mut self, spec: &RequiredStateSpec) {
+    pub fn add(&mut self, spec: &Arc<RequiredStateSpec>) {
         if !spec.is_empty() {
-            self.0.insert(spec.clone());
+            self.0.insert(Arc::clone(spec));
         }
     }
 
     pub fn extend(&mut self, other: &Self) {
-        for spec in &other.0 {
-            self.add(spec);
-        }
+        self.0.extend(other.0.iter().cloned());
     }
 
     /// Nothing asked for.
@@ -189,30 +202,27 @@ impl RequiredState {
     /// Members are loaded lazily: some spec asks for that, and none asks for every membership
     /// anyway.
     pub fn loads_members_lazily(&self) -> bool {
-        self.0.iter().any(|s| s.lazy_members)
-            && !self.0.iter().any(RequiredStateSpec::includes_all_members)
+        self.0.iter().any(|s| s.lazy_members) && !self.0.iter().any(|s| s.includes_all_members())
     }
 
     /// Whether this asks for something `before` did not, so that the room's state is sent in
     /// full. Specs without excludes are compared by their patterns (so that dropping a pattern
     /// from a list is no expansion, as on the unstable endpoint), others as wholes.
     pub fn expands(&self, before: &Self) -> bool {
-        let plain = |r: &Self| -> (BTreeSet<StateMatcher>, bool) {
-            let mut include = BTreeSet::new();
-            let mut lazy = false;
-            for s in
-                r.0.iter()
-                    .filter(|s| s.exclude.is_empty() && !s.lazy_narrows_wildcards)
-            {
-                include.extend(s.include.iter().cloned());
-                lazy |= s.lazy_members;
-            }
-            (include, lazy)
-        };
-        let (old_include, old_lazy) = plain(before);
+        // As in most requests: nothing to look into.
+        if self.0.is_subset(&before.0) {
+            return false;
+        }
+        let plain = |s: &&Arc<RequiredStateSpec>| s.exclude.is_empty() && !s.lazy_narrows_wildcards;
+        let mut old_include: BTreeSet<&StateMatcher> = BTreeSet::new();
+        let mut old_lazy = false;
+        for s in before.0.iter().filter(plain) {
+            old_include.extend(&s.include);
+            old_lazy |= s.lazy_members;
+        }
         self.0.iter().any(|s| {
-            if s.exclude.is_empty() && !s.lazy_narrows_wildcards {
-                !s.include.is_subset(&old_include) || (s.lazy_members && !old_lazy)
+            if plain(&s) {
+                s.include.iter().any(|m| !old_include.contains(m)) || (s.lazy_members && !old_lazy)
             } else {
                 !before.0.contains(s)
             }
@@ -226,7 +236,9 @@ mod tests {
 
     fn unstable(pairs: &[(&str, &str)]) -> RequiredState {
         let mut r = RequiredState::default();
-        r.add(&RequiredStateSpec::from_unstable(pairs.iter().copied()));
+        r.add(&Arc::new(RequiredStateSpec::from_unstable(
+            pairs.iter().copied(),
+        )));
         r
     }
 
@@ -263,7 +275,10 @@ mod tests {
         assert!(!r.matches("m.room.member", "@them:x.test", &me, about));
         // A pattern for every membership switches lazy loading off.
         let mut both = r.clone();
-        both.add(&RequiredStateSpec::from_unstable([("m.room.member", "*")]));
+        both.add(&Arc::new(RequiredStateSpec::from_unstable([(
+            "m.room.member",
+            "*",
+        )])));
         assert!(!both.loads_members_lazily());
         let star = unstable(&[("*", "$LAZY")]);
         assert!(star.loads_members_lazily());
@@ -287,7 +302,7 @@ mod tests {
             lazy_narrows_wildcards: true,
         };
         let mut r = RequiredState::default();
-        r.add(&spec);
+        r.add(&Arc::new(spec));
         assert!(
             r.loads_members_lazily(),
             "include: [{{}}] with lazy members stays lazy"
@@ -317,7 +332,7 @@ mod tests {
             lazy_members: true,
             lazy_narrows_wildcards: true,
         };
-        let r = RequiredState::of(&spec);
+        let r = RequiredState::of(&Arc::new(spec.clone()));
         assert!(!r.loads_members_lazily());
         assert!(r.matches("m.room.member", "@them:x.test", &me, |_| false));
         // One named member beside lazy loading stays lazy, and gets that member.
@@ -335,19 +350,19 @@ mod tests {
             .into(),
             ..spec
         };
-        let r = RequiredState::of(&one);
+        let r = RequiredState::of(&Arc::new(one));
         assert!(r.loads_members_lazily());
         assert!(r.matches("m.room.member", "@friend:x.test", &me, |_| false));
         assert!(!r.matches("m.room.member", "@them:x.test", &me, |_| false));
         // A literal `*` or `$ME` is just a string on v4.
-        let literal = RequiredState::of(&RequiredStateSpec {
+        let literal = RequiredState::of(&Arc::new(RequiredStateSpec {
             include: [StateMatcher {
                 ty: Some("m.room.member".into()),
                 key: KeyMatch::Exact("$ME".into()),
             }]
             .into(),
             ..RequiredStateSpec::default()
-        });
+        }));
         assert!(!literal.matches("m.room.member", "@me:x.test", &me, |_| false));
         assert!(literal.matches("m.room.member", "$ME", &me, |_| false));
     }
@@ -359,5 +374,9 @@ mod tests {
         assert!(unstable(&[("m.room.name", ""), ("m.room.avatar", "")]).expands(&before));
         assert!(unstable(&[("m.room.name", ""), ("m.room.member", "$LAZY")]).expands(&before));
         assert!(!RequiredState::default().expands(&before));
+        // The patterns count, not how they are spread over the specs.
+        let mut spread = unstable(&[("m.room.name", "")]);
+        spread.extend(&unstable(&[("m.room.topic", "")]));
+        assert!(!before.expands(&spread) && !spread.expands(&before));
     }
 }
