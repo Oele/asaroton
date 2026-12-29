@@ -27,6 +27,8 @@ And what is easily forgotten:
   * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
   * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
     of it comes along (tracker #644);
+  * messages between devices that wait for a client come after those that it had, whatever position
+    it knows from Synapse (tracker #759);
   * who goes on from a sync on Synapse looks at everybody's devices again, once (tracker #752);
   * who was reading back in a room on Synapse can go on from there;
   * a room of a version that this server does not know is left out, and named (tracker #756);
@@ -501,8 +503,25 @@ def waiting(server, there, left):
     return stopped
 
 
+def inbox(server, token, since=None):
+    """The messages between devices after `since`, and the position after them, by sliding sync."""
+    status, answer = server.req("POST", "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=0", {
+        "conn_id": uuid.uuid4().hex, "extensions": {"to_device": {"enabled": True, **({"since": since} if since else {})}}}, token)
+    assert status == 200, (status, answer)
+    got = answer["extensions"]["to_device"]
+    return [event["content"].get("n") for event in got.get("events", [])], got["next_batch"]
+
+
 def places(server, left):
     """Where the clients are when Synapse stops."""
+    device = request(server, "GET", "/account/whoami", left["a"])["device_id"]
+    tell = lambda n: request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", left["b"], {
+        "messages": {left["alice"]: {device: {"n": n}}}})
+    tell("had")
+    got, left["had"] = inbox(server, left["a"])
+    assert got == ["had"] and inbox(server, left["a"], left["had"])[0] == [], got
+    for n in range(12):
+        tell(n)
     left["since"] = request(server, "GET", "/sync?timeout=0", left["a"])["next_batch"]
     left["read back"] = page = f"/rooms/{q(left['room'])}/messages?dir=b&limit=3"
     left["read to"] = end = request(server, "GET", page, left["a"])["end"]
@@ -513,6 +532,9 @@ def places(server, left):
 
 def verify_places(hs, left, say):
     a, since = left["a"], left["since"]
+    got, after = inbox(hs, a, left["had"])
+    say(got == list(range(12)) and int(after) > int(left["had"]),
+        f"the messages between devices since position {left['had']} on Synapse ({got}, now at {after})")
     changed, after = [], since
     for _ in range(2):
         seen = request(hs, "GET", f"/sync?timeout=0&since={q(after)}", a)

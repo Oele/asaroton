@@ -606,7 +606,10 @@ impl Importer {
         }
         counts.push(("backup keys", n));
 
-        // Pending to-device messages (room keys for devices that were offline).
+        // Pending to-device messages (room keys for devices that were offline). A client says up to
+        // which number it had them on Synapse, so that these come after all of Synapse's.
+        self.go_on_after("to_device_seq", "device_inbox_sequence")
+            .await?;
         let rows = sqlx::query("SELECT user_id, device_id, message_json FROM device_inbox WHERE user_id = ANY($1) ORDER BY stream_id")
             .bind(&self.active_users).fetch_all(&self.src).await?;
         let mut n = 0usize;
@@ -627,24 +630,14 @@ impl Importer {
 
         // The device-list stream: one entry per active user at Synapse's position, and the
         // sequence continues from there so remote servers keep accepting updates.
-        let max: Option<i64> = sqlx::query("SELECT max(stream_id) FROM device_lists_stream")
-            .fetch_one(&self.src)
-            .await?
-            .get(0);
+        self.go_on_after("device_lists_seq", "device_lists_sequence")
+            .await?;
         let rows = sqlx::query("SELECT user_id, max(stream_id) AS stream_id FROM device_lists_stream WHERE user_id = ANY($1) GROUP BY user_id")
             .bind(&self.active_users).fetch_all(&self.src).await?;
         for r in &rows {
             sqlx::query("INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts) VALUES ($1, $2, NULL, $3) ON CONFLICT DO NOTHING")
                 .bind(r.get::<i64, _>("stream_id")).bind(r.get::<String, _>("user_id")).bind(self.now)
                 .execute(&self.dst).await?;
-        }
-        if let Some(max) = max {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "ALTER SEQUENCE device_lists_seq RESTART WITH {}",
-                max + 1
-            )))
-            .execute(&self.dst)
-            .await?;
         }
         counts.push(("device-list positions", rows.len()));
         println!(
@@ -1728,6 +1721,22 @@ impl Importer {
         .await?
         .rows_affected();
         println!("positions of application services: {n}");
+        Ok(())
+    }
+
+    /// The numbers of `ours` begin after the last one that Synapse gave out from `theirs`.
+    async fn go_on_after(&self, ours: &str, theirs: &str) -> anyhow::Result<()> {
+        let last: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT last_value FROM {theirs}"
+        )))
+        .fetch_one(&self.src)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT setval('{ours}', GREATEST(last_value, $1)) FROM {ours}"
+        )))
+        .bind(last)
+        .execute(&self.dst)
+        .await?;
         Ok(())
     }
 
