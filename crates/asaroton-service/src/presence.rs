@@ -426,9 +426,14 @@ impl PresenceMap {
         if self.position() <= since {
             return Vec::new();
         }
+        self.changed_between(since, i64::MAX)
+    }
+
+    /// Users whose last change of presence came after `since` and not after `upto`.
+    pub fn changed_between(&self, since: i64, upto: i64) -> Vec<(OwnedUserId, PresenceEntry)> {
         self.users
             .iter()
-            .filter(|e| e.stream > since)
+            .filter(|e| since < e.stream && e.stream <= upto)
             .map(|e| (e.key().clone(), e.value().clone()))
             .collect()
     }
@@ -761,6 +766,29 @@ mod tests {
         let long = "x".repeat(MAX_STATUS_BYTES + 1);
         map.set_remote(&user("@u0:y.test"), PresenceState::Online, Some(long));
         assert_eq!(map.get(&user("@u0:y.test")).unwrap().status_msg, None);
+    }
+
+    #[test]
+    fn a_change_after_the_position_comes_with_the_next_one() {
+        let map = PresenceMap::default();
+        let [ada, bob, eve] = ["@ada:x.test", "@bob:x.test", "@eve:x.test"].map(user);
+        let is = |who: &UserId, state| assert!(map.set_device(who, None, state, None));
+        let told = |since, upto| {
+            let mut users: Vec<_> = (map.changed_between(since, upto).into_iter())
+                .map(|(user, _)| user)
+                .collect();
+            users.sort();
+            users
+        };
+        let before = map.position();
+        is(&ada, PresenceState::Online);
+        is(&bob, PresenceState::Online);
+        let upto = map.position();
+        // Before it is read who changed, somebody new does, and one of the others again.
+        is(&eve, PresenceState::Online);
+        is(&bob, PresenceState::Unavailable);
+        assert_eq!(told(before, upto), [ada]);
+        assert_eq!(told(upto, map.position()), [bob, eve]);
     }
 
     #[test]

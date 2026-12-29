@@ -95,16 +95,16 @@ impl TypingState {
         typing.map(|(user, _)| user.clone()).collect()
     }
 
-    /// Whether the room's typing set changed after `since`.
-    /// Rooms whose typing set changed after `since`.
-    pub fn rooms_changed_since(&self, since: i64) -> Vec<OwnedRoomId> {
+    /// Rooms whose typing set changed last after `since` and not after `upto`.
+    pub fn rooms_changed_between(&self, since: i64, upto: i64) -> Vec<OwnedRoomId> {
         self.rooms
             .iter()
-            .filter(|r| r.last_change > since)
+            .filter(|r| since < r.last_change && r.last_change <= upto)
             .map(|r| r.key().clone())
             .collect()
     }
 
+    /// Whether the room's typing set changed after `since`.
     pub fn changed_since(&self, room_id: &RoomId, since: i64) -> bool {
         self.rooms
             .get(room_id)
@@ -216,6 +216,15 @@ mod tests {
         assert_eq!(stopped, vec![(room.clone(), alice.clone())]);
         assert!(state.changed_since(&room, position));
         assert!(!state.changed_since(&other, position));
+        // Who asks about the time up to that position hears of this change the next time.
+        assert_eq!(
+            state.rooms_changed_between(0, position),
+            vec![other.clone()]
+        );
+        assert_eq!(
+            state.rooms_changed_between(position, state.position()),
+            vec![room.clone()]
+        );
         assert_eq!(state.typing_users(&room), vec![bob.clone()]);
         assert_eq!(state.typing_users(&other), vec![alice.clone()]);
 

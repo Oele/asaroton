@@ -444,8 +444,11 @@ async fn next_batch(
             presence: services.presence.position(),
         }
     };
+    // Nothing past the positions the cursor moves to: what lies above them comes next time. The
+    // transaction's ID is made of them, and so is good for one content.
     if a.receive_ephemeral && open_upto.is_none() {
-        for room in services.typing.rooms_changed_since(cursor.typing) {
+        let typing = &services.typing;
+        for room in typing.rooms_changed_between(cursor.typing, now.typing) {
             if interests.of_room(&room).await?.now() {
                 ephemeral.push(json!({
                     "type": "m.typing",
@@ -464,7 +467,6 @@ async fn next_batch(
             now.receipts = last.stream_id;
             more_receipts = true;
         }
-        // Not past the position the cursor moves to: what lies above it comes next time.
         receipts.retain(|r| r.stream_id <= now.receipts);
         for r in receipts {
             by_room.entry(r.room_id.clone()).or_default().push(r);
@@ -479,7 +481,8 @@ async fn next_batch(
                 }
             }
         }
-        for (user, entry) in services.presence.changed_since(cursor.presence) {
+        let presence = &services.presence;
+        for (user, entry) in presence.changed_between(cursor.presence, now.presence) {
             // Of the appservice's own users, and of anyone in a room it is interested in.
             let mut relevant = a.controls_user(&user);
             if !relevant {
