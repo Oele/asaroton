@@ -6,7 +6,7 @@ use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{EventId, OwnedServerName, RoomId, ServerName, UserId};
 use serde_json::Value;
-use sqlx::{MySqlConnection, Row, types::Json};
+use sqlx::{MySqlConnection, MySqlExecutor, Row, types::Json};
 
 use super::MySqlStore;
 use crate::{
@@ -54,6 +54,24 @@ pub(super) async fn enqueue_device_edus(
         outbox::insert(conn, destination, outbox::Payload::Edu(&edu), None, now).await?;
     }
     Ok(())
+}
+
+/// Deletes from what other servers have of rooms: the number of each server, and the hash of a room.
+/// They are found first, without locks: who notes the next delivery would wait for all that is read.
+pub(super) async fn delete_deliveries(
+    db: impl MySqlExecutor<'_>,
+    rows: Vec<(i64, String)>,
+) -> Result<u64> {
+    let done = sqlx::query(
+        "DELETE d FROM JSON_TABLE(?, '$[*]' COLUMNS (
+                 server BIGINT PATH '$[0]', room CHAR(64) PATH '$[1]')) part
+           STRAIGHT_JOIN federation_delivered_rooms d FORCE INDEX (room_delivery)
+             ON d.destination_pk=part.server AND d.room_hash=UNHEX(part.room)",
+    )
+    .bind(Json(rows))
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 #[retry_deadlocks]
@@ -112,6 +130,33 @@ impl FederationStore for MySqlStore {
 
     async fn prune_dead_outbox(&self, failing_since: Ts) -> Result<u64> {
         outbox::prune(self, failing_since).await
+    }
+
+    async fn prune_kept_events(&self, before: Ts) -> Result<u64> {
+        // Found without locks, as reading the queues of all destinations takes a while.
+        let old: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM federation_outbox WHERE created_ts < ? AND edu_type=?",
+        )
+        .bind(before)
+        .bind(crate::KEPT_PDU)
+        .fetch_all(&self.pool)
+        .await?;
+        for ids in old.chunks(1000) {
+            self.delete_outbox_items(ids).await?;
+        }
+        Ok(old.len() as u64)
+    }
+
+    async fn forget_deliveries(&self, rows: i64) -> Result<u64> {
+        let gone = sqlx::query_as(
+            "SELECT d.destination_pk, HEX(d.room_hash) FROM federation_delivered_rooms d
+              WHERE NOT EXISTS (SELECT 1 FROM rooms r
+                    WHERE r.room_hash=d.room_hash AND r.room_id=d.room_id) LIMIT ?",
+        )
+        .bind(rows)
+        .fetch_all(&self.pool)
+        .await?;
+        delete_deliveries(&self.pool, gone).await
     }
 
     async fn destination_state(&self, destination: &ServerName) -> Result<DestinationState> {

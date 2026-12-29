@@ -827,10 +827,13 @@ impl RoomStore for PostgresStore {
             RoomRemains::Groups => None,
         };
         if next.is_none() {
-            sqlx::query("DELETE FROM deleted_rooms WHERE room_id = $1")
-                .bind(r)
-                .execute(&mut *tx)
-                .await?;
+            for sql in [
+                // Last: an event of the room can have been on its way to another server until now.
+                "DELETE FROM federation_delivered_rooms WHERE room_id = $1",
+                "DELETE FROM deleted_rooms WHERE room_id = $1",
+            ] {
+                sqlx::query(sql).bind(r).execute(&mut *tx).await?;
+            }
         }
         tx.commit().await?;
         Ok(next)

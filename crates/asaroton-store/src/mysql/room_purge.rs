@@ -4,7 +4,7 @@ use futures::TryStreamExt;
 use ruma::{OwnedRoomId, RoomId};
 use sqlx::{MySql, Transaction, types::Json};
 
-use super::{MySqlStore, streams};
+use super::{MySqlStore, federation::delete_deliveries, streams};
 use crate::{
     OldHistory, Result, RoomRemains, StreamOrdering, SyncStream, parse_ids, redactions::redacted_by,
 };
@@ -344,6 +344,19 @@ impl MySqlStore {
             }
         };
         if next.is_none() {
+            // Last: an event of the room can have been on its way to another server until now. By
+            // the servers: no index begins with the room.
+            let delivered = sqlx::query_as(
+                "SELECT d.destination_pk, HEX(d.room_hash) FROM federation_destinations s
+                   STRAIGHT_JOIN federation_delivered_rooms d FORCE INDEX (room_delivery)
+                     ON d.destination_pk=s.id AND d.room_hash=UNHEX(SHA2(?,256))
+                  WHERE d.room_id=?",
+            )
+            .bind(room.as_str().as_bytes())
+            .bind(room.as_str().as_bytes())
+            .fetch_all(&mut *tx)
+            .await?;
+            delete_deliveries(&mut *tx, delivered).await?;
             sqlx::query("DELETE FROM deleted_rooms WHERE room_pk=?")
                 .bind(pk)
                 .execute(&mut *tx)

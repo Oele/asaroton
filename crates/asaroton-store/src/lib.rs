@@ -1880,6 +1880,13 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
     /// the newest membership of each user of this server stays in the others too. Returns the
     /// number of rows deleted.
     async fn prune_dead_outbox(&self, failing_since: Ts) -> Result<u64>;
+    /// Give up what is still queued of deleted rooms ([`KEPT_PDU`]) and was queued before `before`,
+    /// for every destination. Returns the number of rows deleted.
+    async fn prune_kept_events(&self, before: Ts) -> Result<u64>;
+    /// Forget which events other servers have ([`FederationDiagnostics::delivered_rooms`]) of rooms
+    /// that are not here: at most `rows` of it. They go with the room, but for a delivery that is
+    /// noted at the same moment. Returns the number of rows deleted.
+    async fn forget_deliveries(&self, rows: i64) -> Result<u64>;
     async fn destination_state(&self, destination: &ServerName) -> Result<DestinationState>;
     async fn set_destination_state(
         &self,

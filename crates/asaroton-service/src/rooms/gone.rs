@@ -11,8 +11,8 @@ use ruma::{OwnedEventId, OwnedUserId, RoomId, UserId, events::room::member::Memb
 use super::timeline::membership_of;
 use crate::{Result, Services, keep_going::keep_going, sync::SyncToken};
 
-/// A client or an application service that stays away longer keeps the room.
-const KEPT_MS: i64 = 90 * 24 * 3600 * 1000;
+/// A client, an application service or another server that stays away longer keeps the room.
+pub const KEPT_MS: i64 = 90 * 24 * 3600 * 1000;
 const PRUNE_EVERY: Duration = Duration::from_hours(6);
 /// Events that are read at once.
 const LEAVES: usize = 100;

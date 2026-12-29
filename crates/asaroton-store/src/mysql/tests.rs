@@ -476,6 +476,12 @@ async fn a_write_waits_for_its_own_row_only() {
     for (user, key) in [(user, "mine"), (someone, "mine"), (someone, "busy")] {
         db.set_pusher(pusher(user, key)).await.unwrap();
     }
+    sqlx::query(
+        "INSERT INTO rooms (room_id,room_version,created_ts) VALUES ('!room:one.test','10',0)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let mut other = db.pool.begin().await.unwrap();
     for lock in [
         "SELECT id FROM federation_destinations

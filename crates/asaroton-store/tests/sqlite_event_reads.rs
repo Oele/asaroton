@@ -661,7 +661,11 @@ mod own_events;
 async fn what_this_server_owes_the_others() {
     let dir = tempdir().unwrap();
     let url = format!("sqlite://{}", dir.path().join("own.db").display());
-    own_events::check(&SqliteStore::connect(&url).await.unwrap()).await;
+    own_events::check(&SqliteStore::connect(&url).await.unwrap(), async |sql| {
+        let mut conn = SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    })
+    .await;
 }
 
 #[path = "fixtures/event_forms.rs"]

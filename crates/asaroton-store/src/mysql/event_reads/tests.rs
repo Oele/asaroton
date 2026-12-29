@@ -459,7 +459,10 @@ mod own_events;
 async fn what_this_server_owes_the_others() {
     let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
     let db = MySqlStore::connect(&url, 4).await.unwrap();
-    own_events::check(&db).await;
+    own_events::check(&db, async |sql| {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    })
+    .await;
     db.close().await;
 }
 

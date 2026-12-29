@@ -164,6 +164,7 @@ pub trait FederationDiagnostics: RoomSizeStatistics + Send + Sync {
 
     /// Advance delivery checkpoints and settle this transaction's rows together. Replaying a
     /// receipt never lowers a room's position, including when old history was sent afterwards.
+    /// Nothing is noted of a room that was deleted here since the transaction was made.
     async fn acknowledge_transaction(
         &self,
         destination: &ServerName,
@@ -301,13 +302,21 @@ macro_rules! implement_diagnostics {
                 rooms: &BTreeMap<OwnedRoomId, i64>,
                 timestamp: i64,
             ) -> Result<()> {
+                // Asked without a lock, as others write in these rooms meanwhile. What a deletion
+                // at this very moment leaves behind is for `forget_deliveries`.
+                let mut here = Vec::with_capacity(rooms.len());
+                for (room, position) in rooms {
+                    if crate::RoomStore::room_exists(self, room).await? {
+                        here.push((room, position));
+                    }
+                }
                 let mut tx = self.$write.begin().await?;
                 sqlx::query($success)
                     .bind(timestamp)
                     .bind(destination.as_str())
                     .execute(&mut *tx)
                     .await?;
-                for (room, position) in rooms {
+                for (room, position) in here {
                     sqlx::query($checkpoint)
                         .bind(destination.as_str())
                         .bind(room.as_str())

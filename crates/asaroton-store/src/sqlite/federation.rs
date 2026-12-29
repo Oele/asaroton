@@ -191,6 +191,29 @@ impl FederationStore for SqliteStore {
         .rows_affected())
     }
 
+    async fn prune_kept_events(&self, before: Ts) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM federation_outbox WHERE created_ts < ? AND edu_json ->> '$.edu_type' = ?",
+        )
+        .bind(before)
+        .bind(crate::KEPT_PDU)
+        .execute(&self.writer)
+        .await?
+        .rows_affected())
+    }
+
+    async fn forget_deliveries(&self, rows: i64) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM federation_delivered_rooms WHERE (destination, room_id) IN (
+                 SELECT d.destination, d.room_id FROM federation_delivered_rooms d
+                  WHERE NOT EXISTS (SELECT 1 FROM rooms r WHERE r.room_id = d.room_id) LIMIT ?)",
+        )
+        .bind(rows)
+        .execute(&self.writer)
+        .await?
+        .rows_affected())
+    }
+
     async fn destination_state(&self, destination: &ServerName) -> Result<DestinationState> {
         let row = sqlx::query(
             "SELECT failure_ts, retry_last_ts, retry_interval_ms, last_successful_ts, last_failure

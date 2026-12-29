@@ -1,7 +1,7 @@
 //! What this server owes the others: its events after a position of the stream, its sticky
 //! events of a room among more of others, and what is queued when a room is removed, which takes
 //! in no events after that. Every database has to say the same (tracker #564, #565, #571, #610,
-//! #804).
+//! #804, #805).
 use asaroton_core::{
     Pdu, SigningKey,
     builder::PduBuilder,
@@ -9,8 +9,8 @@ use asaroton_core::{
     sticky::{Sticky, StickyMarker},
 };
 use asaroton_store::{
-    DestinationState, Error, EventState, KEPT_PDU, NewUser, OutboxKind, PersistEvent, RoomInfo,
-    Store, now_ts,
+    DestinationPage, DestinationState, Error, EventState, KEPT_PDU, NewUser, OutboxKind,
+    PersistEvent, RoomInfo, Store, now_ts,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedUserId, RoomId, RoomVersionId, ServerName,
@@ -97,7 +97,7 @@ async fn queued(db: &dyn Store, server: &ServerName) -> Vec<OutboxKind> {
     items.into_iter().map(|item| item.kind).collect()
 }
 
-pub(crate) async fn check(db: &dyn Store) {
+pub(crate) async fn check(db: &dyn Store, run: impl AsyncFn(&'static str)) {
     let (room, other) = (room_id!("!one:here.test"), room_id!("!two:here.test"));
     let (us, there) = (server_name!("here.test"), server_name!("there.test"));
     let now = now_ts();
@@ -211,6 +211,8 @@ pub(crate) async fn check(db: &dyn Store) {
 
     leaves_wait(db).await;
     thinned_before_the_room_goes(db).await;
+    given_up_with_time(db).await;
+    deliveries_go_with_the_room(db, run).await;
 }
 
 /// The leaves of deleted rooms stay queued for a server that is down for long: nobody can give it
@@ -318,4 +320,82 @@ async fn thinned_before_the_room_goes(db: &dyn Store) {
         queued(db, &down[0]).await,
         [&others[..], &leaves[..]].concat()
     );
+}
+
+/// What waits of deleted rooms is given up with time, wherever it has to go, and nothing else is
+/// (tracker #805).
+async fn given_up_with_time(db: &dyn Store) {
+    let servers = ["there.test", "down.test", "up.test"];
+    let servers = servers.map(|name| OwnedServerName::try_from(name).unwrap());
+    let other = json!({ "edu_type": "m.typing", "content": { "room_id": "!two:here.test" } });
+    db.enqueue_edu(&servers, &other).await.unwrap();
+    let mut before = Vec::new();
+    for server in &servers {
+        before.push(queued(db, server).await);
+    }
+    let of_a_deleted_room =
+        |kind: &OutboxKind| matches!(kind, OutboxKind::Edu(edu) if edu["edu_type"] == KEPT_PDU);
+    let old = before
+        .iter()
+        .flatten()
+        .filter(|kind| of_a_deleted_room(kind));
+    let old = old.count();
+    assert!(
+        before
+            .iter()
+            .all(|kinds| kinds.iter().any(of_a_deleted_room))
+    );
+
+    let a_day_ago = now_ts() - 24 * 3600 * 1000;
+    assert_eq!(db.prune_kept_events(a_day_ago).await.unwrap(), 0);
+    let gone = db.prune_kept_events(now_ts() + 60_000).await.unwrap();
+    assert_eq!(usize::try_from(gone).unwrap(), old);
+    for (server, mut kinds) in servers.iter().zip(before) {
+        kinds.retain(|kind| !of_a_deleted_room(kind));
+        assert_ne!(kinds, [] as [OutboxKind; 0]);
+        assert_eq!(queued(db, server).await, kinds);
+    }
+}
+
+/// Which events other servers have of a room is forgotten with it, and so is what was noted of a
+/// room that is not here any more (tracker #805).
+async fn deliveries_go_with_the_room(db: &dyn Store, run: impl AsyncFn(&'static str)) {
+    let servers = [server_name!("there.test"), server_name!("up.test")];
+    let (stays, goes) = (room_id!("!two:here.test"), room_id!("!seven:here.test"));
+    let lost = [room_id!("!eight:here.test"), room_id!("!nine:here.test")];
+    let page = DestinationPage {
+        offset: 0,
+        limit: 10,
+        descending: false,
+    };
+    let known = async || {
+        let mut known = Vec::new();
+        for server in servers {
+            let (rooms, total) = db.delivered_rooms(server, page).await.unwrap();
+            assert_eq!(usize::try_from(total).unwrap(), rooms.len());
+            known.push(rooms.into_iter().map(|r| r.room_id).collect::<Vec<_>>());
+        }
+        known
+    };
+    for room in [goes, lost[0], lost[1]] {
+        open(db, room).await;
+    }
+    let rooms = [stays, goes, lost[0], lost[1]].map(|room| (room.to_owned(), 5));
+    let rooms = std::collections::BTreeMap::from(rooms);
+    for server in servers {
+        let noted = db.acknowledge_transaction(server, &[], &rooms, 1).await;
+        noted.unwrap();
+    }
+    db.purge_room(goes).await.unwrap();
+    run("DELETE FROM rooms WHERE room_id IN ('!eight:here.test','!nine:here.test')").await;
+    // An event was on its way when its room went.
+    let noted = db.acknowledge_transaction(servers[0], &[], &rooms, 2).await;
+    noted.unwrap();
+    let (stays, lost) = (stays.as_str(), lost.map(RoomId::as_str));
+    assert_eq!(known().await, [[lost[0], lost[1], stays]; 2]);
+
+    assert_eq!(db.forget_deliveries(3).await.unwrap(), 3);
+    assert_eq!(db.forget_deliveries(3).await.unwrap(), 1);
+    assert_eq!(db.forget_deliveries(3).await.unwrap(), 0);
+    assert_eq!(known().await, [[stays]; 2]);
 }

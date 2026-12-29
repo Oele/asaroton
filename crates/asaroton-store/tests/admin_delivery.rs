@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 
 use asaroton_store::{
-    DestinationOrder, DestinationPage, DestinationState, FederationStore, PostgresStore,
-    RoomSizeStatistics,
+    DestinationOrder, DestinationPage, DestinationState, PostgresStore, RoomInfo,
+    RoomSizeStatistics, Store,
 };
-use ruma::{event_id, room_id, server_name};
+use ruma::{RoomVersionId, event_id, room_id, server_name};
 
-async fn check_delivery(store: &dyn FederationStore) {
+async fn check_delivery(store: &dyn Store) {
     let a = server_name!("a.test");
     let b = server_name!("b.test");
     let room_a = room_id!("!a:a.test").to_owned();
@@ -71,7 +71,19 @@ async fn check_delivery(store: &dyn FederationStore) {
     assert!(store.reset_destination_retry(a).await.unwrap());
     assert!(!store.reset_destination_retry(a).await.unwrap());
     assert!(!store.reset_destination_retry(b).await.unwrap());
-    let settled = BTreeMap::from([(room_a.clone(), 45), (room_b.clone(), 50)]);
+    for room in [&room_a, &room_b] {
+        let info = RoomInfo {
+            room_id: room.clone(),
+            room_version: RoomVersionId::V10,
+            creator: None,
+            is_public: false,
+            created_ts: 1,
+        };
+        assert!(store.create_room(info).await.unwrap());
+    }
+    // One of them was deleted since the transaction was made.
+    let deleted = room_id!("!deleted:a.test").to_owned();
+    let settled = BTreeMap::from([(room_a.clone(), 45), (room_b.clone(), 50), (deleted, 60)]);
     store
         .acknowledge_transaction(a, &[a_rows[0].id, b_rows[0].id], &settled, 1000)
         .await

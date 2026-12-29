@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use asaroton_service::{Services, keep_going::keep_going};
+use asaroton_service::{Services, keep_going::keep_going, rooms::gone::KEPT_MS};
 use asaroton_store::now_ts;
 use ruma::RoomId;
 
@@ -19,8 +19,10 @@ const DEAD_AFTER: Duration = Duration::from_hours(7 * 24);
 /// that it stood for. Of the changes to somebody's devices the last one is kept, and the others as
 /// long as this.
 const KNOWN_AGE: Duration = Duration::from_hours(30 * 24);
-/// How often those two are looked through. No index has the age of a transaction ID, so all of
-/// them are read.
+/// Of what other servers have of rooms that are not here, so much is forgotten at once.
+const DELIVERIES: i64 = 1000;
+/// How often those are looked through. No index has the age of a transaction ID, so all of them are
+/// read.
 const OLD_ROWS_INTERVAL: Duration = Duration::from_hours(24);
 const FIRST_RUN: Duration = Duration::from_mins(5);
 const INTERVAL: Duration = Duration::from_hours(1);
@@ -79,7 +81,29 @@ async fn remove_old_rows(services: Arc<Services>) {
                 "removed old transaction IDs and superseded device list changes"
             );
         }
+        forget_deliveries(&services).await;
         tokio::time::sleep(wait(OLD_ROWS_INTERVAL)).await;
+    }
+}
+
+/// Which events other servers have of rooms that are not here any more.
+async fn forget_deliveries(services: &Services) {
+    let mut forgotten = 0;
+    loop {
+        match services.store.forget_deliveries(DELIVERIES).await {
+            Ok(0) => break,
+            Ok(rows) => forgotten += rows,
+            Err(e) => {
+                tracing::error!(error = %e, "forgetting deliveries of deleted rooms failed");
+                break;
+            }
+        }
+    }
+    if forgotten > 0 {
+        tracing::info!(
+            rows = forgotten,
+            "forgot what was delivered of deleted rooms"
+        );
     }
 }
 
@@ -116,6 +140,11 @@ async fn run(services: &Services) {
             );
         }
         Err(e) => tracing::error!(error = %e, "pruning the federation outbox failed"),
+    }
+    match services.store.prune_kept_events(now - KEPT_MS).await {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(rows, "gave up what was queued of rooms deleted long ago"),
+        Err(e) => tracing::error!(error = %e, "giving up events of deleted rooms failed"),
     }
     match services
         .store

@@ -6295,7 +6295,10 @@ mod own_events;
 
 #[sqlx::test(migrations = "./migrations")]
 async fn what_this_server_owes_the_others(pool: PgPool) {
-    own_events::check(&PostgresStore::from_pool(pool)).await;
+    own_events::check(&PostgresStore::from_pool(pool.clone()), async |sql| {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    })
+    .await;
 }
 
 #[path = "fixtures/event_forms.rs"]

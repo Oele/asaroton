@@ -269,10 +269,13 @@ impl SqliteStore {
             RoomRemains::Groups => None,
         };
         if next.is_none() {
-            sqlx::query("DELETE FROM deleted_rooms WHERE room_id = ?")
-                .bind(room)
-                .execute(&mut *tx)
-                .await?;
+            for stmt in [
+                // Last: an event of the room can have been on its way to another server until now.
+                "DELETE FROM federation_delivered_rooms WHERE room_id = ?",
+                "DELETE FROM deleted_rooms WHERE room_id = ?",
+            ] {
+                sqlx::query(stmt).bind(room).execute(&mut *tx).await?;
+            }
         }
         tx.commit().await?;
         Ok(next)
