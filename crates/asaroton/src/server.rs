@@ -728,6 +728,13 @@ pub async fn serve(
     if config.listeners.metrics.is_some() {
         tracing::warn!("[listeners.metrics] does nothing: there is no such listener");
     }
+    if config.counts_all_as_one() {
+        tracing::warn!(
+            "listeners.client is for this host only, as behind a proxy, and \
+             rate_limiting.trust_x_forwarded_for is off: all clients count as one address; see \
+             \"Behind a reverse proxy\" in docs/deployment.md"
+        );
+    }
     let mut tasks = tokio::task::JoinSet::new();
     let handle = axum_server::Handle::new();
     if config.listeners.client.enabled {

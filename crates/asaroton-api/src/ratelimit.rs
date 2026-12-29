@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashSet,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -72,10 +72,15 @@ struct Bucket {
 pub struct Limiter {
     buckets: DashMap<(Class, String), Bucket>,
     swept: parking_lot::Mutex<Option<Instant>>,
+    /// When the log last said that a proxy's `X-Forwarded-For` is not used.
+    told_of_proxy: parking_lot::Mutex<Option<Instant>>,
 }
 
 /// How often full buckets are looked for.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often the log says that a proxy's `X-Forwarded-For` is not used.
+const TELL_AGAIN: Duration = Duration::from_hours(1);
 
 impl Limiter {
     /// Take one token from the bucket, or say how long until one is available.
@@ -123,6 +128,28 @@ impl Limiter {
             *swept = Some(now);
         }
         self.buckets.retain(|_, bucket| bucket.full_at > now);
+    }
+
+    /// Whether the log is to say now that a proxy's `X-Forwarded-For` is not used: this request
+    /// has one, and comes from this host or its own network.
+    fn tells_of_proxy(&self, headers: &HeaderMap, peer: IpAddr, now: Instant) -> bool {
+        if last_forwarded(headers).is_none() || !is_near(peer) {
+            return false;
+        }
+        let mut told = self.told_of_proxy.lock();
+        if told.is_some_and(|at| now.duration_since(at) < TELL_AGAIN) {
+            return false;
+        }
+        *told = Some(now);
+        true
+    }
+}
+
+/// Whether this is an address of this host or of a private network.
+fn is_near(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
 
@@ -293,6 +320,16 @@ pub async fn middleware(
     let limits: &RateLimits = &app.config.rate_limits;
     if !limits.enabled {
         return next.run(req).await;
+    }
+    if !limits.trust_x_forwarded_for
+        && (app.limiter).tells_of_proxy(req.headers(), addr.ip(), Instant::now())
+    {
+        tracing::warn!(
+            proxy = %addr.ip(),
+            "requests come through a proxy, and rate_limiting.trust_x_forwarded_for is off: all \
+             clients of the proxy count as one address; see \"Behind a reverse proxy\" in \
+             docs/deployment.md"
+        );
     }
     let Some(class) = classify(req.method(), req.uri().path()) else {
         return next.run(req).await;
@@ -704,6 +741,35 @@ mod tests {
             "/_matrix/client/v1/register/m.login.registration_token/validity",
         ] {
             assert!(classify(&Method::HEAD, path).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_whose_header_is_not_used_is_told_of_now_and_then() {
+        let limiter = Limiter::default();
+        let now = Instant::now();
+        let tells = |headers: &HeaderMap, peer: &str, now| {
+            limiter.tells_of_proxy(headers, peer.parse().unwrap(), now)
+        };
+        let mut proxied = HeaderMap::new();
+        proxied.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert!(!tells(&HeaderMap::new(), "127.0.0.1", now), "no proxy");
+        for far in ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8::1"] {
+            assert!(!tells(&proxied, far, now), "{far} sends the header itself");
+        }
+        assert!(tells(&proxied, "127.0.0.1", now));
+        assert!(!tells(&proxied, "127.0.0.1", now + TELL_AGAIN / 2));
+        let near = [
+            "::ffff:127.0.0.1",
+            "::1",
+            "10.0.0.2",
+            "172.18.0.1",
+            "192.168.1.2",
+            "fd00::2",
+            "fe80::2",
+        ];
+        for (hours, near) in (1..).zip(near) {
+            assert!(tells(&proxied, near, now + TELL_AGAIN * hours), "{near}");
         }
     }
 

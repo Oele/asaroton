@@ -1044,6 +1044,16 @@ impl Config {
         Ok(())
     }
 
+    /// Whether all clients count as one address in the limits: only a proxy on this host reaches
+    /// the client listener, and the address that it passes on is not used.
+    pub fn counts_all_as_one(&self) -> bool {
+        let (client, limits) = (&self.listeners.client, &self.rate_limiting);
+        client.enabled
+            && client.bind.ip().is_loopback()
+            && limits.enabled
+            && !limits.trust_x_forwarded_for
+    }
+
     /// How many of the listeners that run ask for a certificate from the ACME CA.
     pub fn acme_listeners(&self) -> usize {
         let client = &self.listeners.client;
@@ -1344,6 +1354,26 @@ mod tests {
         assert!(error.contains("unknown field `statistics`"), "{error}");
         // A server that has this one from before still starts.
         assert!(parse("metrics").unwrap().listeners.metrics.is_some());
+    }
+
+    #[test]
+    fn a_proxy_on_this_host_needs_its_header() {
+        let counts_all_as_one = |settings: &str| {
+            toml::from_str::<super::Config>(&format!(
+                "server_name = \"example.org\"\ndatabase_url = \"postgres://x/y\"\n{settings}",
+            ))
+            .unwrap()
+            .counts_all_as_one()
+        };
+        assert!(counts_all_as_one(""));
+        for settings in [
+            "[rate_limiting]\ntrust_x_forwarded_for = true\n",
+            "[rate_limiting]\nenabled = false\n",
+            "[listeners.client]\nbind = \"0.0.0.0:8008\"\n",
+            "[listeners.client]\nbind = \"127.0.0.1:8008\"\nenabled = false\n",
+        ] {
+            assert!(!counts_all_as_one(settings), "{settings}");
+        }
     }
 
     #[test]

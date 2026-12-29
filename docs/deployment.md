@@ -1035,6 +1035,11 @@ For a remote proxy, restrict access to each backend listener to that proxy's add
 in the firewall. Once the network restrictions are in effect, set
 `rate_limiting.trust_x_forwarded_for = true` and restart Asaroton.
 
+Without that setting all clients behind the proxy count as one address in the limits. The log has a
+warning when it looks like that: at the start, if the client listener is bound to a loopback
+address, and at most once an hour when a request with `X-Forwarded-For` comes from this host or a
+private network.
+
 ## Without a reverse proxy
 
 Asaroton can face the internet itself, with TLS on its own listeners. A listener gets its
