@@ -13,6 +13,9 @@ in twice: events that are stored are skipped, and a to-device message whose `mes
 before is not delivered again. What is wrong with an event itself (a bad signature, failed auth
 rules) is still a 200 with the event's error.
 
+A local error while the key of the sending server is looked up is a 500 too, and no 401: it says
+nothing about who asks.
+
 An event or EDU that keeps failing is left out (tracker issue 727), after three failed attempts
 and the retry window (`federation.local_failure_retry_secs`, 3 s here), so that it does not hold
 up its sender for good. It is counted by itself: Synapse gives what it sends again another
@@ -33,7 +36,7 @@ Usage: scripts/localfailuretest.py [--keep]
 """
 import collections, contextlib, os, re, sqlite3, threading, time, urllib.parse, uuid
 
-from fedlab import BACKEND, SQL_FALSE, SQL_TRUE, check, psql, query, run_lab, signed_event, sql_json, wait_for
+from fedlab import BACKEND, SQL_FALSE, SQL_TRUE, base, check, psql, query, run_lab, signed_event, sql_json, wait_for
 
 os.environ["ASAROTON_TEST_LOCAL_FAILURES"] = "1"
 MARKER = "asaroton_test_fail_locally"
@@ -240,6 +243,20 @@ def run(hs, peers):
     sync()
     got = [seen["timeline"][e] for e in (before, fails, after)], [seen["to_device"][n] for n in notes]
     check(got == ([1, 0, 1], [1, 0, 1]), f"Alice gets the others once each ({got})")
+
+    print("-- the key of the sender cannot be read")
+    asked, asked_ev = from_bob({"msgtype": "m.text", "body": "who is this"})
+    keys, away = base("remote_server_keys"), base("keys_out_of_reach")
+    told = len(hs.log_lines("internal error"))
+    query(f"ALTER TABLE {keys} RENAME TO {away}")
+    st, r = send(f"key-{uuid.uuid4().hex}", [asked_ev])
+    query(f"ALTER TABLE {away} RENAME TO {keys}")
+    check((st, r) == (500, {"errcode": "M_UNKNOWN", "error": "The homeserver could not complete this request."}),
+          f"that is an error of this server, not of the one that asks ({st}, {r})")
+    check(len(hs.log_lines("internal error")) == told + 1, "which the log tells")
+    st, r = send(f"key-{uuid.uuid4().hex}", [asked_ev])
+    check((st, r.get("pdus")) == (200, {asked: {}}), f"sent again, it is taken in ({st}, {r})")
+    latest[:] = [asked]
 
     print("-- a database that takes no writes, for longer than the window")
     waits, waits_ev = from_bob({"msgtype": "m.text", "body": "written in an outage"})

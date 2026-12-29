@@ -81,8 +81,14 @@ impl Error {
             "You cannot perform this action while suspended.",
         )
     }
+    /// Why another server's request is refused before it is looked at. That the database failed,
+    /// for now or for good, says nothing about who asks: that is an error of this server.
     pub(crate) fn federation_auth(e: asaroton_federation::Error) -> Self {
         match e {
+            asaroton_federation::Error::Store(e)
+            | asaroton_federation::Error::Service(asaroton_service::Error::Store(e)) => {
+                Self::internal(e.to_string())
+            }
             asaroton_federation::Error::FederationDenied(_) => Self::Service(e.into()),
             // A body that cannot be signed: there is no signature to say anything about.
             asaroton_federation::Error::Service(
@@ -294,4 +300,46 @@ fn unknown_token_data(soft_logout: bool) -> ruma::api::error::UnknownTokenErrorD
     let mut data = ruma::api::error::UnknownTokenErrorData::new();
     data.soft_logout = soft_logout;
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::server_name;
+
+    use super::*;
+
+    #[test]
+    fn a_failure_of_the_database_is_no_answer_to_who_asks() {
+        use asaroton_federation::Error as F;
+        use asaroton_store::Error as S;
+
+        let answer = |e: F| {
+            let error = Error::federation_auth(e).into_matrix().unwrap();
+            let body = match error.body {
+                ErrorBody::Standard(body) => (body.kind.errcode().to_string(), body.message),
+                other => panic!("{other:?}"),
+            };
+            (error.status_code, body.0, body.1)
+        };
+        let ours = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "M_UNKNOWN".to_owned(),
+            "The homeserver could not complete this request.".to_owned(),
+        );
+        let cut_off = || S::Interrupted("connection closed".into());
+        assert_eq!(answer(cut_off().into()), ours);
+        assert_eq!(
+            answer(asaroton_service::Error::from(cut_off()).into()),
+            ours
+        );
+        assert_eq!(answer(S::Corrupt("a key".into()).into()), ours);
+        assert_eq!(answer(S::NotFound("table").into()), ours);
+
+        let server = server_name!("remote.example").to_owned();
+        for theirs in [F::NoKeys(server), F::Unauthorized("bad signature".into())] {
+            let (status, errcode, _) = answer(theirs);
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(errcode, "M_UNAUTHORIZED");
+        }
+    }
 }
