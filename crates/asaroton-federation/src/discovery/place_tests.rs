@@ -135,6 +135,8 @@ struct Place {
     connections: AtomicUsize,
     /// Whether it closes a connection after an answer.
     closes: AtomicBool,
+    /// Whether it closes a connection when it has a request, without an answer.
+    drops: AtomicBool,
     /// Of each request, the `Host` header.
     hosts: Mutex<Vec<String>>,
     handshakes: Mutex<Vec<Handshake>>,
@@ -185,6 +187,9 @@ impl Place {
             let request = String::from_utf8(request).unwrap().to_lowercase();
             let host = request.lines().find_map(|line| line.strip_prefix("host: "));
             self.hosts.lock().unwrap().push(host.unwrap().to_owned());
+            if self.drops.load(Ordering::Relaxed) {
+                return;
+            }
             let body = format!(r#"{{"place":"{}"}}"#, self.name);
             let closes = self.closes.load(Ordering::Relaxed);
             let connection = if closes { "close" } else { "keep-alive" };
@@ -461,6 +466,59 @@ async fn a_target_is_looked_up_for_each_connection(pool: sqlx::PgPool) {
     let nowhere = starts(&pool, &FederationConfig::default(), &resolver, &http).await;
     let refused = asks(&nowhere, "delegated.test").await.unwrap_err();
     assert!(matches!(refused, Error::Discovery(..)), "{refused}");
+}
+
+/// What is lost with a kept connection is asked again (tracker #731), but no more than any other
+/// request at an address that is not permitted.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn the_second_try_goes_only_where_it_may(pool: sqlx::PgPool) {
+    let http = well_knowns(HashMap::new()).await;
+    for behind_a_record in [false, true] {
+        for permitted in [true, false] {
+            let (port, one, two) = two_at_one_port().await;
+            let names = Arc::new(Names::default());
+            let (server, host) = if behind_a_record {
+                names.has_srv("delegated.test", "target.test", port);
+                ("delegated.test".to_owned(), "target.test")
+            } else {
+                (format!("delegated.test:{port}"), "delegated.test")
+            };
+            names.is_at(host, [127, 0, 0, 1]);
+            let resolver = names.start().await;
+            let here = Place::start("here", one, true);
+            let moved = Place::start("moved", two, true);
+            let range = if permitted {
+                "127.0.0.0/8"
+            } else {
+                "127.0.0.1/32"
+            };
+            let config = FederationConfig {
+                allowed_internal_ranges: vec![range.to_owned()],
+                ..local(&[])
+            };
+            forgets(
+                &asaroton_store::PostgresStore::from_pool(pool.clone()),
+                &server,
+            )
+            .await;
+            let client = starts(&pool, &config, &resolver, &http).await;
+            assert_eq!(asks(&client, &server).await.unwrap(), "here");
+            // The connection goes back to the client in the background.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            here.drops.store(true, Ordering::Relaxed);
+            names.is_at(host, [127, 0, 0, 2]);
+            let went = asks(&client, &server).await;
+            assert_eq!(here.connections(), 1, "{server}");
+            assert_eq!(here.hosts.lock().unwrap().len(), 2, "{server}");
+            if permitted {
+                assert_eq!(went.unwrap(), "moved", "{server}");
+            } else {
+                assert!(matches!(went, Err(Error::Transport(..))), "{went:?}");
+            }
+            assert_eq!(moved.connections(), usize::from(permitted), "{server}");
+        }
+    }
 }
 
 #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
