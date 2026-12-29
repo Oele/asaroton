@@ -248,9 +248,7 @@ async fn persist_one(
     };
 
     let received_ts = now_ts();
-    let mut json_obj = pdu.raw().clone();
-    json_obj.remove("unsigned");
-    let json = asaroton_core::canonical::to_string(&json_obj);
+    let json = pdu.stored_text();
     let (relates_to, rel_type) = relation_of(pdu).unzip();
     let search_text = search_text_of(pdu);
 
@@ -302,7 +300,7 @@ async fn persist_one(
         .bind(pdu.sender().as_str())
         .bind(uint_to_i64(pdu.origin_server_ts().0))
         .bind(uint_to_i64(pdu.depth()))
-        .bind(&json)
+        .bind(&*json)
         .bind(state_group)
         .bind(pdu.rejected())
         .bind(ev.soft_failed)

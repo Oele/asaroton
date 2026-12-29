@@ -11,6 +11,7 @@ pub mod auth;
 pub mod builder;
 pub mod canonical;
 mod error;
+mod event_json;
 pub mod pdu;
 pub mod policy;
 pub mod redaction;

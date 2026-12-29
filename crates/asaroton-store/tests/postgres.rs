@@ -6266,6 +6266,14 @@ async fn what_this_server_owes_the_others(pool: PgPool) {
     own_events::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/event_forms.rs"]
+mod event_forms;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_event_is_stored_the_same_in_both_forms(pool: PgPool) {
+    event_forms::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/call_standings.rs"]
 mod call_standings;
 

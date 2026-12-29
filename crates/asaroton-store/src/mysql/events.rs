@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use asaroton_core::canonical;
 use ruma::events::TimelineEventType::{RoomMessage, RoomName, RoomTopic};
 use ruma::{EventId, OwnedEventId, RoomId, ServerName};
 use sqlx::{MySql, QueryBuilder, Transaction};
@@ -353,8 +352,7 @@ async fn insert_with_links(
             .ok_or_else(|| Error::Refused("event topology overflow".into()))?,
         None => uint_to_i64(pdu.depth()),
     };
-    let mut signed = pdu.raw().clone();
-    signed.remove("unsigned");
+    let json = pdu.stored_text();
     let result = sqlx::query(
         "INSERT INTO events
          (stream_ordering,event_id,room_pk,event_type,state_key,sender,origin_server_ts,depth,topo,received_ts,json,rejected,soft_failed,outlier)
@@ -370,7 +368,7 @@ async fn insert_with_links(
     .bind(uint_to_i64(pdu.depth()))
     .bind(topo)
     .bind(now_ts())
-    .bind(canonical::to_string(&signed))
+    .bind(&*json)
     .bind(pdu.rejected())
     .bind(ev.soft_failed)
     .bind(matches!(ev.state, EventState::Outlier))

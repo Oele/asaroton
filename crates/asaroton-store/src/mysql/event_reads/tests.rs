@@ -467,3 +467,15 @@ async fn what_this_server_owes_the_others() {
     own_events::check(&db).await;
     db.close().await;
 }
+
+#[path = "../../../tests/fixtures/event_forms.rs"]
+mod event_forms;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_event_forms_test"]
+async fn an_event_is_stored_the_same_in_both_forms() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    event_forms::check(&db).await;
+    db.close().await;
+}

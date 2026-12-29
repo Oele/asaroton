@@ -32,6 +32,7 @@ STORE_TESTS = {
     "mysql::event_graph::tests::federation_graph_survives_reopen": ("event_graph", True),
     "mysql::event_reads::tests::a_deleted_room_is_gone_before_its_events_are": ("leaving_room", False),
     "mysql::event_reads::tests::a_deleted_room_leaves_its_users_the_event_they_left_with": ("gone_rooms", False),
+    "mysql::event_reads::tests::an_event_is_stored_the_same_in_both_forms": ("event_forms", False),
     "mysql::event_reads::tests::event_pages_and_lookups_survive_reopen": ("event_reads", True),
     "mysql::event_reads::tests::what_this_server_owes_the_others": ("own_events", False),
     "mysql::events::history_tests::outliers_promotions_and_reserved_backfill_survive_reopen": ("history", True),

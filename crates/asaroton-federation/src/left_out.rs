@@ -28,7 +28,7 @@ use std::{
 };
 
 use asaroton_core::{
-    Pdu, canonical, room_version,
+    Pdu, room_version,
     state::{StateMap, state_map_from_pdus},
 };
 use asaroton_store::{AwaitingAuth, RoomInfo, StateGroupId, StoredEvent, now_ts};
@@ -83,7 +83,7 @@ pub(crate) struct LeftOutEvent {
 impl LeftOutEvent {
     pub(crate) fn new(event: &Pdu, in_state: bool, silent: Vec<OwnedServerName>) -> Self {
         Self {
-            text: canonical::to_string(event.raw()).into(),
+            text: event.text().into(),
             in_state,
             silent,
         }

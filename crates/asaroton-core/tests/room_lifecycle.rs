@@ -100,6 +100,10 @@ impl Room {
         auth::check_against_auth_events(&pdu, &self.rules, |id| events.get(id).cloned()).unwrap();
         auth::check_against_state(&pdu, &self.rules, &self.state).unwrap();
 
+        // The room goes on with it in the form that events are held in.
+        let (json, pdu) = (pdu.text().into_owned(), pdu.held_as_text().unwrap());
+        assert_eq!(asaroton_core::canonical::to_string(pdu.raw()), json);
+
         if pdu.is_create() {
             self.room_id = Some(pdu.room_id().to_owned());
         }

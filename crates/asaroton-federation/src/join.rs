@@ -185,13 +185,8 @@ fn read_event(raw: &str, rules: &RoomVersionRules) -> Option<Pdu> {
 
 pub(crate) fn is_join(pdu: &Pdu) -> bool {
     pdu.event_type() == &TimelineEventType::RoomMember
-        && pdu
-            .raw()
-            .get("content")
-            .and_then(|v| v.as_object())
-            .and_then(|c| c.get("membership"))
-            .and_then(|m| m.as_str())
-            == Some("join")
+        && serde_json::from_str::<Value>(pdu.content().get())
+            .is_ok_and(|c| c.get("membership").and_then(Value::as_str) == Some("join"))
 }
 
 /// Remote candidates in the order they were first suggested.
@@ -424,7 +419,7 @@ impl Federation {
             busy = place.is_err();
             let place = place.map_err(|_| too_busy())??;
             let (join, auth_chain, state_events, left_out) = self
-                .check_join_response(server, room_id, &version, &rules, &room_state, asked)
+                .check_join_response(server, room_id, &version, &rules, room_state, asked)
                 .await?;
             Ok(((place, prepared), join, auth_chain, state_events, left_out))
         }
@@ -486,7 +481,7 @@ impl Federation {
             .await?;
         }
         let stored = storing.elapsed();
-        drop((place, room_state, memory));
+        drop((place, memory));
         // We tell the other servers about our join ourselves (the resident server does not
         // forward events from other servers). In a room with a policy server, only with its
         // signature (Matrix v1.18): we could not ask before the join, not knowing the room.
@@ -698,7 +693,7 @@ impl Federation {
         room_id: &RoomId,
         version: &RoomVersionId,
         rules: &RoomVersionRules,
-        room_state: &create_join_event::v2::RoomState,
+        room_state: create_join_event::v2::RoomState,
         asked: AskedForJoin,
     ) -> Result<(Pdu, Vec<Pdu>, Vec<Pdu>, LeftOutOfJoin)> {
         let AskedForJoin {
@@ -709,39 +704,25 @@ impl Federation {
             lacking,
             not_had,
         } = asked;
-        let events = room_state.auth_chain.iter().chain(&room_state.state);
+        let in_chain = room_state.auth_chain.len();
         let mut auth_chain: Vec<Pdu> = Vec::new();
-        for raw in &room_state.auth_chain {
-            if let Some(p) = self
-                .join_response_event(
-                    server,
-                    room_id,
-                    raw.get(),
-                    rules,
-                    "join_auth",
-                    version,
-                    &keys,
-                )
-                .await
-            {
-                auth_chain.push(p);
-            }
-        }
         let mut state_events: Vec<Pdu> = Vec::new();
-        for raw in &room_state.state {
-            if let Some(p) = self
-                .join_response_event(
-                    server,
-                    room_id,
-                    raw.get(),
-                    rules,
-                    "join_state",
-                    version,
-                    &keys,
-                )
+        // What the answer has of the others, and where. The rest of it goes as it is read: in a
+        // large room it takes as much memory as the events do.
+        let mut not_taken = Vec::new();
+        let events = room_state.auth_chain.into_iter().chain(room_state.state);
+        for (place, raw) in events.enumerate() {
+            let (delivery, taken) = if place < in_chain {
+                ("join_auth", &mut auth_chain)
+            } else {
+                ("join_state", &mut state_events)
+            };
+            match self
+                .join_response_event(server, room_id, raw.get(), rules, delivery, version, &keys)
                 .await
             {
-                state_events.push(p);
+                Some(event) => taken.push(event),
+                None => not_taken.push((place, raw)),
             }
         }
         if let Some(count) = expected_joins
@@ -773,12 +754,12 @@ impl Federation {
         let mut left_out = LeftOutOfJoin::new();
         let places: HashMap<usize, OwnedEventId> =
             places.into_iter().map(|(id, place)| (place, id)).collect();
-        for (place, raw) in events.enumerate() {
+        for (place, raw) in not_taken {
             if let Some(id) = places.get(&place) {
                 let event = read_event(raw.get(), rules);
                 let later = event.and_then(|event| {
                     let silent = self.gave_no_answer(&keys, &event, rules);
-                    let in_state = place >= room_state.auth_chain.len();
+                    let in_state = place >= in_chain;
                     (!silent.is_empty()).then(|| LeftOutEvent::new(&event, in_state, silent))
                 });
                 let why = later.map_or(WhyLeftOut::Refused, WhyLeftOut::Unchecked);
@@ -838,7 +819,7 @@ impl Federation {
         let described = Pdu::from_canonical(obj.clone(), rules)
             .ok()
             .map(|p| format!("{} ({} from {})", p.event_id(), p.event_type(), p.sender()));
-        match self
+        let checked = self
             .parse_and_verify_with(
                 KeySource::Gathered(keys),
                 server,
@@ -847,8 +828,9 @@ impl Federation {
                 delivery,
                 Some(version),
             )
-            .await
-        {
+            .await;
+        // From here on only its row is made of its JSON.
+        match checked.and_then(|pdu| Ok(pdu.held_as_text()?)) {
             // An event of another room has no place in this room's state (tracker #142).
             Ok(pdu) if pdu.room_id() != room_id => {
                 tracing::warn!(

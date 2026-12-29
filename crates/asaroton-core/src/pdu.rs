@@ -5,7 +5,7 @@
 //! about, and implements [`ruma::state_res::Event`] so it can be fed straight into the auth
 //! rules and state resolution.
 
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, fmt, sync::Arc};
 
 use ruma::{
     CanonicalJsonObject, CanonicalJsonValue, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
@@ -19,7 +19,13 @@ use ruma::{
 };
 use serde_json::value::RawValue;
 
-use crate::{Error, Result, canonical, redaction::for_redaction};
+use crate::{Error, Result, canonical, event_json::EventJson, redaction::for_redaction};
+
+/// Memory that the fields of an event take beside its JSON and its content: its type and state
+/// key, the IDs, and the event itself.
+const FIELDS: usize = 512;
+/// The same for each event that it refers to.
+const REFERENCE: usize = 64;
 
 /// A room event in its federation form, with derived fields.
 #[derive(Clone)]
@@ -46,7 +52,7 @@ struct PduInner {
     rejected: bool,
     /// The event exactly as signed, including `hashes`, `signatures` and `unsigned`.
     /// For room versions 3+, this does *not* contain `event_id`.
-    raw: CanonicalJsonObject,
+    raw: EventJson,
 }
 
 impl fmt::Debug for Pdu {
@@ -203,7 +209,7 @@ impl Pdu {
                 depth,
                 redacts,
                 rejected: false,
-                raw,
+                raw: EventJson::Values(raw),
             }),
         })
     }
@@ -240,9 +246,8 @@ impl Pdu {
     /// this way).
     #[must_use]
     pub fn with_signature(&self, server: &str, key_id: &str, signature: String) -> Self {
-        let mut inner = self.inner.as_ref().clone_fields();
-        let signatures = inner
-            .raw
+        let mut raw = self.raw().clone();
+        let signatures = raw
             .entry("signatures".to_owned())
             .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
         if !matches!(signatures, CanonicalJsonValue::Object(_)) {
@@ -260,7 +265,7 @@ impl Pdu {
             }
         }
         Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(self.inner.with_json(EventJson::Values(raw))),
         }
     }
 
@@ -272,7 +277,7 @@ impl Pdu {
         if self.inner.rejected == rejected {
             return self.clone();
         }
-        let mut inner = self.inner.as_ref().clone_fields();
+        let mut inner = self.inner.with_json(self.inner.raw.clone());
         inner.rejected = rejected;
         Self {
             inner: Arc::new(inner),
@@ -379,18 +384,53 @@ impl Pdu {
 
     /// The signed canonical JSON, exactly as it should be sent over federation.
     pub fn raw(&self) -> &CanonicalJsonObject {
+        self.inner.raw.values()
+    }
+
+    /// The same event with its JSON held as text, which takes much less memory: for events that
+    /// are held in large numbers. Nothing else about it changes. [`Self::raw`] and what is made of
+    /// it read the text again.
+    pub fn held_as_text(self) -> Result<Self> {
+        let raw = self.inner.raw.to_text_form()?;
+        let inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => PduInner { raw, ..inner },
+            Err(shared) => shared.with_json(raw),
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// The canonical text of [`Self::raw`].
+    pub fn text(&self) -> Cow<'_, str> {
+        self.inner.raw.text()
+    }
+
+    /// The text that is stored: without `unsigned`, which no signature covers.
+    pub fn stored_text(&self) -> Cow<'_, str> {
+        self.inner.raw.text_without_unsigned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn json(&self) -> &EventJson {
         &self.inner.raw
+    }
+
+    /// About what the event takes in memory.
+    pub fn memory(&self) -> usize {
+        let references = self.inner.prev_events.len() + self.inner.auth_events.len();
+        let content = self.inner.content.get().len();
+        self.inner.raw.memory() + content + references * REFERENCE + FIELDS
     }
 
     /// The federation wire format: the raw object, with `event_id` added for room versions 1-2.
     pub fn to_federation_json(&self) -> CanonicalJsonObject {
-        self.inner.raw.clone()
+        self.raw().clone()
     }
 
     /// The `unsigned` object, if any.
     pub fn unsigned(&self) -> Option<&CanonicalJsonObject> {
-        self.inner
-            .raw
+        self.raw()
             .get("unsigned")
             .and_then(CanonicalJsonValue::as_object)
     }
@@ -398,7 +438,7 @@ impl Pdu {
     /// The client-server representation: `event_id` and `room_id` always present, `hashes`,
     /// `signatures`, `depth`, `prev_events` and `auth_events` removed.
     pub fn to_client_json(&self) -> serde_json::Value {
-        let mut obj = self.inner.raw.clone();
+        let mut obj = self.raw().clone();
         for key in [
             "hashes",
             "signatures",
@@ -449,7 +489,8 @@ impl Pdu {
 }
 
 impl PduInner {
-    fn clone_fields(&self) -> Self {
+    /// A copy with `raw` as its JSON.
+    fn with_json(&self, raw: EventJson) -> Self {
         Self {
             event_id: self.event_id.clone(),
             room_id: self.room_id.clone(),
@@ -464,7 +505,7 @@ impl PduInner {
             depth: self.depth,
             redacts: self.redacts.clone(),
             rejected: self.rejected,
-            raw: self.raw.clone(),
+            raw,
         }
     }
 }

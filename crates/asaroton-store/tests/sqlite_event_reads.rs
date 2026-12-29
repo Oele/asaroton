@@ -668,3 +668,13 @@ async fn what_this_server_owes_the_others() {
     let url = format!("sqlite://{}", dir.path().join("own.db").display());
     own_events::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }
+
+#[path = "fixtures/event_forms.rs"]
+mod event_forms;
+
+#[tokio::test]
+async fn an_event_is_stored_the_same_in_both_forms() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("forms.db").display());
+    event_forms::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

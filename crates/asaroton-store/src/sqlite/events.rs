@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use asaroton_core::{Pdu, canonical};
+use asaroton_core::Pdu;
 use ruma::{EventId, OwnedEventId, RoomId, ServerName};
 use sqlx::SqliteConnection;
 
@@ -387,8 +387,7 @@ async fn insert_event(
     if !exists {
         return Err(Error::NotFound("room"));
     }
-    let mut signed = pdu.raw().clone();
-    signed.remove("unsigned");
+    let json = pdu.stored_text();
     let depth = uint_to_i64(pdu.depth());
     let topo = record_links(conn, pdu).await?.unwrap_or(depth);
     sqlx::query(
@@ -404,7 +403,7 @@ async fn insert_event(
     .bind(pdu.sender().as_str())
     .bind(uint_to_i64(pdu.origin_server_ts().0))
     .bind(depth)
-    .bind(canonical::to_string(&signed))
+    .bind(&*json)
     .bind(matches!(ev.state, EventState::Outlier))
     .bind(pdu.rejected())
     .bind(ev.soft_failed)

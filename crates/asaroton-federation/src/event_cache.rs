@@ -7,13 +7,16 @@
 //! as does who deletes events ([`EventCache::forget_room`]): what is here is in the store.
 //! What an event looked like when it came in is not what counts: a redaction may have been here
 //! before it, and one that was here already keeps the row it had.
+//!
+//! The rules go by the fields of an event and by its content. Its JSON is held as text here, as it
+//! would take most of the memory.
 
 use std::{
     hash::{BuildHasher, RandomState},
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
-use asaroton_core::{Pdu, canonical::memory_of};
+use asaroton_core::Pdu;
 use dashmap::DashMap;
 use ruma::{EventId, OwnedEventId, RoomId};
 
@@ -35,10 +38,10 @@ struct Bounds {
 const BOUNDS: Bounds = Bounds {
     events: 50_000,
     memory: 512 * 1024 * 1024,
-    look_after: 64 * 1024 * 1024,
+    look_after: 16 * 1024 * 1024,
 };
-/// An ordinary event takes some 5 KB.
-const BULKY_EVENT: usize = 256 * 1024;
+/// An ordinary event takes some 1.5 KB.
+const BULKY_EVENT: usize = 64 * 1024;
 
 /// Over how many numbers the events are spread that count how often one was written. Events that
 /// share one are only read from the store once more than they need.
@@ -112,7 +115,7 @@ impl EventCache {
         if self.events.len() <= events && self.memory() <= memory {
             return;
         }
-        (self.events).retain(|_, event| memory_of(event.raw()) <= BULKY_EVENT);
+        (self.events).retain(|_, event| event.memory() <= BULKY_EVENT);
         if self.events.len() > events || self.memory() > memory {
             self.events.clear();
         }
@@ -120,7 +123,7 @@ impl EventCache {
 
     /// About what the events take in memory.
     fn memory(&self) -> usize {
-        self.events.iter().map(|event| memory_of(event.raw())).sum()
+        self.events.iter().map(|event| event.memory()).sum()
     }
 
     fn counter(&self, id: &EventId) -> usize {
@@ -145,6 +148,11 @@ impl Reading<'_> {
     /// what it was before.
     pub(crate) fn keep(&self, event: &Pdu) {
         let cache = self.cache;
+        // One that has no text to be read again is left to the store.
+        let Ok(event) = event.clone().held_as_text() else {
+            return;
+        };
+        let memory = event.memory();
         let counter = cache.counter(event.event_id());
         {
             // With the entry in hand: a write that is not counted yet has still to take it out.
@@ -152,9 +160,8 @@ impl Reading<'_> {
             if cache.written[counter].load(Ordering::SeqCst) != self.written[counter] {
                 return;
             }
-            entry.insert(event.clone());
+            entry.insert(event);
         }
-        let memory = memory_of(event.raw());
         let added = cache.added.fetch_add(memory, Ordering::Relaxed) + memory;
         if added > cache.bounds.look_after {
             cache.look_after();
@@ -184,7 +191,7 @@ mod tests {
     use ruma::{RoomId, RoomVersionId, room_id, server_name, user_id};
     use serde_json::json;
 
-    use super::{Bounds, EventCache, Pdu, memory_of};
+    use super::{Bounds, EventCache, Pdu};
 
     fn message(room: &RoomId, body: &str) -> Pdu {
         PduBuilder::new(user_id!("@a:x").to_owned(), "m.room.message")
@@ -227,7 +234,7 @@ mod tests {
     #[test]
     fn the_cache_stays_within_its_bounds_while_a_whole_room_goes_in() {
         let room = room_id!("!r:x");
-        let one = memory_of(message(room, "00").raw());
+        let one = message(room, "00").held_as_text().unwrap().memory();
         let most_held = |events: usize, memory: usize| {
             let bounds = Bounds {
                 events,
