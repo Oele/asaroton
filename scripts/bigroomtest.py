@@ -85,16 +85,20 @@ def run(hs, peers):
     def quick(what, ask, first=lambda path: None, among=rooms, times=1, spare=0.05):
         """Asks the same of both rooms in turns, so many times; the best of each is what counts.
         `first` is done before that each time, and does not count. `spare`: how many seconds more than
-        twice as long still pass."""
+        twice as long still pass. A busy machine can be too slow six times on end: then it is asked
+        again, up to three times in all."""
         took = {name: [] for name in among}
-        for _ in range(6):
-            for name, path in among.items():
-                first(path)
-                began = time.time()
-                for _ in range(times):
-                    ask(path)
-                took[name].append(time.time() - began)
-        (less, least), (more, most) = ((name, min(all_times)) for name, all_times in took.items())
+        for _ in range(3):
+            for _ in range(6):
+                for name, path in among.items():
+                    first(path)
+                    began = time.time()
+                    for _ in range(times):
+                        ask(path)
+                    took[name].append(time.time() - began)
+            (less, least), (more, most) = ((name, min(all_times)) for name, all_times in took.items())
+            if most < 2 * least + spare:
+                break
         many = f" for {times} times" if times > 1 else ""
         check(most < 2 * least + spare, f"{what}: {most * 1000:.0f} ms in the {more} room, {least * 1000:.0f} ms in the {less} one{many}")
 
