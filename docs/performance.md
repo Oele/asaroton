@@ -222,6 +222,21 @@ only (21e3119):
 Each full answer is 79 MiB of text. Messages in a small room took 0.02-0.04 s beside the eight joins
 (medians), and 1.8 s at most.
 
+## Joining a large room over another server (2026-12-29)
+
+The events of the answer to a join are kept as text from their check on, and are read from the answer one
+by one. The memory that a join adds at its peak, measured with release builds and generated rooms, with
+several runs each. Before is c96872d:
+
+| Members | Database | Before | Now |
+|---|---|---|---|
+| 30,000 | PostgreSQL | 312-332 MiB | 120-147 MiB |
+| 30,000 | SQLite | 250-270 MiB | 113-137 MiB |
+| 30,000 | MySQL | 249-267 MiB | 100-130 MiB |
+| 130,000 | PostgreSQL | 1,394-1,427 MiB | 457-570 MiB |
+
+The processor time of a join of 30,000 members stayed the same.
+
 ## Follow-up ideas from the benchmark runs
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,
