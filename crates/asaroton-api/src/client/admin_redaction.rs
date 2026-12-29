@@ -116,7 +116,9 @@ async fn start_job(
         ));
     }
     let rooms = if req.rooms.is_empty() {
-        app.store.rooms_for_user(&target, "join").await?
+        // Also those that they left or were removed from: mostly somebody is banned first.
+        let ever = app.store.memberships_for_user(&target).await?;
+        ever.into_iter().map(|m| m.room_id).collect()
     } else {
         for room in &req.rooms {
             if !app.store.room_exists(room).await? {

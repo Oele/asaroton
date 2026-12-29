@@ -75,6 +75,22 @@ def run(host, peer):
     local_event=send(host,moderated,local_token,"local-account")
     _,local_fail=finished(local,{"rooms":[moderated],"use_admin":True,"limit":1})
     assert not local_fail and "body" not in ok(host,"GET",event_path(moderated,local_event),token=token)["content"]
+    # Without rooms it is all of them, also those that the user is out of by now.
+    spammer,spam_token=host.register("spammer")
+    left_room=room(token)
+    spam=[]
+    for place in (moderated,left_room):
+        join(host,place,spam_token)
+        spam.append((place,send(host,place,spam_token,"spam")))
+    ok(host,"POST",f"{API}/rooms/{encode(left_room)}/leave",{},spam_token)
+    ok(host,"POST",f"{API}/rooms/{encode(left_room)}/forget",{},spam_token)
+    # A room that is known here from an invitation alone has nothing of theirs, and is no failure.
+    away=ok(peer,"POST",API+"/createRoom",{"room_version":"11","invite":[spammer]},remote_token)["room_id"]
+    assert wait_for(lambda:away in ok(host,"GET",API+"/sync?timeout=0",token=spam_token).get("rooms",{}).get("invite",{}),10)
+    ok(host,"POST",f"{API}/rooms/{encode(moderated)}/ban",{"user_id":spammer},token)
+    _,spam_fail=finished(spammer,{"rooms":[],"use_admin":True})
+    remains=[e for place,e in spam if "body" in ok(host,"GET",event_path(place,e),token=token)["content"]]
+    assert not spam_fail and not remains,(spam_fail,remains)
     # A job goes by the operator's account: it outlives the session that started it, and it stops
     # when the account may no longer moderate.
     deputy=f"@deputy:{host.name}"
@@ -114,7 +130,7 @@ def run(host, peer):
     assert result(job)["failed_redactions"]=={} and denied_event in result(bad_job)["failed_redactions"]
     tasks=ok(host,"GET","/_synapse/admin/v1/scheduled_tasks?action_name=redact_user&resource_id="+encode(operator),token=token)
     assert [t["id"] for t in tasks["scheduled_tasks"]]==[self_job]
-    print("ok  Bulk redaction honors room power, operator identity, time and count filters. "
+    print("ok  Bulk redaction honors room power, operator identity, time and count filters, and finds the rooms of who was banned, left or forgot them. "
           "The job outlives its session but not the operator's rights. The remote observes the redaction, and recorded success and per-event errors survive a restart.")
 
 
