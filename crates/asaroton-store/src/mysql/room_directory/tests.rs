@@ -73,7 +73,7 @@ async fn state_is_looked_up(url: &str) {
         db.newest_of_types(&rooms, &[ty]).await
     };
     let mut before = rows_read().await;
-    for question in 0..9 {
+    for question in 0..10 {
         match question {
             0 => drop(db.public_rooms_text(None).await.unwrap()),
             1 => drop(db.public_rooms_text(Some(&room)).await.unwrap()),
@@ -83,6 +83,8 @@ async fn state_is_looked_up(url: &str) {
             5 => drop(db.latest_stream_orderings(&room).await.unwrap()),
             6 => drop(newest(0, "m.room.member").await.unwrap()),
             7 => drop(newest(1490, "m.none").await.unwrap()),
+            // Read, but not to be decoded: the events above are not whole.
+            8 => drop(db.room_events_topological(&room[0], i64::MAX, 10).await),
             _ => drop(
                 crate::RoomStore::admin_rooms(&db, "here.test", &by_name)
                     .await
