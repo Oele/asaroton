@@ -162,6 +162,13 @@ impl FederationStore for SqliteStore {
                  UNION ALL
                  SELECT MAX(o.id) FROM federation_outbox o
                  JOIN dead ON dead.destination = o.destination
+                 JOIN events e ON e.event_id = o.event_id
+                 JOIN users u ON u.user_id = e.state_key
+                 WHERE o.kind = 'pdu' AND e.event_type = 'm.room.member'
+                 GROUP BY o.destination, e.room_id, e.state_key
+                 UNION ALL
+                 SELECT MAX(o.id) FROM federation_outbox o
+                 JOIN dead ON dead.destination = o.destination
                  WHERE o.edu_json ->> '$.edu_type' IN ('m.device_list_update', 'm.signing_key_update')
                  GROUP BY o.destination, o.edu_json ->> '$.edu_type', o.edu_json ->> '$.content.user_id'
                  UNION ALL

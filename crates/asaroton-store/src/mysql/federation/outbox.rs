@@ -204,12 +204,17 @@ pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> 
                 ROW_NUMBER() OVER (
                     PARTITION BY q.destination_pk, e.room_pk, q.edu_type, {user},
                         IF(q.edu_type='{kept}', COALESCE({room}, q.id), NULL) ORDER BY q.id DESC
-                ) AS place
+                ) AS place,
+                u.id IS NOT NULL AND ROW_NUMBER() OVER (
+                    PARTITION BY q.destination_pk, e.room_pk, u.id ORDER BY q.id DESC
+                )=1 AS newest_membership
             FROM federation_outbox q JOIN federation_destinations d ON d.id=q.destination_pk
             LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
+            LEFT JOIN users u ON e.event_type='m.room.member'
+                AND u.user_hash=UNHEX(SHA2(e.state_key,256)) AND u.user_id=e.state_key
             WHERE d.failure_ts < ?
          ) ranked
-         WHERE ranked.waits IS NOT TRUE
+         WHERE ranked.waits IS NOT TRUE AND NOT ranked.newest_membership
            AND (ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.stays,FALSE)))"
     )))
     .bind(failing_since)

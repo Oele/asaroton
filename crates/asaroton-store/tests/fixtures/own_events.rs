@@ -1,6 +1,7 @@
 //! What this server owes the others: its events after a position of the stream, its sticky
 //! events of a room among more of others, and what is queued when a room is removed, which takes
-//! in no events after that. Every database has to say the same (tracker #564, #565, #571, #610).
+//! in no events after that. Every database has to say the same (tracker #564, #565, #571, #610,
+//! #804).
 use asaroton_core::{
     Pdu, SigningKey,
     builder::PduBuilder,
@@ -8,12 +9,12 @@ use asaroton_core::{
     sticky::{Sticky, StickyMarker},
 };
 use asaroton_store::{
-    DestinationState, Error, EventState, KEPT_PDU, OutboxKind, PersistEvent, RoomInfo, Store,
-    now_ts,
+    DestinationState, Error, EventState, KEPT_PDU, NewUser, OutboxKind, PersistEvent, RoomInfo,
+    Store, now_ts,
 };
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, RoomVersionId, events::TimelineEventType,
-    room_id, server_name,
+    MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedUserId, RoomId, RoomVersionId, ServerName,
+    events::TimelineEventType, room_id, server_name, user_id,
 };
 use serde_json::json;
 
@@ -38,21 +39,71 @@ fn message(room: &RoomId, sender: &str, body: &str, now: i64) -> Pdu {
     .unwrap()
 }
 
+fn member(room: &RoomId, sender: &str, of: &str, membership: &str) -> Pdu {
+    PduBuilder::new(
+        OwnedUserId::try_from(sender).unwrap(),
+        TimelineEventType::RoomMember,
+    )
+    .room_id(room.to_owned())
+    .state_key(of)
+    .content(&json!({ "membership": membership }))
+    .unwrap()
+    .build(
+        &room_version::rules(&RoomVersionId::V10).unwrap(),
+        &SigningKey::from_seed(&[0x64; 32], "own").unwrap(),
+        server_name!("here.test"),
+    )
+    .unwrap()
+}
+
+/// A room with nothing in it, and the group of its state.
+async fn open(db: &dyn Store, room: &RoomId) -> i64 {
+    let info = RoomInfo {
+        room_id: room.to_owned(),
+        room_version: RoomVersionId::V10,
+        creator: None,
+        is_public: false,
+        created_ts: 1,
+    };
+    assert!(db.create_room(info).await.unwrap());
+    db.create_state_group(room, None, &Vec::new())
+        .await
+        .unwrap()
+}
+
+async fn send(db: &dyn Store, group: i64, to: &[OwnedServerName], pdu: &Pdu) {
+    let saved = PersistEvent {
+        pdu: pdu.clone(),
+        state: EventState::Existing(group),
+        soft_failed: false,
+        backfilled: false,
+        stream_ordering: None,
+        current_state_delta: None,
+        forward_extremities: None,
+    };
+    db.persist_event(saved).await.unwrap();
+    db.enqueue_pdu(to, pdu.event_id()).await.unwrap();
+}
+
+/// The row of a queued event after its room is gone.
+fn kept(room: &RoomId, pdu: &Pdu, of: Option<&str>) -> OutboxKind {
+    let pdu = canonical::to_string(&pdu.to_federation_json());
+    let content = json!({ "pdu": pdu, "room_id": room, "user_id": of });
+    OutboxKind::Edu(json!({ "edu_type": KEPT_PDU, "content": content }))
+}
+
+async fn queued(db: &dyn Store, server: &ServerName) -> Vec<OutboxKind> {
+    let items = db.outbox_for(server, 100, 100, &[]).await.unwrap();
+    items.into_iter().map(|item| item.kind).collect()
+}
+
 pub(crate) async fn check(db: &dyn Store) {
     let (room, other) = (room_id!("!one:here.test"), room_id!("!two:here.test"));
     let (us, there) = (server_name!("here.test"), server_name!("there.test"));
     let now = now_ts();
     let mut groups = Vec::new();
     for id in [room, other] {
-        let info = RoomInfo {
-            room_id: id.to_owned(),
-            room_version: RoomVersionId::V10,
-            creator: None,
-            is_public: false,
-            created_ts: 1,
-        };
-        assert!(db.create_room(info).await.unwrap());
-        groups.push(db.create_state_group(id, None, &Vec::new()).await.unwrap());
+        groups.push(open(db, id).await);
     }
     let store = async |sender: &str, body: &str, soft_failed: bool| {
         let id = if body == "elsewhere" { other } else { room };
@@ -136,14 +187,11 @@ pub(crate) async fn check(db: &dyn Store) {
     assert_eq!((&*read.room_id, read.stream_ordering), (room, at));
     db.purge_room(room).await.unwrap();
     db.purge_room(room).await.unwrap();
-    let queued = db.outbox_for(there, 10, 10, &[]).await.unwrap();
-    assert_eq!(queued.len(), 2);
-    assert_eq!(queued[0], before[1]);
-    assert_eq!(queued[1].id, before[0].id);
-    let pdu = canonical::to_string(&last.to_federation_json());
-    let kept = json!({ "pdu": pdu, "room_id": room, "user_id": null });
-    let kept = json!({ "edu_type": KEPT_PDU, "content": kept });
-    assert_eq!(queued[1].kind, OutboxKind::Edu(kept));
+    let rows = db.outbox_for(there, 10, 10, &[]).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], before[1]);
+    assert_eq!(rows[1].id, before[0].id);
+    assert_eq!(rows[1].kind, kept(room, &last, None));
     assert!(db.get_event(last.event_id()).await.unwrap().is_none());
 
     // What another server says of the room after that is not stored.
@@ -162,6 +210,7 @@ pub(crate) async fn check(db: &dyn Store) {
     assert!(matches!(refused, Err(Error::NotFound("room"))));
 
     leaves_wait(db).await;
+    thinned_before_the_room_goes(db).await;
 }
 
 /// The leaves of deleted rooms stay queued for a server that is down for long: nobody can give it
@@ -184,18 +233,9 @@ async fn leaves_wait(db: &dyn Store) {
     for n in [1, 2] {
         db.enqueue_edu(&servers, &old(n)).await.unwrap();
     }
-    let mut expected = vec![old(1), old(2)];
+    let mut expected = vec![OutboxKind::Edu(old(1)), OutboxKind::Edu(old(2))];
     for room in [room_id!("!four:here.test"), room_id!("!five:here.test")] {
-        let info = RoomInfo {
-            room_id: room.to_owned(),
-            room_version: RoomVersionId::V10,
-            creator: None,
-            is_public: false,
-            created_ts: 1,
-        };
-        assert!(db.create_room(info).await.unwrap());
-        let group = db.create_state_group(room, None, &Vec::new()).await;
-        let group = group.unwrap();
+        let group = open(db, room).await;
         let (ann, ben) = ("@ann:here.test", "@ben:here.test");
         // Ann puts Ben out, and then leaves herself.
         for (sender, of, body) in [
@@ -208,49 +248,74 @@ async fn leaves_wait(db: &dyn Store) {
         ] {
             let pdu = match of {
                 None => message(room, sender, body, now),
-                Some(of) => PduBuilder::new(
-                    OwnedUserId::try_from(sender).unwrap(),
-                    TimelineEventType::RoomMember,
-                )
-                .room_id(room.to_owned())
-                .state_key(of)
-                .content(&json!({ "membership": body }))
-                .unwrap()
-                .build(
-                    &room_version::rules(&RoomVersionId::V10).unwrap(),
-                    &SigningKey::from_seed(&[0x64; 32], "own").unwrap(),
-                    server_name!("here.test"),
-                )
-                .unwrap(),
+                Some(of) => member(room, sender, of, body),
             };
-            let saved = PersistEvent {
-                pdu: pdu.clone(),
-                state: EventState::Existing(group),
-                soft_failed: false,
-                backfilled: false,
-                stream_ordering: None,
-                current_state_delta: None,
-                forward_extremities: None,
-            };
-            db.persist_event(saved).await.unwrap();
-            db.enqueue_pdu(&servers, pdu.event_id()).await.unwrap();
+            send(db, group, &servers, &pdu).await;
             if body == "leave" {
-                let pdu = canonical::to_string(&pdu.to_federation_json());
-                let kept = json!({ "pdu": pdu, "room_id": room, "user_id": of });
-                expected.push(json!({ "edu_type": KEPT_PDU, "content": kept }));
+                expected.push(kept(room, &pdu, of));
             }
         }
         db.purge_room(room).await.unwrap();
     }
-    let queued = async |server| {
-        let items = db.outbox_for(server, 100, 100, &[]).await.unwrap();
-        items.into_iter().map(|i| i.kind).collect::<Vec<_>>()
-    };
-    let before = queued(&servers[1]).await;
+    let before = queued(db, &servers[1]).await;
     assert_eq!(before.len(), 2 + 2 * 6);
     assert_eq!(db.prune_dead_outbox(now - 7 * day).await.unwrap(), 2 * 4);
-    let expected: Vec<_> = expected.into_iter().map(OutboxKind::Edu).collect();
-    assert_eq!(queued(&servers[0]).await, expected);
-    assert_eq!(queued(&servers[1]).await, before);
+    assert_eq!(queued(db, &servers[0]).await, expected);
+    assert_eq!(queued(db, &servers[1]).await, before);
     assert_eq!(db.prune_dead_outbox(now - 7 * day).await.unwrap(), 0);
+}
+
+/// The queue is thinned out after the users have left and before the room is gone: the leave of
+/// each user of this server stays, and is there after that as well (tracker #804).
+async fn thinned_before_the_room_goes(db: &dyn Store) {
+    let down = [server_name!("down.test").to_owned()];
+    let week_ago = now_ts() - 7 * 24 * 3600 * 1000;
+    let room = room_id!("!six:here.test");
+    let (ann, ben, far) = ("@ann:here.test", "@ben:here.test", "@far:there.test");
+    for user in [user_id!("@ann:here.test"), user_id!("@ben:here.test")] {
+        db.create_user(NewUser {
+            user_id: user.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await
+        .unwrap();
+    }
+    let others = queued(db, &down[0]).await;
+    let group = open(db, room).await;
+    let of_ben = member(room, ben, ben, "leave");
+    let of_ann = member(room, ann, ann, "leave");
+    let last = message(room, ann, "not in time", week_ago);
+    for pdu in [
+        &member(room, ann, ann, "join"),
+        &member(room, ben, ben, "join"),
+        &member(room, ann, far, "invite"),
+        &of_ben,
+        &member(room, ann, far, "ban"),
+        &of_ann,
+        &last,
+    ] {
+        send(db, group, &down, pdu).await;
+    }
+    assert_eq!(db.prune_dead_outbox(week_ago).await.unwrap(), 4);
+    let left = [&of_ben, &of_ann, &last].map(|pdu| OutboxKind::Pdu(pdu.event_id().to_owned()));
+    assert_eq!(
+        queued(db, &down[0]).await,
+        [&left[..], &others[..]].concat()
+    );
+    assert_eq!(db.prune_dead_outbox(week_ago).await.unwrap(), 0);
+
+    db.purge_room(room).await.unwrap();
+    assert_eq!(db.prune_dead_outbox(week_ago).await.unwrap(), 1);
+    let leaves = [
+        kept(room, &of_ben, Some(ben)),
+        kept(room, &of_ann, Some(ann)),
+    ];
+    assert_eq!(
+        queued(db, &down[0]).await,
+        [&others[..], &leaves[..]].concat()
+    );
 }
