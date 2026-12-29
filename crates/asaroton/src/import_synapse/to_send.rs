@@ -11,6 +11,18 @@ use super::{
     to_jsonb,
 };
 
+/// Synapse 1.128 keeps the content of a scheduled event as bytes: a row as JSON has them in
+/// hexadecimal.
+fn content(row: &Value) -> Value {
+    let written = text(row, "content").unwrap_or("{}");
+    let Some(digits) = written.strip_prefix("\\x") else {
+        return to_jsonb(written);
+    };
+    let byte = |at| u8::from_str_radix(digits.get(at..at + 2)?, 16).ok();
+    let bytes: Vec<u8> = (0..digits.len()).step_by(2).filter_map(byte).collect();
+    to_jsonb(&String::from_utf8_lossy(&bytes))
+}
+
 impl Importer {
     /// Messages between devices, such as room keys, for servers that did not answer. This server
     /// sends them in the same order.
@@ -85,7 +97,7 @@ impl Importer {
             .bind(text(&row, "room_id"))
             .bind(text(&row, "event_type"))
             .bind(text(&row, "state_key"))
-            .bind(to_jsonb(text(&row, "content").unwrap_or("{}")))
+            .bind(content(&row))
             .bind(delay)
             .bind(since)
             // The only name that Synapse has for it.
@@ -99,5 +111,22 @@ impl Importer {
         }
         println!("scheduled events: {n}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scheduled_event_has_its_content_as_text_or_as_bytes() {
+        let expected = json!({"body": "caf\u{e9}"});
+        for written in [r#"{"body":"café"}"#, r"\x7b22626f6479223a22636166c3a9227d"] {
+            assert_eq!(
+                content(&json!({ "content": written })),
+                expected,
+                "{written}"
+            );
+        }
     }
 }

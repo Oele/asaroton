@@ -26,7 +26,8 @@ And what is easily forgotten:
   * an upload that Synapse gave only with an access token needs one here, and an older one still
     does not (tracker #750);
   * messages between devices that wait for a server that does not answer reach it, in their order;
-  * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
+  * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent,
+    also those of Synapse 1.128, which keeps their content in another form (tracker #771);
   * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
     of it comes along (tracker #644);
   * messages between devices that wait for a client come after those that it had, whatever position
