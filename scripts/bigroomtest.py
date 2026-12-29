@@ -82,9 +82,10 @@ def run(hs, peers):
     check(len(here) == MEMBERS + 1, f"a room with {len(here)} members, joined in {time.time() - began:.0f} s")
     rooms = {"small": f"/rooms/{quote(small, safe='')}", "large": f"/rooms/{quote(large, safe='')}"}
 
-    def quick(what, ask, first=lambda path: None, among=rooms, times=1):
+    def quick(what, ask, first=lambda path: None, among=rooms, times=1, spare=0.05):
         """Asks the same of both rooms in turns, so many times; the best of each is what counts.
-        `first` is done before that each time, and does not count."""
+        `first` is done before that each time, and does not count. `spare`: how many seconds more than
+        twice as long still pass."""
         took = {name: [] for name in among}
         for _ in range(6):
             for name, path in among.items():
@@ -95,7 +96,7 @@ def run(hs, peers):
                 took[name].append(time.time() - began)
         (less, least), (more, most) = ((name, min(all_times)) for name, all_times in took.items())
         many = f" for {times} times" if times > 1 else ""
-        check(most < 2 * least + 0.05, f"{what}: {most * 1000:.0f} ms in the {more} room, {least * 1000:.0f} ms in the {less} one{many}")
+        check(most < 2 * least + spare, f"{what}: {most * 1000:.0f} ms in the {more} room, {least * 1000:.0f} ms in the {less} one{many}")
 
     # -- sliding sync
     ids, said = {rooms["small"]: small, rooms["large"]: large}, itertools.count(1)
@@ -196,7 +197,8 @@ def run(hs, peers):
         st, r = hs.req("POST", UNSTABLE, body, a)
         assert st == 200 and r["rooms"][ids[path]]["notification_count"] == 1, (st, r)
 
-    quick("the unread counts after a new name", unread, rename, both)
+    # On a busy machine these 300 names took up to 0.12 s more, and reading the whole state 0.6 s.
+    quick("the unread counts after a new name", unread, rename, both, spare=0.2)
 
     # -- the event of a moment
     for path in rooms.values():
