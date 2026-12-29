@@ -1375,6 +1375,7 @@ impl Federation {
                 .await?;
             // The verdict that counts is the store's, which keeps an outlier that was accepted.
             self.event_cache.forget(pdu.event_id());
+            self.note_left_out(&room_id, &pdu, origin, arrival).await;
             return Ok(Outcome::Rejected(reason));
         }
 
@@ -1539,13 +1540,7 @@ impl Federation {
         if guest_access {
             services.recheck_guest_access(&room_id);
         }
-        if let Arrival::Pushed(states, _) | Arrival::Fetched { states, .. } = arrival {
-            let left_out = states.left_out.clone();
-            let kept = self.keep_left_out_of_gap(&room_id, pdu.event_id(), origin, left_out);
-            if let Err(error) = kept.await {
-                tracing::warn!(%room_id, event_id = %pdu.event_id(), %error, "what was left out of the state after a gap could not be noted");
-            }
-        }
+        self.note_left_out(&room_id, &pdu, origin, arrival).await;
         // What is taken in before a pushed event mostly gets tied up by that one.
         if matches!(arrival, Arrival::Pushed(..)) || tips >= MAX_TIPS {
             services.tie_up_tips(&room_id, tips).await;
@@ -1555,6 +1550,24 @@ impl Federation {
         } else {
             Outcome::Accepted
         })
+    }
+
+    /// What could not be checked of the states that came for an event after a gap is looked at again
+    /// later. What comes next builds on the state that the event is stored with.
+    async fn note_left_out(
+        &self,
+        room_id: &RoomId,
+        first: &Pdu,
+        origin: &ServerName,
+        arrival: Arrival<'_>,
+    ) {
+        if let Arrival::Pushed(states, _) | Arrival::Fetched { states, .. } = arrival {
+            let left_out = states.left_out.clone();
+            let kept = self.keep_left_out_of_gap(room_id, first.event_id(), origin, left_out);
+            if let Err(error) = kept.await {
+                tracing::warn!(%room_id, event_id = %first.event_id(), %error, "what was left out of the state after a gap could not be noted");
+            }
+        }
     }
 
     /// After the room's state changed: soft-failed sticky events that are still sticky and

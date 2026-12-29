@@ -327,7 +327,9 @@ impl Federation {
         if events.is_empty() {
             return Ok(());
         }
-        let Some(first) = self.services.store.get_event(first).await? else {
+        let first = self.services.store.get_event(first).await?;
+        // One that was refused and has no state here leaves nothing to build on.
+        let Some(first) = first.filter(|first| !first.outlier) else {
             return Ok(());
         };
         let left_out = LeftOut::new(&first, via, true, events);

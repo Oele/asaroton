@@ -13,11 +13,12 @@ servers:
   * so it goes in a quiet room, in which nothing comes, and after a restart, also when a client that
     read back brought a part of it meanwhile. What was refused for good reason stays refused;
   * a topic that is newer stays, and a ban holds also against who left and joined since;
+  * so it goes also when the first event after the gap is refused;
   * after a second gap that has the same in it, nothing is sent for what is there already;
   * when many servers begin to answer, one after another, this server does not send an event for
     each.
 
-Needs what scripts/fedlab.py needs. Takes about four minutes, for the pauses. Runs on every storage
+Needs what scripts/fedlab.py needs. Takes about six minutes, for the pauses. Runs on every storage
 (ASAROTON_LAB_BACKEND).
 
 Usage: scripts/latestatetest.py [--keep]
@@ -32,7 +33,7 @@ TIE = "org.matrix.dummy_event"
 MEMBER = "m.room.member"
 TOPIC = "m.room.topic", ""
 # The tries for what waits: after the first pause, and then after pauses that are four times as long.
-TRIES = [RETRY_SECS * n for n in (1, 5, 21)]
+TRIES = [RETRY_SECS * n for n in (1, 5, 21, 85)]
 MANY = [f"many{n}" for n in range(5)]
 
 
@@ -49,9 +50,9 @@ def run(hs, peers):
         pdus = [pdu for request in far.requests() for pdu in request["body"].get("pdus", ())]
         return sum(pdu["type"] == TIE and pdu["room_id"] == there.room_id for pdu in pdus)
 
-    def goes_on(there, bob):
+    def goes_on(there, bob, **first):
         """Pushes what comes after the gap. The room waits, and then it goes on."""
-        took = there.after_gap(bob)
+        took = there.after_gap(bob, **first)
         waited = bool(took.get("error"))
         return waited and wait_for(lambda: there.pushed in seen(there), 4 * PATIENCE)
 
@@ -92,6 +93,25 @@ def run(hs, peers):
         went = goes_on(there, bob)
         check(went and not has(there, late), "the room waits, and goes on without what cannot be checked")
         return there, bob, mal, tim, lou, late
+
+    def first_refused(server):
+        """A room that went on without a join in a gap. The first event after that is refused: its
+        sender is not in the room."""
+        server.keys_answer = NO_KEYS
+        there, bob = RoomThere.made(far, hs, a, "bob")
+        lou = f"@lou:{server.name}"
+        late = {(MEMBER, lou): there.member(lou, "join", by=server)}
+        there.say(bob, "in the gap")
+        went = goes_on(there, bob, first=f"@nobody:{far.name}")
+        refused = "just after the gap" not in there.said()
+        check(went and refused and not has(there, late), "a room goes on after an event that is refused")
+        return there, late
+
+    def refused(there, late):
+        """Which of the late events, and of the one without the power for it, are stored as refused."""
+        ids = ", ".join(f"'{event}'" for event in (*late.values(), there.refused))
+        rows = hs.query(f"SELECT event_id FROM events WHERE rejected AND event_id IN ({ids})")
+        return {row[0] for row in rows}
 
     def has(there, late):
         state = there.here()
@@ -141,6 +161,7 @@ def run(hs, peers):
 
     print("-- in a quiet room, against what came since")
     server = peers["third"]
+    other, others = first_refused(server)
     there, bob, mal, tim, lou, late = without(server)
     brought_together(there)
     # The new topic has to rest on the power levels that the late one rests on.
@@ -155,6 +176,7 @@ def run(hs, peers):
     server.keys_answer = None
     rest = {place: event for place, event in late.items() if place not in ((MEMBER, mal), TOPIC)}
     check(comes(there, rest, TRIES[2] + 15), f"the rest comes by itself ({len(has(there, rest))} of {len(rest)})")
+    check(comes(other, others, TRIES[3] + 15), "and so it does in the other room")
     here = there.here()
     # The topic that is there was written after the late one.
     check(here[TOPIC] == newer, "the newer topic stays")
@@ -162,18 +184,13 @@ def run(hs, peers):
 
     print("-- after a restart")
     server = peers["fourth"]
+    other, others = first_refused(server)
     there, bob, mal, tim, lou, late = without(server)
     pat = f"@pat:{server.name}"
     ban = late[MEMBER, pat]
 
-    def refused():
-        """Which of the late events, and of the one without the power for it, are stored as refused."""
-        ids = ", ".join(f"'{event}'" for event in (*late.values(), there.refused))
-        rows = hs.query(f"SELECT event_id FROM events WHERE rejected AND event_id IN ({ids})")
-        return {row[0] for row in rows}
-
     there.most = 20
-    check(wait_for(lambda: there.said() and refused() == {ban, there.refused}, 15), "a client that reads back brings the ban that cannot be judged yet")
+    check(wait_for(lambda: there.said() and refused(there, late) == {ban, there.refused}, 15), "a client that reads back brings the ban that cannot be judged yet")
     hs.stop()
     hs.start()
     there.asked.clear()
@@ -181,7 +198,8 @@ def run(hs, peers):
     time.sleep(RETRY_SECS)
     server.keys_answer = None
     check(comes(there, late, TRIES[2] + 15), f"all of it comes by itself ({len(has(there, late))} of {len(late)})")
-    check(refused() == {there.refused}, "only what was refused for good reason stays so")
+    check(comes(other, others, TRIES[3] + 15), "and so it does in the other room")
+    check(refused(there, late) == {there.refused}, "only what was refused for good reason stays so")
     check(there.count("state_ids") == 1, f"the server that told the state is asked for it once more ({there.count('state_ids')})")
     there.look()
     unban = there.member(bob, "leave", pat)

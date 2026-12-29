@@ -1024,11 +1024,12 @@ class RoomThere:
             token = "&from=" + urllib.parse.quote(r["end"], safe="")
         return seen[::-1]
 
-    def after_gap(self, user, *missing):
+    def after_gap(self, user, *missing, first=None):
         """Pushes the second of two messages after what is missing; asked what is missing, this
-        server hands over the first alone. What the server under test says of it."""
+        server hands over the first alone, which is of the user `first` if that is given. What the
+        server under test says of it."""
         self.most = 1
-        self.say(user, "just after the gap", list(missing) or None)
+        self.say(first or user, "just after the gap", list(missing) or None)
         self.asked.clear()
         self.pushed = self.say(user, "pushed")
         return self.push(self.pushed)

@@ -205,15 +205,14 @@ impl Federation {
         if !stored.outlier {
             // It has been placed meanwhile: it came in once more, with a later event. Or a look at
             // what cites it was broken off: what was accepted in that is no longer rejected.
-            if !stored.pdu.rejected() {
-                let left_out = self.knows_left_out(room_id, &row.event_id);
-                if !left_out {
-                    let _guard = services.lock_room(room_id).await;
-                    self.recheck_rejected(room_id, &rules, row.first_ts).await?;
-                }
-                if left_out || self.may_stand_for_left_out(row) {
-                    return self.look_again_at_left_out(row, stored).await;
-                }
+            let left_out = self.knows_left_out(room_id, &row.event_id);
+            if !left_out && !stored.pdu.rejected() {
+                let _guard = services.lock_room(room_id).await;
+                self.recheck_rejected(room_id, &rules, row.first_ts).await?;
+            }
+            // Refused or not, what comes after it builds on the state that it is stored with.
+            if left_out || self.may_stand_for_left_out(row) {
+                return self.look_again_at_left_out(row, stored).await;
             }
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         }
@@ -312,7 +311,7 @@ impl Federation {
                 self.wait_or_give_up(row).await?;
             }
             Outcome::Rejected(reason) => {
-                store.forget_awaiting_auth(&row.event_id).await?;
+                self.has_its_place(row).await?;
                 tracing::info!(event_id = %row.event_id, %room_id, sender = %pdu.sender(), %reason, "an event that had been set aside could be checked now, and is rejected");
             }
             Outcome::Accepted | Outcome::SoftFailed | Outcome::AlreadyKnown => {
