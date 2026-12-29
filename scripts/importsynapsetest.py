@@ -18,7 +18,8 @@ And what is easily forgotten:
     there; the picture that a deactivated account put in a room is too;
   * an account with a capital in its name signs in with it in any case, and nobody else gets that
     name; of two that differ only in that each signs in with exactly its own (tracker #751);
-  * a password signs in also when Synapse hashed another form of it than was typed (tracker #757);
+  * a password signs in also when Synapse hashed another form of it than was typed (tracker #757),
+    and after that in each of its forms (tracker #800);
   * what a ban hid in a room stays hidden;
   * into PostgreSQL it is done twice: over an import goes the same copy of Synapse's database again,
     and not a later one;
@@ -62,6 +63,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -627,8 +629,8 @@ def verify_accounts(hs, left, say):
         "type": "m.id.thirdparty", "medium": "email", "address": "carol@example.org"}})
     say(status == 200 and answer["user_id"] == left["carol"][0], f"the email address logs in ({status} {answer.get('error')})")
     got = [hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": password, "identifier": {
-        "type": "m.id.user", "user": "nora"}})[0] for password in ("cafe 5 um2", SPELLED, SPELLED)]
-    say(got == [403, 200, 200], f"a password with letters that can be written in several ways logs in, again and again ({got})")
+        "type": "m.id.user", "user": "nora"}})[0] for password in ("cafe 5 um2", SPELLED, unicodedata.normalize("NFKC", SPELLED), SPELLED)]
+    say(got == [403, 200, 200, 200], f"a password with letters that can be written in several ways logs in, again and again, and in another of them ({got})")
     def sign_in(name):
         status, answer = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": "pwpwpwpw", "identifier": {
             "type": "m.id.user", "user": name}})
