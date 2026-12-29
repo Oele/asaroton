@@ -17,7 +17,7 @@ use asaroton_store::{DehydratedDeviceChange, DehydratedDeviceUpload, UserKeysCha
 use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, UserId};
 use serde_json::{Value, json};
 
-use crate::{Error, Result, Services, e2ee::prepare_key_upload};
+use crate::{Error, Result, Services, e2ee::prepare_key_upload, sync::delivered_up_to};
 
 /// To-device messages in one answer of [`Services::dehydrated_device_events`].
 const EVENTS_PER_ANSWER: usize = 100;
@@ -147,12 +147,13 @@ impl Services {
                 .map_err(|_| Error::invalid_param("Unknown next_batch."))?,
             None => 0,
         };
+        let up_to = self.store.stream_positions().await?.to_device;
+        let since = delivered_up_to(since, up_to);
         if since > 0 {
             self.store
                 .delete_to_device_messages_up_to(user_id, device_id, since)
                 .await?;
         }
-        let up_to = self.store.stream_positions().await?.to_device;
         let messages = self
             .store
             .to_device_messages(user_id, device_id, since, up_to, EVENTS_PER_ANSWER)

@@ -6688,6 +6688,14 @@ async fn an_account_becomes_the_servers_own_while_nobody_has_it(pool: PgPool) {
     servers_own::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/to_device_numbers.rs"]
+mod to_device_numbers;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn messages_to_devices_are_numbered_from_where_the_server_says(pool: PgPool) {
+    to_device_numbers::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[sqlx::test(migrations = false)]
 async fn no_statement_is_compiled(
     _pool: sqlx::postgres::PgPoolOptions,

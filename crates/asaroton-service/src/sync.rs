@@ -111,6 +111,13 @@ impl SyncToken {
     }
 }
 
+/// How far a device has the messages sent to it, going by the position it gives. One ahead of this
+/// server is from before its database was put back or moved, and says nothing about the messages
+/// that wait here.
+pub(crate) fn delivered_up_to(since: i64, now: i64) -> i64 {
+    if since <= now { since } else { 0 }
+}
+
 impl std::fmt::Display for SyncToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -898,7 +905,7 @@ impl Services {
 
         // To-device messages and device lists (per device).
         if let Some(device_id) = &req.device_id {
-            let td_since = since.map_or(0, |s| s.to_device);
+            let td_since = since.map_or(0, |s| delivered_up_to(s.to_device, now.to_device));
             if td_since > 0 {
                 self.store
                     .delete_to_device_messages_up_to(user, device_id, td_since)

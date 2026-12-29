@@ -612,6 +612,12 @@ pub async fn serve(
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
     let store = connect_store(&config).await?;
     let legacy_media = legacy_media(&config, store.as_ref()).await?;
+    // A database that was put back from a copy would give out numbers again that devices have had
+    // for other messages, and what waits for a device up to the number it gives counts as
+    // delivered. By the clock every start goes on after all that any earlier run gave out: there
+    // is no server with more than one of these messages in each millisecond.
+    (store.go_on_to_device_after(asaroton_store::now_ts()).await)
+        .context("numbering the messages between devices")?;
     let services = Services::new(service_config(&config, legacy_media)?, store).await?;
     let fan_out_saver = keep_fan_outs(&services, &config.data_dir).await?;
     services.recover_admin_tasks().await?;

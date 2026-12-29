@@ -1058,6 +1058,19 @@ impl E2eeStore for PostgresStore {
         Ok(row.get::<i64, _>(0))
     }
 
+    async fn go_on_to_device_after(&self, position: i64) -> Result<()> {
+        sqlx::query(
+            "SELECT setval('to_device_seq', $1) FROM to_device_seq
+              WHERE last_value < $1",
+        )
+        .bind(position)
+        .execute(&self.pool)
+        .await?;
+        // Whoever syncs is told where the messages stand by this, once it was asked.
+        (self.streams().await?).seed(Stream::ToDevice, position);
+        Ok(())
+    }
+
     async fn get_push_rules(&self, user_id: &UserId) -> Result<Option<(serde_json::Value, i64)>> {
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT ruleset::text, stream_id FROM push_rules WHERE user_id = $1")

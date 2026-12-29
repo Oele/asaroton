@@ -28,7 +28,7 @@ use crate::{
     notifier::Notification,
     push::UnreadRules,
     rooms::timeline::{StreamToken, sent_by_ignored},
-    sync::{IgnoreList, SyncToken, receipts_content},
+    sync::{IgnoreList, SyncToken, delivered_up_to, receipts_content},
 };
 
 const MAX_TIMELINE_LIMIT: usize = 1000;
@@ -934,18 +934,16 @@ impl SlidingSyncConnections {
     }
 }
 
-/// A to-device `since` on `/v4/sync` (MSC4538): a position this server could have handed out
-/// as `next_batch`, else `M_INVALID_PARAM`. None given: nothing delivered yet.
-fn to_device_since(since: Option<&str>, now: i64) -> Result<i64> {
+/// A to-device `since` on `/v4/sync` (MSC4538): what looks like a `next_batch` of a server, else
+/// `M_INVALID_PARAM`. None given: nothing delivered yet. One that is ahead of this server is no
+/// error: the client would send it again and again (see [`delivered_up_to`]).
+fn to_device_since(since: Option<&str>) -> Result<i64> {
     let Some(s) = since else {
         return Ok(0);
     };
-    s.parse::<i64>()
-        .ok()
-        .filter(|n| (0..=now).contains(n))
-        .ok_or_else(|| {
-            Error::invalid_param("The to-device since is not a position this server gave out.")
-        })
+    s.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| {
+        Error::invalid_param("The to-device since is not a position this server gave out.")
+    })
 }
 
 /// `M_UNKNOWN_POS`, saying `why` the position is not taken. The request log keeps this text
@@ -1734,17 +1732,13 @@ impl Services {
             .unwrap_or_default();
         if let (Some(td), Some(device_id)) = (&req.extensions.to_device, &req.device_id) {
             let since_td: i64 = match req.dialect {
-                // The unstable endpoint reads a `since` it cannot use as nothing delivered. One
-                // that is ahead of this server, from before its database was put back or moved,
-                // says nothing about the messages that wait here.
-                Dialect::Unstable => td
-                    .since
-                    .as_deref()
+                // The unstable endpoint reads a `since` it cannot use as nothing delivered.
+                Dialect::Unstable => (td.since.as_deref())
                     .and_then(|s| s.parse().ok())
-                    .filter(|n| *n <= now.to_device)
                     .unwrap_or(0),
-                Dialect::V4 => to_device_since(td.since.as_deref(), now.to_device)?,
+                Dialect::V4 => to_device_since(td.since.as_deref())?,
             };
+            let since_td = delivered_up_to(since_td, now.to_device);
             if since_td > 0 {
                 self.store
                     .delete_to_device_messages_up_to(user, device_id, since_td)
@@ -3268,12 +3262,12 @@ mod tests {
     }
 
     #[test]
-    fn a_v4_to_device_since_is_one_the_server_gave_out() {
-        assert_eq!(to_device_since(None, 5).ok(), Some(0));
-        assert_eq!(to_device_since(Some("0"), 5).ok(), Some(0));
-        assert_eq!(to_device_since(Some("5"), 5).ok(), Some(5));
-        for bad in ["6", "-1", "abc", "", "1.5"] {
-            assert!(to_device_since(Some(bad), 5).is_err(), "{bad:?}");
+    fn a_v4_to_device_since_is_a_position() {
+        assert_eq!(to_device_since(None).ok(), Some(0));
+        assert_eq!(to_device_since(Some("0")).ok(), Some(0));
+        assert_eq!(to_device_since(Some("5")).ok(), Some(5));
+        for bad in ["-1", "abc", "", "1.5"] {
+            assert!(to_device_since(Some(bad)).is_err(), "{bad:?}");
         }
     }
 

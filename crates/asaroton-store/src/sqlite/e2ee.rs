@@ -489,6 +489,16 @@ impl E2eeStore for SqliteStore {
         SqliteStore::max_to_device_stream_id(self).await
     }
 
+    async fn go_on_to_device_after(&self, position: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE sync_stream_positions SET position = MAX(position, ?) WHERE name = 'to_device'",
+        )
+        .bind(position)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
     async fn get_push_rules(&self, user_id: &UserId) -> Result<Option<(Value, i64)>> {
         SqliteStore::get_push_rules(self, user_id).await
     }

@@ -82,6 +82,7 @@ STORE_TESTS = {
     "mysql::thread_subscriptions::tests::thread_subscriptions_survive_reopen": ("thread_subscriptions", True),
     "mysql::threepids::tests::threepid_sessions_survive_reopen": ("threepids", True),
     "mysql::timeline_tests::signed_timeline_is_atomic_and_survives_reopen": ("timeline", True),
+    "mysql::to_device::tests::messages_to_devices_are_numbered_from_where_the_server_says": ("to_device_numbers", False),
     "mysql::to_device::tests::to_device_delivery_survives_reopen": ("to_device", True),
     "mysql::transactions::tests::old_transaction_ids_are_forgotten": ("old_txns", False),
     "mysql::transactions::tests::transaction_mappings_survive_reopen": ("txns", True),

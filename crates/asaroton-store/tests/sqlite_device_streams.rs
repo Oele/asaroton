@@ -687,3 +687,12 @@ async fn distinct_edus_commit_complete_contiguous_batches() {
         }
     }
 }
+
+#[path = "fixtures/to_device_numbers.rs"]
+mod to_device_numbers;
+
+#[tokio::test]
+async fn messages_to_devices_are_numbered_from_where_the_server_says() {
+    let (_dir, _url, db) = open().await;
+    to_device_numbers::check(&db).await;
+}

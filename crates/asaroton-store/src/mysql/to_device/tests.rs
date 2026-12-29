@@ -648,3 +648,15 @@ async fn to_device_delivery_survives_reopen() {
     verify(&reader).await;
     reader.close().await;
 }
+
+#[path = "../../../tests/fixtures/to_device_numbers.rs"]
+mod to_device_numbers;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_to_device_numbers_test"]
+async fn messages_to_devices_are_numbered_from_where_the_server_says() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    to_device_numbers::check(&db).await;
+    db.close().await;
+}

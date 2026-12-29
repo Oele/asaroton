@@ -1758,6 +1758,9 @@ pub trait E2eeStore: Send + Sync {
         up_to: i64,
     ) -> Result<()>;
     async fn max_to_device_stream_id(&self) -> Result<i64>;
+    /// Numbers the messages to devices from after `position`, if they are not that far yet. For
+    /// the start of the server, before anything is written.
+    async fn go_on_to_device_after(&self, position: i64) -> Result<()>;
 
     /// Store the device, encrypted data and all keys together, with the news of it. Retire a
     /// different old device and its inbox in the same transaction. Refreshing the same ID keeps its
