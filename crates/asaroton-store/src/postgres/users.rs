@@ -19,7 +19,7 @@ use crate::{OAUTH_ADMIN_SCOPE, SyncStream as Stream, has_oauth_admin_scope};
 
 use crate::account_rows::{
     DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow, decode_departure,
-    decode_unfinished_profile, erasures,
+    decode_unfinished_profile, erasures, same_but_for_case,
 };
 
 fn trusted_oauth_client(client_id: &str, trusted_clients: &[String]) -> bool {
@@ -680,6 +680,17 @@ impl UserStore for PostgresStore {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.is_some())
+    }
+
+    async fn users_in_any_case(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT user_id FROM users
+             WHERE lower(user_id COLLATE \"C\") = lower($1::text COLLATE \"C\") ORDER BY user_id",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        same_but_for_case(found, user_id)
     }
 
     async fn count_users(&self) -> Result<i64> {

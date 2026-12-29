@@ -99,7 +99,7 @@ pub(super) async fn check_stage(
                     message: "Unsupported identifier.".into(),
                 };
             };
-            let Ok(user_id) = services.resolve_user_identifier(&ident.user) else {
+            let Ok(user_id) = services.resolve_user_identifier(&ident.user).await else {
                 return StageResult::Failed {
                     kind: ErrorKind::Forbidden,
                     message: "Sign-in failed. Check the account name and password.".into(),

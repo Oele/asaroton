@@ -248,9 +248,15 @@ impl AsarotonHost {
         username: &str,
         password: &str,
     ) -> Result<Option<(User, i64)>, HostError> {
-        let Ok(user_id) = self.services.resolve_user_identifier(username.trim()) else {
-            verify_against_dummy(password).await;
-            return Ok(None);
+        let user_id = match self.services.resolve_user_identifier(username.trim()).await {
+            Ok(user_id) => user_id,
+            Err(error @ asaroton_service::Error::Store(_)) => {
+                return Err(host_error("looking up an account")(error));
+            }
+            Err(_) => {
+                verify_against_dummy(password).await;
+                return Ok(None);
+            }
         };
         if !self.has_password(&user_id).await? {
             verify_against_dummy(password).await;
@@ -298,30 +304,9 @@ impl AsarotonHost {
         tokens(session)
     }
 
-    /// Whether Asaroton has a password for the user, as `check_password` looks it up (with the
-    /// lower-cased localpart as a fallback).
     async fn has_password(&self, user_id: &UserId) -> Result<bool, HostError> {
-        let store = &self.services.store;
-        if store
-            .get_password_hash(user_id)
-            .await
-            .map_err(failed("looking up a password"))?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        let lower = user_id.localpart().to_lowercase();
-        if lower == user_id.localpart() {
-            return Ok(false);
-        }
-        let Some(folded) = parse_user(&format!("@{lower}:{}", user_id.server_name())) else {
-            return Ok(false);
-        };
-        Ok(store
-            .get_password_hash(&folded)
-            .await
-            .map_err(failed("looking up a password"))?
-            .is_some())
+        let hash = self.services.store.get_password_hash(user_id).await;
+        Ok(hash.map_err(failed("looking up a password"))?.is_some())
     }
 
     /// Describe the presented token's grant while its device still exists.
@@ -564,10 +549,9 @@ impl Host for AsarotonHost {
         Ok(
             if self
                 .services
-                .store
-                .user_exists(&id)
+                .name_in_use(&id)
                 .await
-                .map_err(failed("checking a username"))?
+                .map_err(host_error("checking a username"))?
             {
                 Availability::Taken
             } else {
@@ -952,7 +936,7 @@ mod tests {
     use asaroton_service::{Services, account::Registration, config::LegacyMedia};
     use asaroton_store::PostgresStore;
 
-    use super::{AsarotonHost, HostError, failed, host_error};
+    use super::{AsarotonHost, Availability, Host as _, HostError, failed, host_error};
 
     #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
     async fn ordinary_account_satisfies_lithostroton_host_contract(
@@ -1031,6 +1015,87 @@ mod tests {
         fn kind(&self) -> sqlx::error::ErrorKind {
             sqlx::error::ErrorKind::UniqueViolation
         }
+    }
+
+    /// Accounts from before names were in lower case.
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn a_name_signs_in_in_another_case_when_only_one_account_has_it(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let config = toml::from_str(
+            "server_name = 'example.org'\ndatabase_url = 'postgres:///unused'\n[oauth]\nenabled = true",
+        )?;
+        let services = Services::new(
+            crate::server::service_config(&config, LegacyMedia::Off)?,
+            Arc::new(PostgresStore::from_pool(pool)),
+        )
+        .await?;
+        for (name, password) in [
+            ("Carla", "hers"),
+            ("Twin", "one"),
+            ("tWin", "two"),
+            ("BOB", "old"),
+            ("bob", "new"),
+        ] {
+            let user = asaroton_store::NewUser {
+                user_id: ruma::OwnedUserId::try_from(format!("@{name}:example.org"))?,
+                password_hash: Some(asaroton_auth::hash_password(password).unwrap()),
+                display_name: None,
+                is_admin: false,
+                is_guest: false,
+                appservice_id: None,
+            };
+            services.store.create_user(user).await?;
+        }
+        let host = AsarotonHost {
+            services,
+            registration: true,
+            mail: None,
+        };
+        for (typed, password, who) in [
+            ("carla", "hers", Some("@Carla:example.org")),
+            ("CARLA", "hers", Some("@Carla:example.org")),
+            ("@carla:example.org", "hers", Some("@Carla:example.org")),
+            ("Carla", "his", None),
+            ("Twin", "one", Some("@Twin:example.org")),
+            ("tWin", "two", Some("@tWin:example.org")),
+            ("tWin", "one", None),
+            ("twin", "one", None),
+            ("TWIN", "two", None),
+            // Of several the one in lower case, unless the name is typed as that of another.
+            ("Bob", "new", Some("@bob:example.org")),
+            ("@boB:example.org", "new", Some("@bob:example.org")),
+            ("bob", "new", Some("@bob:example.org")),
+            ("BOB", "old", Some("@BOB:example.org")),
+            ("BOB", "new", None),
+        ] {
+            let found = host.check_password(typed, password).await?;
+            assert_eq!(found.map(|user| user.user_id).as_deref(), who, "{typed}");
+        }
+        for (name, expected) in [
+            ("carla", Availability::Taken),
+            ("twin", Availability::Taken),
+            ("carl", Availability::Available),
+        ] {
+            assert_eq!(host.localpart_available(name).await?, expected, "{name}");
+        }
+        let new = Registration {
+            localpart: Some("carla".into()),
+            password: Some("a password of somebody else".into()),
+            ..Registration::default()
+        };
+        let refused = host.services.register(new).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(asaroton_service::Error::Matrix {
+                    kind: ruma::api::error::ErrorKind::UserInUse,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        Ok(())
     }
 
     #[test]

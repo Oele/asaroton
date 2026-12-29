@@ -103,6 +103,10 @@ impl UserStore for SqliteStore {
         Self::user_exists(self, user_id).await
     }
 
+    async fn users_in_any_case(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
+        Self::users_in_any_case(self, user_id).await
+    }
+
     async fn count_users(&self) -> Result<i64> {
         Self::count_users(self).await
     }

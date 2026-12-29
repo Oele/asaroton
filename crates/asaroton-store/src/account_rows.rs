@@ -1,6 +1,6 @@
 //! Rows shared by the PostgreSQL and SQLite account and session queries.
 
-use ruma::{OwnedDeviceId, OwnedUserId};
+use ruma::{OwnedDeviceId, OwnedUserId, UserId};
 
 use crate::{
     AccessToken, Device, Erasure, Error, Result, StreamOrdering, TokenGrant, Ts,
@@ -204,6 +204,15 @@ pub(crate) fn decode_unfinished_profile(
         change_no,
         since_ts,
     })
+}
+
+/// The IDs among `found` that differ from `user` in the case of ASCII letters at most, whatever
+/// else a database takes for equal.
+pub(crate) fn same_but_for_case(found: Vec<String>, user: &UserId) -> Result<Vec<OwnedUserId>> {
+    (found.into_iter())
+        .filter(|id| id.eq_ignore_ascii_case(user.as_str()))
+        .map(|id| OwnedUserId::try_from(id).map_err(|e| Error::Corrupt(e.to_string())))
+        .collect()
 }
 
 #[test]

@@ -186,7 +186,12 @@ impl Services {
     /// Whether a localpart is available for public signup.
     pub async fn is_username_available(&self, localpart: &str) -> Result<bool> {
         let user_id = self.validate_public_localpart(localpart)?;
-        Ok(!self.store.user_exists(&user_id).await?)
+        Ok(!self.name_in_use(&user_id).await?)
+    }
+
+    /// Whether an account has this name, in whatever case: no other one gets it then.
+    pub async fn name_in_use(&self, user_id: &UserId) -> Result<bool> {
+        Ok(!self.store.users_in_any_case(user_id).await?.is_empty())
     }
 
     /// Check a password being set on an account, counting Unicode scalar values.
@@ -326,6 +331,12 @@ impl Services {
         kind: Option<asaroton_store::AccountKind>,
     ) -> Result<User> {
         crate::profile::check_name_and_picture(reg.display_name.as_deref(), None)?;
+        if let Some(id) = &requested_id
+            && !reg.upgrades_guest
+            && self.name_in_use(id).await?
+        {
+            return Err(Error::user_in_use());
+        }
         let password_hash = match &reg.password {
             Some(pw) => Some(self.hash_new_password(pw).await?),
             None => None,
@@ -404,8 +415,7 @@ impl Services {
     }
 
     /// Check the password of a user who is signed in already, for interactive auth. Returns the
-    /// user if it matches. A user ID whose localpart contains upper-case letters falls back to the
-    /// lower-cased form, like Synapse.
+    /// user if it matches.
     pub async fn check_password(&self, user_id: &UserId, password: &str) -> Result<Option<User>> {
         let checked = self
             .verify_password_credential(user_id, password, Asked::SignedIn, None)
@@ -446,7 +456,7 @@ impl Services {
             .map(|user| (user, version)))
     }
 
-    /// Return the resolved account and the version read alongside the verified hash.
+    /// Return the account and the version read alongside the verified hash.
     async fn verify_password_credential(
         &self,
         user_id: &UserId,
@@ -454,23 +464,11 @@ impl Services {
         asked: Asked,
         client: Option<&str>,
     ) -> Result<Option<(OwnedUserId, i64)>> {
-        let mut candidate = user_id.to_owned();
-        let mut credential = self.store.get_password_credential(&candidate).await?;
-        if credential.is_none()
-            && user_id.localpart().chars().any(char::is_uppercase)
-            && let Ok(folded) = OwnedUserId::try_from(format!(
-                "@{}:{}",
-                user_id.localpart().to_lowercase(),
-                user_id.server_name()
-            ))
-        {
-            candidate = folded;
-            credential = self.store.get_password_credential(&candidate).await?;
-        }
+        let credential = self.store.get_password_credential(user_id).await?;
         let version = self
-            .check_stored_password(&candidate, password, credential, asked, client)
+            .check_stored_password(user_id, password, credential, asked, client)
             .await?;
-        Ok(version.map(|version| (candidate, version)))
+        Ok(version.map(|version| (user_id.to_owned(), version)))
     }
 
     /// The version of the password if it is the right one. An account that has none, or that is
@@ -550,8 +548,27 @@ impl Services {
         (self.known_clients).add(&user_id.as_str().to_lowercase(), client);
     }
 
-    /// Resolve a login identifier (`@user:server` or bare localpart) to a local user ID.
-    pub fn resolve_user_identifier(&self, ident: &str) -> Result<OwnedUserId> {
+    /// Resolve a login identifier (`@user:server` or bare localpart) to a local user ID: that of
+    /// the account with exactly this name, or else of the only one with this name in another
+    /// case, or of the one in lower case if there are several. When there is none, a bare name is
+    /// taken in lower case.
+    pub async fn resolve_user_identifier(&self, ident: &str) -> Result<OwnedUserId> {
+        let bare = !ident.starts_with('@');
+        let typed = self.typed_user_identifier(ident)?;
+        let mut accounts = self.store.users_in_any_case(&typed).await?;
+        if accounts.is_empty() && bare {
+            return self.typed_user_identifier(&ident.to_lowercase());
+        }
+        if accounts.contains(&typed) {
+            return Ok(typed);
+        }
+        if accounts.len() > 1 {
+            accounts.retain(|id| !id.localpart().contains(|c: char| c.is_ascii_uppercase()));
+        }
+        Ok(accounts.pop().unwrap_or(typed))
+    }
+
+    fn typed_user_identifier(&self, ident: &str) -> Result<OwnedUserId> {
         if ident.starts_with('@') {
             let uid =
                 OwnedUserId::try_from(ident).map_err(|e| Error::invalid_param(e.to_string()))?;
@@ -562,8 +579,7 @@ impl Services {
             }
             Ok(uid)
         } else {
-            let lp = ident.to_lowercase();
-            OwnedUserId::try_from(format!("@{lp}:{}", self.config.server_name))
+            OwnedUserId::try_from(format!("@{ident}:{}", self.config.server_name))
                 .map_err(|e| Error::invalid_param(e.to_string()))
         }
     }

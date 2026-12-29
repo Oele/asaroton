@@ -396,6 +396,13 @@ impl Services {
                 "Another application service controls this Matrix user ID.",
             ));
         }
+        // Among its own users the case may tell them apart.
+        for other in self.store.users_in_any_case(user).await? {
+            let other = self.store.get_user(&other).await?;
+            if other.is_some_and(|o| o.appservice_id.as_deref() != Some(appservice.id.as_str())) {
+                return Err(Error::user_in_use());
+            }
+        }
         let created = self
             .store
             .create_user(asaroton_store::NewUser {

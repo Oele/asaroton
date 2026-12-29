@@ -1,12 +1,12 @@
 //! Local accounts and versioned password credentials.
 
-use ruma::UserId;
+use ruma::{OwnedUserId, UserId};
 use sqlx::{MySql, Transaction};
 
 use super::MySqlStore;
 use crate::{
     Error, NewUser, Result, User,
-    account_rows::{UserRow, avatar_sql, name_sql},
+    account_rows::{UserRow, avatar_sql, name_sql, same_but_for_case},
     now_ts,
 };
 
@@ -220,6 +220,18 @@ impl MySqlStore {
         .bind(identity)
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// The accounts with this name in whatever case.
+    pub async fn users_in_any_case(&self, user: &UserId) -> Result<Vec<OwnedUserId>> {
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT CONVERT(user_id USING utf8mb4) FROM users
+             WHERE any_case_hash=UNHEX(SHA2(LOWER(CONVERT(? USING utf8mb4)),256)) ORDER BY id",
+        )
+        .bind(user.as_str().as_bytes())
+        .fetch_all(&self.pool)
+        .await?;
+        same_but_for_case(found, user)
     }
 
     /// Count local users other than guests and application-service accounts.

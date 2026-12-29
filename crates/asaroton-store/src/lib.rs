@@ -171,6 +171,9 @@ pub trait UserStore:
     ) -> Result<Option<User>>;
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>>;
     async fn user_exists(&self, user_id: &UserId) -> Result<bool>;
+    /// The accounts with this name in whatever case, that one included. Accounts from before
+    /// names were in lower case can have capitals (the specification's historical user IDs).
+    async fn users_in_any_case(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>>;
     async fn count_users(&self) -> Result<i64>;
     /// The hash and credential version read from the same account row.
     async fn get_password_credential(&self, user_id: &UserId) -> Result<Option<(String, i64)>>;

@@ -113,7 +113,7 @@ pub async fn is_localpart_available(
         async {
             require_mas(&services, &headers)?;
             let id = services.validate_localpart(&q.localpart)?;
-            if services.store.user_exists(&id).await? {
+            if services.name_in_use(&id).await? {
                 return Err(Error::matrix(
                     ruma::api::error::ErrorKind::UserInUse,
                     StatusCode::BAD_REQUEST,

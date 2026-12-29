@@ -272,17 +272,19 @@ profile fields, including `m.tz`. It also copies sessions, keys, pushers, email 
 dehydrated devices and thread subscriptions. Messages between devices that wait for another server,
 such as room keys, are sent by Asaroton in the same order. Events that a client scheduled come
 along; one whose time has passed is sent when Asaroton starts. An email address signs in when
-`asaroton.toml` has an `[email]` section. Uploads come along whoever made them, since a picture
-stays in its room when the account that sent it is deactivated. Clients
-can finish a pending upload at its original MXC URI within Asaroton's 24-hour
-window, measured from the time the client reserved the ID on Synapse. The
-comparison script checks each user's counts of pending and completed uploads.
-Uploads that Synapse gave only to clients with an access token need one here as well: the import
-puts the freeze of the [unauthenticated media endpoints](#operations) at
-the oldest of them, also when the new server was started before the import and has a later time, and
-says which time counts. A server that was imported before Asaroton did this can set
-`[media] legacy_frozen_since` to the time from which Synapse asked for a token
-(`enable_authenticated_media`, on by default since Synapse 1.120).
+`asaroton.toml` has an `[email]` section. An account from the time when names could have
+capitals signs in with its name in any case, and nobody else can register that name. Where two
+accounts have names that differ only in that, each signs in with exactly its own, and a name typed
+in another way is that of the one in lower case, if there is one. Uploads come
+along whoever made them, since a picture stays in its room when the account that sent it is
+deactivated. Clients can finish a pending upload at its original MXC URI within Asaroton's
+24-hour window, measured from the time the client reserved the ID on Synapse.
+The comparison script checks each user's counts of pending and completed uploads. Uploads that
+Synapse gave only to clients with an access token need one here as well: the import puts the
+freeze of the [unauthenticated media endpoints](#operations) at the oldest of them, also when the
+new server was started before the import and has a later time, and says which time counts. A server that
+was imported before Asaroton did this can set `[media] legacy_frozen_since` to the time from which
+Synapse asked for a token (`enable_authenticated_media`, on by default since Synapse 1.120).
 The rooms that an application service lists in a directory of its own come along when
 `asaroton.toml` names its registration; the importer reports the services it does not know.
 

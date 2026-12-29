@@ -6,7 +6,7 @@ use sqlx::{Row, Sqlite, Transaction, types::Json};
 
 use super::{SqliteStore, device_streams, e2ee::delete_device_keys};
 use crate::account_rows::{
-    DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow,
+    DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow, same_but_for_case,
 };
 use crate::{
     AccessToken, DeletedDevices, Device, Error, KeyNews, NewDeviceSession, RefreshToken, Result,
@@ -40,6 +40,16 @@ impl SqliteStore {
                 .fetch_one(&self.readers)
                 .await?,
         )
+    }
+
+    pub async fn users_in_any_case(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT user_id FROM users WHERE lower(user_id) = lower(?) ORDER BY user_id",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        same_but_for_case(found, user_id)
     }
 
     pub async fn count_users(&self) -> Result<i64> {

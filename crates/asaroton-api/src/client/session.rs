@@ -49,7 +49,7 @@ pub async fn login(
     let session = match &body.login_info {
         LoginInfo::Password(p) => match &p.identifier {
             Some(UserIdentifier::Matrix(m)) => {
-                let user_id = services.resolve_user_identifier(&m.user)?;
+                let user_id = services.resolve_user_identifier(&m.user).await?;
                 services
                     .login_with_password(
                         &req.client,
@@ -91,7 +91,7 @@ pub async fn login(
                 Some(UserIdentifier::Matrix(m)) => m.user.clone(),
                 _ => return Err(Error::bad_json("Missing user identifier.")),
             };
-            let user_id = services.resolve_user_identifier(&ident)?;
+            let user_id = services.resolve_user_identifier(&ident).await?;
             let account = services
                 .ensure_appservice_user(&appservice, &user_id)
                 .await?;

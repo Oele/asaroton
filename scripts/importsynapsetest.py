@@ -16,6 +16,8 @@ And what is easily forgotten:
     that was forgotten and joined again is there;
   * the email address signs in, and the link to a sign-in provider that the configuration names is
     there; the picture that a deactivated account put in a room is too;
+  * an account with a capital in its name signs in with it in any case, and nobody else gets that
+    name; of two that differ only in that each signs in with exactly its own (tracker #751);
   * a password signs in also when Synapse hashed another form of it than was typed (tracker #757);
   * what a ban hid in a room stays hidden;
   * an account that waits for approval is locked, and an administrator can let it in;
@@ -372,6 +374,10 @@ def accounts(server, there, left):
         "external_ids": [{"auth_provider": "oidc-work", "external_id": "carol-1"},
                          {"auth_provider": "saml", "external_id": "carol-2"}]})
     admin("PUT", f"/v2/users/{account('nora')}", {"password": SPELLED})
+    # Synapse makes no names with capitals any more.
+    for name in ("Carla", "Twin", "tWin"):
+        sql(server, f"INSERT INTO users SELECT (jsonb_populate_record(u, jsonb_build_object('name', '@{name}:{NAME}'))).* "
+                    f"FROM users u WHERE u.name = '{left['carol'][0]}'")
     admin("PUT", f"/v2/users/{account('lena')}", {"locked": True})
     admin("PUT", f"/v1/suspend/{account('sven')}", {"suspend": True})
     sql(server, f"UPDATE users SET approved = false WHERE name = '{left['wendy'][0]}'")
@@ -616,6 +622,15 @@ def verify_accounts(hs, left, say):
     got = [hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": password, "identifier": {
         "type": "m.id.user", "user": "nora"}})[0] for password in ("cafe 5 um2", SPELLED, SPELLED)]
     say(got == [403, 200, 200], f"a password with letters that can be written in several ways logs in, again and again ({got})")
+    def sign_in(name):
+        status, answer = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": "pwpwpwpw", "identifier": {
+            "type": "m.id.user", "user": name}})
+        return answer["user_id"].split(":")[0] if status == 200 else status
+    got = {name: sign_in(name) for name in ("Carla", "carla", f"@CARLA:{NAME}", "Twin", "tWin", "twin")}
+    say(got == {"Carla": "@Carla", "carla": "@Carla", f"@CARLA:{NAME}": "@Carla", "Twin": "@Twin", "tWin": "@tWin", "twin": 403},
+        f"an account with a capital in its name signs in with it in any case, two such each with their own ({got})")
+    got = [hs.req("GET", f"/_matrix/client/v3/register/available?username={name}")[1].get("errcode") for name in ("carla", "Carla", "twin", "carl")]
+    say(got == ["M_USER_IN_USE"] * 3 + [None], f"and nobody else gets that name ({got})")
     links = about("carol")["external_ids"]
     say(links == [{"auth_provider": ISSUER, "external_id": "carol-1"}], f"the link to the sign-in provider ({links})")
     refused = {name: hs.req("POST", "/_matrix/client/v3/createRoom", {}, left[name][1])[1].get("errcode") for name in ("lena", "sven")}
