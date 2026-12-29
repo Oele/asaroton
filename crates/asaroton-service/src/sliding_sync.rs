@@ -2241,6 +2241,7 @@ impl Services {
         BTreeSet<OwnedUserId>,
     )> {
         let mut users: BTreeSet<OwnedUserId> = BTreeSet::new();
+        let here = &self.config.server_name;
         if p.scope.lists.is_none() && p.scope.rooms.is_none() {
             users.extend(self.local_users_sharing_with(user).await?);
         } else {
@@ -2250,14 +2251,13 @@ impl Services {
                 }
                 users.extend(
                     self.store
-                        .members(room_id, Some("join"))
+                        .members_of_server(room_id, here, i64::MAX)
                         .await?
                         .into_iter()
                         .map(|m| m.user_id),
                 );
             }
         }
-        users.retain(|u| self.is_local(u));
 
         let wanted = |field: &str| {
             p.fields

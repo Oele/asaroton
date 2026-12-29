@@ -14,13 +14,19 @@ field that is not set. Element Web asks for each field it was told nothing about
 (tracker #448). A profile of another server's user is asked for once in a few minutes, a failure
 too, unless a client wants the whole profile or the name.
 
-The lab: Alice and Bob share a room, Carol shares none with Alice.
+Whose profiles a connection gets for certain lists or rooms is found without reading the members
+that other servers have there.
 
-Needs what scripts/fedlab.py needs. Takes about twenty-five seconds.
+The lab: Alice and Bob share a room, Carol shares none with Alice. Ivy and Jon are in a room with
+sixty users of another server.
+
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/profilestest.py [--keep]
 """
-import json, re, threading, time, urllib.parse
+import json, os, re, threading, time, urllib.parse
+
+os.environ["RUST_LOG"] = "info,sqlx::query=debug"
 
 from fedlab import check, run_lab
 
@@ -139,6 +145,7 @@ def run(hs, peers):
 
     classic(hs)
     remote(hs, peers["mock"])
+    crowded(hs, peers["mock"])
 
 
 def classic(hs):
@@ -230,6 +237,29 @@ def remote(hs, peer):
     answers = [get(nobody, field) for field in (STATUS, CALL, STATUS)]
     check([st for st, _ in answers] == [404] * 3 and asked == [hana] * 3 + [nobody],
           f"a failure is remembered as well ({answers}, {asked})")
+
+
+def crowded(hs, peer, crowd=60):
+    """Whom the extension covers in a room where most members are of another server."""
+    (ivy, i_token), (jon, j_token) = (hs.register(n) for n in ("ivy", "jon"))
+    st, created = hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11", "name": "Hall"}, i_token)
+    assert st == 200, created
+    room = created["room_id"]
+    st, r = hs.req("POST", f"/_matrix/client/v3/join/{urllib.parse.quote(room)}", {}, j_token)
+    assert st == 200, r
+    for n in range(crowd):
+        peer.join(hs.fed, room, f"u{n}")
+    for what, scope in (("a list", {"lists": ["all"]}), ("a room", {"rooms": [room]})):
+        before = len(hs.log_lines("rows_returned="))
+        st, r = hs.req("POST", f"{SLIDING}?timeout=0", {
+            "conn_id": what, "lists": {"all": {"ranges": [[0, 10]], "timeline_limit": 1}},
+            "room_subscriptions": {room: {"timeline_limit": 1}},
+            "extensions": {EXT: {"enabled": True, **scope}}}, i_token)
+        assert st == 200, r
+        users = r.get("extensions", {}).get(EXT, {}).get("users") or {}
+        check(set(users) == {ivy, jon}, f"for {what} with {crowd} members of another server: Ivy and Jon ({sorted(users)})")
+        rows = [int(re.search(r"rows_returned=(\d+)", line)[1]) for line in hs.log_lines("rows_returned=")[before:] if "room_memberships" in line]
+        check(rows and max(rows) < crowd, f"and no statement reads all members (most rows: {max(rows, default=None)})")
 
 
 if __name__ == "__main__":
