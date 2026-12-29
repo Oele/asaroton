@@ -790,6 +790,11 @@ administration API shows none and finds nobody by them: look them up in MAS.
   [measurements](performance.md#whole-states-of-very-large-rooms-2026-12-28). The database comes on
   top of that. The process stays as large as it was at its peak, though most of that is free inside it
   and is used again.
+- What comes from other servers has a bound of its own within that. The answers to joins of large rooms
+  take 1 GiB of text together at most, and the states and authorization chains that are fetched for
+  received events take 1 GiB of memory together at most. A join whose answer does not fit fails, and the
+  client is told to try again later. An event whose state does not fit waits and is looked at again; the
+  log then says `there is no memory now for what … builds on`.
 - `scripts/loadtest.py` is a synthetic client swarm for capacity checks and
   `scripts/fuzz.sh` runs the fuzz targets under `fuzz/` (needs the nightly toolchain).
 
