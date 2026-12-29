@@ -25,6 +25,7 @@ use crate::{
     Error, Result,
     answers::{AnswerMemory, AnswerShare},
     discovery::{Discovery, Found, Resolved},
+    once_more,
 };
 
 /// Timeout for ordinary federation requests. Joins and state fetches use a longer one.
@@ -564,7 +565,7 @@ impl FederationClient {
         quiet: Option<Duration>,
     ) -> Result<reqwest::Response> {
         let until = quiet.map(|quiet| Instant::now() + quiet);
-        let answer = unless_quiet(destination, until, request.send()).await;
+        let answer = unless_quiet(destination, until, once_more::send(request)).await;
         if answer.is_err() {
             self.discovery.invalidate(destination).await;
         }
@@ -611,7 +612,7 @@ impl FederationClient {
         for (k, v) in &parts.headers {
             req = req.header(k, v);
         }
-        let resp = match req.send().await {
+        let resp = match once_more::send(req).await {
             Ok(r) => r,
             Err(e) => {
                 self.discovery.invalidate(destination).await;
@@ -644,7 +645,7 @@ impl FederationClient {
             .get(&url)
             .header(http::header::HOST, &found.at.host_header)
             .timeout(REQUEST_TIMEOUT);
-        let resp = match req.send().await {
+        let resp = match once_more::send(req).await {
             Ok(r) => r,
             Err(e) => {
                 self.discovery.invalidate(destination).await;

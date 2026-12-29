@@ -21,6 +21,7 @@ use rustls::pki_types::{CertificateDer, pem::PemObject};
 use crate::{
     Error, FederationConfig, Result,
     discovery::Resolved,
+    once_more::once_more,
     outbound::{self, IpRange},
 };
 
@@ -243,7 +244,7 @@ fn client(
         Some(tls) => builder.tls_backend_preconfigured(tls.clone()),
         None => builder.danger_accept_invalid_certs(true),
     };
-    builder
+    once_more(builder)
         .build()
         .map_err(|e| Error::Protocol(format!("http client: {e}")))
 }
