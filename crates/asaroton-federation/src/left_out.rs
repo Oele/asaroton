@@ -56,7 +56,9 @@ const TRIES: i32 = 4;
 /// What the events of one room that was joined may take in memory.
 const MOST_KEPT: usize = 32 * 1024 * 1024;
 /// The same for one gap, for how many gaps of a room that goes, and for all rooms together: the
-/// other servers choose how many gaps there are.
+/// other servers choose how many gaps there are. This is not of the amount for what is fetched
+/// (`answers`): that holds things for minutes, counts nothing of up to 4 MiB, and has nothing left
+/// for the newest when it is full. Here it is the oldest that goes.
 const MOST_KEPT_OF_GAP: usize = 4 * 1024 * 1024;
 const MOST_GAPS: usize = 4;
 const MOST_KEPT_OF_GAPS: usize = 32 * 1024 * 1024;
@@ -88,6 +90,33 @@ impl LeftOutEvent {
     }
 }
 
+pub(crate) type LeftOutEvents = HashMap<OwnedEventId, LeftOutEvent>;
+
+/// Those of the events that fit in so much, the smallest first: who writes much pushes out their
+/// own.
+fn that_fit(events: LeftOutEvents, mut left: usize) -> LeftOutEvents {
+    let mut events: Vec<_> = events.into_iter().collect();
+    events.sort_by_key(|(_, event)| event.text.len());
+    let fit = events.into_iter().map_while(|(id, event)| {
+        left = left.checked_sub(event.text.len())?;
+        Some((id, event))
+    });
+    fit.collect()
+}
+
+/// As many as are kept of one gap.
+pub(crate) fn of_a_gap(events: LeftOutEvents) -> LeftOutEvents {
+    that_fit(events, MOST_KEPT_OF_GAP)
+}
+
+/// Adds what is left out of another state there.
+pub(crate) fn add(all: &mut LeftOutEvents, more: LeftOutEvents) {
+    for (id, mut event) in more {
+        event.in_state |= all.get(&id).is_some_and(|held| held.in_state);
+        all.insert(id, event);
+    }
+}
+
 /// What was left out of the state of a room at one point of it.
 pub(crate) struct LeftOut {
     /// Our join, or the first event after a gap, and where that is in the stream.
@@ -98,7 +127,7 @@ pub(crate) struct LeftOut {
     /// Who told the state there.
     via: OwnedServerName,
     after_gap: bool,
-    events: HashMap<OwnedEventId, LeftOutEvent>,
+    events: LeftOutEvents,
     /// All that did not answer for one of them.
     silent: HashSet<OwnedServerName>,
     /// Those that sent something in the room since.
@@ -116,31 +145,19 @@ struct Heard {
 }
 
 impl LeftOut {
-    fn new(
-        at: &StoredEvent,
-        via: &ServerName,
-        after_gap: bool,
-        events: HashMap<OwnedEventId, LeftOutEvent>,
-    ) -> Self {
-        let mut left = if after_gap {
+    fn new(at: &StoredEvent, via: &ServerName, after_gap: bool, events: LeftOutEvents) -> Self {
+        let most = if after_gap {
             MOST_KEPT_OF_GAP
         } else {
             MOST_KEPT
         };
-        // The smallest first: who writes much pushes out their own.
-        let mut events: Vec<_> = events.into_iter().collect();
-        events.sort_by_key(|(_, event)| event.text.len());
-        let fit = events.into_iter().map_while(|(id, event)| {
-            left = left.checked_sub(event.text.len())?;
-            Some((id, event))
-        });
         let mut left_out = Self {
             at: at.event_id().to_owned(),
             placed_at: at.stream_ordering,
             since: at.received_ts,
             via: via.to_owned(),
             after_gap,
-            events: fit.collect(),
+            events: that_fit(events, most),
             silent: HashSet::new(),
             heard: HashMap::new(),
             turn: Arc::default(),
@@ -230,7 +247,7 @@ impl Gap {
 #[derive(Default)]
 struct Look {
     /// What is looked at.
-    events: HashMap<OwnedEventId, LeftOutEvent>,
+    events: LeftOutEvents,
     /// What waits on.
     waiting: HashSet<OwnedEventId>,
     /// What is not valid, and what rests on that.
@@ -273,7 +290,7 @@ impl Federation {
         room_id: &RoomId,
         join: &Pdu,
         via: &ServerName,
-        events: HashMap<OwnedEventId, LeftOutEvent>,
+        events: LeftOutEvents,
     ) -> Result<()> {
         let store = &self.services.store;
         // What the room lacked before no longer matters: this join brought the state afresh.
@@ -300,16 +317,12 @@ impl Federation {
 
     /// The same for the state that `via` told of a room after a gap. `first` is the first event
     /// after it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "`fetch_state_before` is to tell")
-    )]
     pub(crate) async fn keep_left_out_of_gap(
         &self,
         room_id: &RoomId,
         first: &EventId,
         via: &ServerName,
-        events: HashMap<OwnedEventId, LeftOutEvent>,
+        events: LeftOutEvents,
     ) -> Result<()> {
         if events.is_empty() {
             return Ok(());

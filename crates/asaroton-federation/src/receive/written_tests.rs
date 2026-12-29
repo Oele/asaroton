@@ -96,7 +96,7 @@ async fn room_with_admin(bob: &UserId, pool: sqlx::PgPool) -> Room {
 }
 
 pub(super) async fn takes_in_redaction(room: &Room, redaction: Pdu, backfilled: bool) {
-    let states = StatesAfter::new();
+    let states = StatesAfter::default();
     let arrival = Arrival::Fetched {
         states: &states,
         quiet: true,

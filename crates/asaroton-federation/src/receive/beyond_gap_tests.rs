@@ -1,7 +1,7 @@
 //! Who is heard after a gap that stays, when the room's own state here does not have them
 //! (`passes_beyond_gap`): what is new counts, and nothing that was replaced here comes back.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use asaroton_core::{Pdu, auth, builder::PduBuilder, room_version, state::StateMap};
 use asaroton_service::Services;
@@ -153,7 +153,10 @@ impl Room {
 
     /// Takes in an event after a gap, `state` being what the other server says of the room there.
     pub(super) async fn after_gap(&self, event: &Pdu, state: &StateMap) -> Outcome {
-        let states = StatesAfter::from([(gap().to_owned(), state.clone())]);
+        let states = StatesAfter {
+            states: HashMap::from([(gap().to_owned(), state.clone())]),
+            ..Default::default()
+        };
         let arrival = Arrival::Fetched {
             states: &states,
             quiet: true,

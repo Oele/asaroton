@@ -32,6 +32,7 @@ use serde_json::{Value, value::RawValue};
 use crate::{
     Error, Federation, Result,
     client::{MAX_SMALL_LONG_RESPONSE_BYTES, REQUEST_TIMEOUT},
+    left_out::{self, LeftOutEvents},
     policy::AskedAhead,
     receive::{
         AUTH_MISS_TTL, Arrival, Lacking, LeftOut, auth_event_ids, is_join_via, room_event_object,
@@ -74,7 +75,23 @@ const MAX_MEMBER_EVENTS: usize = 20;
 
 /// The room's state after events that we do not have in their place, going by what another server
 /// gave.
-pub(crate) type StatesAfter = HashMap<OwnedEventId, StateMap<OwnedEventId>>;
+#[derive(Default)]
+pub(crate) struct StatesAfter {
+    pub(crate) states: HashMap<OwnedEventId, StateMap<OwnedEventId>>,
+    /// What could not be checked of them.
+    pub(crate) left_out: LeftOutEvents,
+}
+
+impl StatesAfter {
+    fn add(
+        &mut self,
+        prev: OwnedEventId,
+        (state, left_out): (StateMap<OwnedEventId>, LeftOutEvents),
+    ) {
+        self.states.insert(prev, state);
+        left_out::add(&mut self.left_out, left_out);
+    }
+}
 
 /// What may still be asked for on behalf of the events of one transaction. A server that
 /// never closes the gap costs us this once, and not again for every event it sends along.
@@ -255,10 +272,10 @@ impl Federation {
                     if e.may_pass() {
                         waits.get_or_insert_with(|| e.to_string());
                     }
-                    Ok(StatesAfter::new())
+                    Ok(StatesAfter::default())
                 })?
         } else {
-            StatesAfter::new()
+            StatesAfter::default()
         };
         Ok(Prepared {
             states,
@@ -603,7 +620,7 @@ impl Federation {
         allowance: &mut Allowance,
     ) -> Result<StatesAfter> {
         let room_id = pdu.room_id();
-        let mut states = StatesAfter::new();
+        let mut states = StatesAfter::default();
         let without_state = self.prevs_without_state(pdu).await?;
         let missing = self.not_stored(&without_state).await?;
         let (missing, placed): (Vec<_>, Vec<_>) = without_state
@@ -614,7 +631,7 @@ impl Federation {
             let state = self
                 .state_after_gap(origin, room_id, &prev, rules, allowance)
                 .await?;
-            states.insert(prev, state);
+            states.add(prev, state);
         }
         if self.lacks_auth_events(pdu, rules).await? {
             if allowance.lookup() {
@@ -640,12 +657,13 @@ impl Federation {
             let state = self
                 .state_after_gap(origin, room_id, &prev, rules, allowance)
                 .await?;
-            states.insert(prev, state);
+            states.add(prev, state);
         }
         Ok(states)
     }
 
-    /// The room's state after an event, from `origin`, if it may still be asked for.
+    /// The room's state after an event, from `origin`, if it may still be asked for, and what could
+    /// not be checked of it.
     async fn state_after_gap(
         &self,
         origin: &ServerName,
@@ -653,7 +671,7 @@ impl Federation {
         event_id: &ruma::EventId,
         rules: &RoomVersionRules,
         allowance: &mut Allowance,
-    ) -> Result<StateMap<OwnedEventId>> {
+    ) -> Result<(StateMap<OwnedEventId>, LeftOutEvents)> {
         if !allowance.lookup() {
             return Err(Error::Waits(format!(
                 "{origin} is not asked for more now, and the state at {event_id} is missing"

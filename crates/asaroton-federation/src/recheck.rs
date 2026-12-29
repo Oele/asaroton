@@ -434,12 +434,12 @@ impl Federation {
             let pdu = ev.pdu.with_rejected(false);
             // Nobody is asked for anything while the room is locked. Where another server gave
             // the state before the event, that is still what the event is stored with.
-            let mut states = StatesAfter::new();
+            let mut states = StatesAfter::default();
             if let Some(group) = ev.state_group {
                 for prev in self.prevs_without_state(&pdu).await? {
                     let state = store.state_at_group(group).await?.into_iter();
                     let state = state.map(|e| ((e.event_type, e.state_key), e.event_id));
-                    states.insert(prev, state.collect());
+                    states.states.insert(prev, state.collect());
                 }
             }
             let arrival = Arrival::Fetched {

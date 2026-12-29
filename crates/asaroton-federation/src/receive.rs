@@ -54,6 +54,7 @@ use crate::{
     for_servers::BATCH,
     join::auth_events_first,
     keys::{KeySource, named_keys, signed_at},
+    left_out::{self, LeftOutEvent, LeftOutEvents},
     meetings::Met,
     missing::{Allowance, Prepared, StatesAfter},
     parted::Taken,
@@ -1538,6 +1539,13 @@ impl Federation {
         if guest_access {
             services.recheck_guest_access(&room_id);
         }
+        if let Arrival::Pushed(states, _) | Arrival::Fetched { states, .. } = arrival {
+            let left_out = states.left_out.clone();
+            let kept = self.keep_left_out_of_gap(&room_id, pdu.event_id(), origin, left_out);
+            if let Err(error) = kept.await {
+                tracing::warn!(%room_id, event_id = %pdu.event_id(), %error, "what was left out of the state after a gap could not be noted");
+            }
+        }
         // What is taken in before a pushed event mostly gets tied up by that one.
         if matches!(arrival, Arrival::Pushed(..)) || tips >= MAX_TIPS {
             services.tie_up_tips(&room_id, tips).await;
@@ -2494,21 +2502,24 @@ impl Federation {
     ) -> Result<StateMap<OwnedEventId>> {
         match arrival {
             Arrival::Pushed(states, _) | Arrival::Fetched { states, .. } => {
-                states.get(event_id).cloned().ok_or_else(|| {
+                states.states.get(event_id).cloned().ok_or_else(|| {
                     Error::Rejected(format!("the state after {event_id} is not available"))
                 })
             }
             Arrival::Alone { until } => {
                 let left = until.saturating_duration_since(std::time::Instant::now());
-                self.fetch_state_after(origin, room_id, event_id, rules, left, Lacking::IsLeftOut)
-                    .await
+                let state = self
+                    .fetch_state_after(origin, room_id, event_id, rules, left, Lacking::IsLeftOut)
+                    .await?;
+                Ok(state.0)
             }
         }
     }
 
     /// The state of the room just after an event whose place in it is not known here. The origin
     /// tells the state before the event, and gives the event itself if that is not here either:
-    /// what it changes counts if it passes its checks.
+    /// what it changes counts if it passes its checks. Gives the state, and what could not be checked
+    /// of it, for looking at that again. History is not.
     ///
     /// A state event that is fetched is kept as an outlier, so that it can be part of the state. A
     /// message is not: that would hide the gap (see `backfill_points`).
@@ -2520,12 +2531,13 @@ impl Federation {
         rules: &RoomVersionRules,
         time: std::time::Duration,
         lacking: Lacking,
-    ) -> Result<StateMap<OwnedEventId>> {
+    ) -> Result<(StateMap<OwnedEventId>, LeftOutEvents)> {
+        let mut unchecked = LeftOutEvents::new();
         let key = (room_id.to_owned(), event_id.to_owned());
         if let Some(cached) = self.state_after_cache.get(&key)
             && (cached.1 || lacking == Lacking::IsLeftOut)
         {
-            return Ok(cached.0.clone());
+            return Ok((cached.0.clone(), unchecked));
         }
         let until = tokio::time::Instant::now() + time;
         let too_late = |_| late_state(origin, event_id);
@@ -2539,12 +2551,13 @@ impl Federation {
             None => {
                 let given = self.state_event_at_gap(origin, room_id, event_id, rules);
                 let given = tokio::time::timeout_at(until, given).await;
-                match given.map_err(too_late)? {
-                    Err(e @ Error::Unverified(..)) => {
-                        without = Some(self.may_go_without(room_id, event_id, e, lacking).await?);
+                match given.map_err(too_late)?? {
+                    Some((event, Some(why))) => {
+                        let why = self.may_go_without(room_id, event_id, why, lacking).await?;
+                        without = Some((event, why));
                         None
                     }
-                    given => given?,
+                    given => given.map(|(event, _)| event),
                 }
             }
         };
@@ -2553,7 +2566,7 @@ impl Federation {
             _ => {
                 let left = until.saturating_duration_since(tokio::time::Instant::now());
                 let state;
-                (state, left_out) = self
+                (state, left_out, unchecked) = self
                     .fetch_state_before(origin, room_id, event_id, rules, left, lacking)
                     .await?;
                 whole &= left_out.is_empty();
@@ -2561,19 +2574,27 @@ impl Federation {
             }
         };
         // Only now is it sure that the room goes on.
-        if let Some(why) = &without {
+        if let Some((event, why)) = &without {
             go_without(event_id, why);
             whole = false;
+            let silent = match why {
+                Error::Unverified(_, server) => server.iter().cloned().collect(),
+                _ => Vec::new(),
+            };
+            unchecked.insert(event_id.to_owned(), LeftOutEvent::new(event, true, silent));
         }
-        let mut cites = event.iter().flat_map(Pdu::auth_events);
-        if let Some(cited) = cites.find(|id| left_out.contains(*id)) {
+        if let Some(citing) = &event
+            && let Some(cited) = (citing.auth_events().iter()).find(|id| left_out.contains(*id))
+        {
             go_without_citing(event_id, cited);
+            let citing = LeftOutEvent::new(citing, true, Vec::new());
+            unchecked.insert(event_id.to_owned(), citing);
             event = None;
         }
         let state = match event {
             Some(event) if known => self.state_with(state, &event, rules).await?,
             Some(event) => {
-                let kept = self.keep_state_event(origin, room_id, event, rules);
+                let kept = self.keep_state_event(origin, room_id, event.clone(), rules);
                 let kept = tokio::time::timeout_at(until, kept).await;
                 match kept.map_err(too_late)? {
                     Ok(Some(event)) => self.state_with(state, &event, rules).await?,
@@ -2582,6 +2603,8 @@ impl Federation {
                         let why = self.may_go_without(room_id, event_id, e, lacking).await?;
                         go_without(event_id, &why);
                         whole = false;
+                        let event = LeftOutEvent::new(&event, true, Vec::new());
+                        unchecked.insert(event_id.to_owned(), event);
                         state
                     }
                     Err(e) => return Err(e),
@@ -2595,18 +2618,19 @@ impl Federation {
             self.state_after_cache.clear();
         }
         self.state_after_cache.insert(key, (state.clone(), whole));
-        Ok(state)
+        Ok((state, left_out::of_a_gap(unchecked)))
     }
 
     /// The event that is missing at a gap, from the origin, if it is one that can change the
-    /// state. `None` for a message, and for an event that no server can have accepted.
+    /// state, with the reason if it could not be checked. `None` for a message, and for an event that
+    /// no server can have accepted.
     async fn state_event_at_gap(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
         event_id: &ruma::EventId,
         rules: &RoomVersionRules,
-    ) -> Result<Option<Pdu>> {
+    ) -> Result<Option<(Pdu, Option<Error>)>> {
         let read = |given: CanonicalJsonObject| {
             let event = Pdu::from_canonical(given.clone(), rules)?;
             Ok((event, given))
@@ -2630,14 +2654,16 @@ impl Federation {
             )));
         }
         // Whoever signed a message: it leaves the state as it was.
-        if !of_room(event, room_id)?.is_state() {
+        let event = of_room(event, room_id)?;
+        if !event.is_state() {
             return Ok(None);
         }
         match self
             .parse_and_verify_from(origin, given, rules, "event", None)
             .await
         {
-            Ok(event) => Ok(Some(event)),
+            Ok(event) => Ok(Some((event, None))),
+            Err(e @ Error::Unverified(..)) => Ok(Some((event, Some(e)))),
             Err(e @ (Error::Rejected(_) | Error::FederationDenied(_))) => {
                 tracing::info!(%event_id, %origin, error = %e, "an event at a gap changes no state: it is not valid");
                 Ok(None)
@@ -2731,10 +2757,10 @@ impl Federation {
     }
 
     /// The state of the room just before an event: `/state_ids` from the origin, and the events
-    /// that it goes without. Makes sure we have all others (persisting them as outliers), or fails
-    /// when one is not to be had for now, or cannot be checked; what is not valid, or what the
-    /// origin does not have, is left out. What has arrived is stored all the same, so that a next
-    /// try has less to ask for.
+    /// that it goes without, with those of them that could not be checked. Makes sure we have all
+    /// others (persisting them as outliers), or fails when one is not to be had for now, or cannot
+    /// be checked; what is not valid, or what the origin does not have, is left out. What has
+    /// arrived is stored all the same, so that a next try has less to ask for.
     async fn fetch_state_before(
         &self,
         origin: &ServerName,
@@ -2743,7 +2769,7 @@ impl Federation {
         rules: &RoomVersionRules,
         time: std::time::Duration,
         unverified: Lacking,
-    ) -> Result<(StateMap<OwnedEventId>, HashSet<OwnedEventId>)> {
+    ) -> Result<(StateMap<OwnedEventId>, HashSet<OwnedEventId>, LeftOutEvents)> {
         let until = tokio::time::Instant::now() + time;
         let req = get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned());
         // Event IDs only: 64 MiB holds a million of them (#156).
@@ -2799,6 +2825,8 @@ impl Federation {
         let mut left_out: HashSet<OwnedEventId> = HashSet::new();
         // Told when the room does go on.
         let mut without: Vec<(OwnedEventId, Error)> = Vec::new();
+        let mut unchecked = LeftOutEvents::new();
+        let in_state: HashSet<&ruma::EventId> = resp.pdu_ids.iter().map(|id| &**id).collect();
         loop {
             let Ok(next) = tokio::time::timeout_at(until, results.next()).await else {
                 lacking = Some(late_state(origin, event_id));
@@ -2846,9 +2874,11 @@ impl Federation {
         let keys = keys.await?;
         let mut fetched: Vec<Pdu> = Vec::new();
         for (id, event) in given {
-            let keys = KeySource::Gathered(&keys);
+            // History is not looked at again.
+            let copy = (unverified == Lacking::Waits).then(|| event.clone());
+            let source = KeySource::Gathered(&keys);
             match self
-                .parse_and_verify_with(keys, origin, event, rules, "event", None)
+                .parse_and_verify_with(source, origin, event, rules, "event", None)
                 .await
             {
                 Ok(p) if p.event_id() == id => fetched.push(p),
@@ -2858,6 +2888,12 @@ impl Federation {
                 Err(e) if e.is_local() => return Err(e),
                 Err(e @ Error::Unverified(..)) => {
                     left_out.insert(id.clone());
+                    let event = copy.and_then(|event| Pdu::from_canonical(event, rules).ok());
+                    if let Some(event) = event.filter(|event| event.event_id() == id) {
+                        let silent = self.gave_no_answer(&keys, &event, rules);
+                        let event = LeftOutEvent::new(&event, in_state.contains(&*id), silent);
+                        unchecked.insert(id.clone(), event);
+                    }
                     match self.may_go_without(room_id, &id, e, unverified).await {
                         Ok(why) => without.push((id, why)),
                         Err(e) => lacking = Some(e),
@@ -2898,6 +2934,8 @@ impl Federation {
                         go_without_citing(p.event_id(), &cited);
                     }
                     left_out.insert(p.event_id().to_owned());
+                    let event = LeftOutEvent::new(&p, in_state.contains(p.event_id()), Vec::new());
+                    unchecked.insert(p.event_id().to_owned(), event);
                     continue;
                 }
                 Err(cited) => {
@@ -2935,7 +2973,7 @@ impl Federation {
                 }
             }
         }
-        Ok((map, left_out))
+        Ok((map, left_out, unchecked))
     }
 
     /// State resolution over several state maps of one room. With the events that it looked at, and
