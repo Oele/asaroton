@@ -1,8 +1,12 @@
 //! What was left out of the state after a gap comes into the room with an event of ours.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use asaroton_core::Pdu;
+use asaroton_store::{EventState, PersistEvent};
 use ruma::{
     OwnedEventId, UserId, api::client::room::create_room::v3::RoomPreset, events::StateEventType,
     user_id,
@@ -10,7 +14,7 @@ use ruma::{
 use serde_json::json;
 
 use super::{
-    Outcome,
+    MOST_JUDGED_AGAIN, Outcome,
     beyond_gap_tests::{MEMBER, Room, gap, is},
 };
 use crate::{around::state_map, join::resident_tests::Remote, left_out::LeftOutEvent};
@@ -174,4 +178,61 @@ async fn an_event_after_one_that_waited_is_taken_in(pool: sqlx::PgPool) {
     let after = state_map(after.unwrap());
     let place = (StateEventType::RoomMember, one.to_string());
     assert_eq!(after.get(&place).map(|id| &**id), Some(join.event_id()));
+}
+
+/// A room can have any number of events that were refused for good reason. What was refused for want
+/// of something that came now is judged again all the same, and that of which it is not known takes
+/// turns.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn what_rests_on_what_came_is_judged_first(pool: sqlx::PgPool) {
+    let (bob, mal) = (user_id!("@bob:remote.test"), user_id!("@mal:remote.test"));
+    let one = user_id!("@one:one.test");
+    let (mut room, _) = after_gap(pool, bob, mal).await;
+    let mut state = room.state().await;
+    let mut refused: Vec<Pdu> = Vec::new();
+    for n in 0..2 * MOST_JUDGED_AGAIN {
+        let key = n.to_string();
+        refused.push(room.event((mal, "org.test.x", Some(&key)), &json!({}), gap(), &state));
+    }
+    // A ban that cites the join, and an unban that cites the ban.
+    let join = room.joined_in_gap(one).await;
+    let mut cited = join.event_id().to_owned();
+    let mut first = Vec::new();
+    for membership in ["ban", "leave"] {
+        let place = (StateEventType::RoomMember, one.to_string());
+        state.insert(place, cited);
+        let place = (bob, MEMBER, Some(one.as_str()));
+        let event = room.event(place, &is(membership), gap(), &state);
+        cited = event.event_id().to_owned();
+        first.push(cited.clone());
+        refused.push(event);
+    }
+    let here: Vec<_> = (refused.iter().map(|event| event.event_id().to_owned())).collect();
+    let stored = refused.into_iter().map(|event| PersistEvent {
+        pdu: event.with_rejected(true),
+        state: EventState::Outlier,
+        soft_failed: false,
+        backfilled: false,
+        stream_ordering: None,
+        current_state_delta: None,
+        forward_extremities: None,
+    });
+    let store = &room.fed.services.store;
+    store.persist_events(stored.collect()).await.unwrap();
+
+    let judged = async |came: &[Pdu]| -> HashSet<OwnedEventId> {
+        let mut share = room.fed.fetched.share();
+        let judged = room.fed.refused_before(&here, came, &mut share, 0).await;
+        let judged: Vec<_> = judged.unwrap();
+        assert_eq!(judged.len(), MOST_JUDGED_AGAIN);
+        judged.iter().map(|p| p.event_id().to_owned()).collect()
+    };
+    let with_join = judged(std::slice::from_ref(&join)).await;
+    assert!(first.iter().all(|id| with_join.contains(id)));
+    assert_ne!(judged(&[]).await, judged(&[]).await);
+    // As many as fit are all taken.
+    let few = &here[here.len() - 5..];
+    let mut share = room.fed.fetched.share();
+    let all = room.fed.refused_before(few, &[], &mut share, 0).await;
+    assert_eq!(all.unwrap().len(), 5);
 }

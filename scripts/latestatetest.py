@@ -15,6 +15,7 @@ servers:
   * a topic that is newer stays, and a ban holds also against who left and joined since;
   * so it goes also when the first event after the gap is refused;
   * after a second gap that has the same in it, nothing is sent for what is there already;
+  * a second gap brings what nothing waits for any more, also what was refused meanwhile;
   * when many servers begin to answer, one after another, this server does not send an event for
     each.
 
@@ -26,7 +27,7 @@ Usage: scripts/latestatetest.py [--keep]
 import re
 import time
 
-from fedlab import RoomThere, check, run_lab, wait_for
+from fedlab import RoomThere, changed, check, run_lab, wait_for
 from partialstatetest import HAS_NONE, KEY_PAUSE, NO_KEYS, PATIENCE, RETRY_SECS
 
 TIE = "org.matrix.dummy_event"
@@ -206,6 +207,24 @@ def run(hs, peers):
     check(there.push(unban) == {} and there.here()[MEMBER, pat] == unban, "what cites the ban is accepted")
     check(there.count("event", there.refused) == 1, f"what was refused is looked at once ({there.count('event', there.refused)})")
 
+    print("-- nothing waits any more, and there is a second gap")
+    server = peers["sixth"]
+    there, bob, mal, tim, lou, late = without(server)
+    pat = f"@pat:{server.name}"
+    ban = late[MEMBER, pat]
+    there.most = 20
+    check(wait_for(lambda: there.said() and refused(there, late) == {ban, there.refused}, 15), "a client that reads back brings the ban that cannot be judged yet")
+    hs.stop()
+    changed("DELETE FROM events_awaiting_auth")
+    hs.start()
+    answers(server)
+    there.say(bob, "in the second gap")
+    took = there.after_gap(bob)
+    check(took == {} and len(has(there, late)) == len(late), f"all of it comes with the state there ({took}, {len(has(there, late))} of {len(late)})")
+    check(refused(there, late) == {there.refused}, "only what was refused for good reason stays so")
+    asked = [there.count("event", event) for event in (ban, there.refused)]
+    check(asked == [0, 0], f"what is here already is not asked for ({asked})")
+
     print("-- two gaps")
     server = peers["fifth"]
     there, bob, mal, tim, lou, late = without(server)
@@ -242,4 +261,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["far", "first", "second", "third", "fourth", "fifth", *MANY], run, f"unchecked_event_retry_secs = {RETRY_SECS}")
+    run_lab(["far", "first", "second", "third", "fourth", "fifth", "sixth", *MANY], run, f"unchecked_event_retry_secs = {RETRY_SECS}")

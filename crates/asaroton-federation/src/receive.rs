@@ -49,6 +49,7 @@ use serde_json::Value;
 
 use crate::{
     Error, Federation, Result,
+    answers::AnswerShare,
     around::{Before, Place, Places, Settled, changes, differing, state_map},
     failed_txns::{self, Part},
     for_servers::BATCH,
@@ -91,6 +92,12 @@ pub(crate) const STATE_FETCH_PARALLEL: usize = 10;
 /// an answer before the state is given up.
 const MAX_STATE_FETCHED: usize = 50_000;
 const MAX_STATE_UNANSWERED: usize = 20;
+/// How many events of one state that were refused before are judged again at most. If there are more:
+/// how many times over it is asked what cites those that go first, and how many links are read for
+/// that each time.
+const MOST_JUDGED_AGAIN: usize = 1_000;
+const MOST_STEPS: usize = 10;
+const MOST_LINKS: usize = 10 * MOST_JUDGED_AGAIN;
 /// Through how many events that were refused is looked for a gap before them (`is_beyond_gap`),
 /// and how many changes in a gap an event may rest on (`passes_beyond_gap`).
 const MAX_LOOK_BACK: usize = 50;
@@ -2780,7 +2787,8 @@ impl Federation {
     /// that it goes without, with those of them that could not be checked. Makes sure we have all
     /// others (persisting them as outliers), or fails when one is not to be had for now, or cannot
     /// be checked; what is not valid, or what the origin does not have, is left out. What has
-    /// arrived is stored all the same, so that a next try has less to ask for.
+    /// arrived is stored all the same, so that a next try has less to ask for. What is here and was
+    /// refused is judged again.
     async fn fetch_state_before(
         &self,
         origin: &ServerName,
@@ -2807,19 +2815,14 @@ impl Federation {
         // An event of the state that another one cites is in both lists.
         let mut once = HashSet::new();
         all.retain(|id| once.insert(id.clone()));
-        let have: HashSet<OwnedEventId> = self
-            .services
-            .store
-            .have_events(&all)
-            .await?
-            .into_iter()
-            .collect();
+        let have = self.services.store.have_events(&all).await?;
+        let here: HashSet<&OwnedEventId> = have.iter().collect();
         // A few at a time rather than one after another: the state of a busy room can lack
         // hundreds of events (a long chain of member events), and one round trip each in a row
         // outlasted the origin's patience with the transaction that led here. The bound keeps
         // within what a server lets one peer have in flight.
         let mut missing = all;
-        missing.retain(|id| !have.contains(id));
+        missing.retain(|id| !here.contains(id));
         if missing.len() > MAX_STATE_FETCHED {
             return Err(Error::Rejected(format!(
                 "{} events of the state are not here, which is too many to fetch",
@@ -2929,11 +2932,14 @@ impl Federation {
                 go_without(id, why);
             }
         }
+        let refused = self.refused_before(&have, &fetched, &mut share, memory);
+        fetched.extend(refused.await?);
         // Persist in dependency order (auth events first) as outliers. An event whose auth
         // events are rejected is rejected too; one whose auth events are not to be had cannot
         // be checked and is left unstored (and so out of the state map below).
         let fetched = auth_events_first(fetched);
         let foreign = self.foreign_links(room_id, &fetched).await?;
+        let mut restored = 0;
         for p in fetched {
             // An event of another room, or one that names events of another room, has no
             // place in this room's state (tracker #142).
@@ -2958,11 +2964,19 @@ impl Federation {
                     unchecked.insert(p.event_id().to_owned(), event);
                     continue;
                 }
+                Err(_) if p.rejected() => continue,
                 Err(cited) => {
                     tracing::info!(event_id = %p.event_id(), auth_event = %cited, %origin, "not storing a state event: an auth event it cites is unavailable, so it cannot be checked");
                     continue;
                 }
             };
+            if p.rejected() {
+                // It is stored, and only the verdict can change.
+                if !rejected {
+                    restored += self.clear_rejected(&[p.event_id().to_owned()]).await?;
+                }
+                continue;
+            }
             self.services
                 .store
                 .persist_event(PersistEvent {
@@ -2976,6 +2990,9 @@ impl Federation {
                 })
                 .await?;
             self.event_cache.forget(p.event_id());
+        }
+        if restored > 0 {
+            tracing::info!(%room_id, %event_id, restored, "events of the state that had been rejected pass their checks now");
         }
         if let Some(why) = lacking {
             return Err(why);
@@ -2994,6 +3011,48 @@ impl Federation {
             }
         }
         Ok((map, left_out, unchecked))
+    }
+
+    /// Those of the events that are `here` outside the timeline and were refused, to be judged again:
+    /// what they rest on may have come since. Another server can have brought any number that were
+    /// refused for good reason, so no more than [`MOST_JUDGED_AGAIN`], and than there is memory for
+    /// beside what is held. What leads back to what `came` now goes first. Of the others it is chance
+    /// which ones are taken, each time anew: the rest stays refused until a later gap.
+    async fn refused_before(
+        &self,
+        here: &[OwnedEventId],
+        came: &[Pdu],
+        share: &mut AnswerShare,
+        mut memory: usize,
+    ) -> Result<Vec<Pdu>> {
+        let store = &self.services.store;
+        let mut ids = store.rejected_outliers(here).await?;
+        if ids.len() > MOST_JUDGED_AGAIN {
+            // It has another order each time.
+            let mut others: HashSet<OwnedEventId> = ids.drain(..).collect();
+            let mut cited: Vec<_> = came.iter().map(|p| p.event_id().to_owned()).collect();
+            for _ in 0..MOST_STEPS {
+                if cited.is_empty() || ids.len() >= MOST_JUDGED_AGAIN {
+                    break;
+                }
+                let links = store.auth_citers(&cited, MOST_LINKS).await?.into_iter();
+                cited = links.filter_map(|link| others.take(&link.citer)).collect();
+                ids.extend(cited.iter().cloned());
+            }
+            ids.extend(others);
+            ids.truncate(MOST_JUDGED_AGAIN);
+        }
+        let mut refused = Vec::new();
+        for ids in ids.chunks(BATCH) {
+            for event in self.events_by_id(ids).await?.into_values() {
+                memory += event.memory();
+                if memory > MAX_FETCHED_MEMORY || !share.try_grow_to(memory) {
+                    return Ok(refused);
+                }
+                refused.push(event);
+            }
+        }
+        Ok(refused)
     }
 
     /// State resolution over several state maps of one room. With the events that it looked at, and
