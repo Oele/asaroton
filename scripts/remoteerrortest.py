@@ -76,12 +76,15 @@ def run(hs, peers):
         st, r = hs.req("GET", f"/_matrix/client/v3/profile/{q(user)}", None, a)
         return st, r, peak_mb() - before, time.time() - started
 
+    log = open(hs.log, errors="replace")
+    log.seek(0, 2)
     st, r, grew, took = profile(f"@huge:{big.name}")
     check(st >= 400, f"a profile whose server answers a 24 MiB error is an error ({st}, {took:.1f} s)")
     check(grew < 64, f"and costs little memory (peak +{grew} MB)")
     time.sleep(0.5)
     check(sent["bytes"] < 16 * MIB, f"the error was not read to its end ({sent['bytes'] // MIB} of {SIZE // MIB} MiB sent)")
-    longest = max((len(line) for line in open(hs.log, errors="replace")), default=0)
+    # Not those of the start: a slow disk has whole migrations in the log.
+    longest = max((len(line) for line in log), default=0)
     check(longest <= 4096, f"no log line is longer than 4 KiB (longest {longest} bytes)")
 
     st, r, grew, _ = profile(f"@gone:{big.name}")
