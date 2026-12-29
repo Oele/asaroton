@@ -631,9 +631,11 @@ administration API shows none and finds nobody by them: look them up in MAS.
   room's state afresh and looks at its set-aside and rejected messages again; that is the
   way to repair a room by hand.
 - After an outage that is too long to catch up with, the state of a room comes from another
-  server. While a part of it cannot be fetched (a server that is too busy, or a key that cannot
-  be had), new events of that room wait rather than being judged by half a state, for at most
-  five times `federation.unchecked_event_retry_secs`. Then the room goes on without that part.
+  server. While a part of it cannot be fetched or checked (a server that is too busy, or one that
+  does not answer for its keys, also when a notary has none of them), new events of that room wait
+  rather than being judged by half a state, for at most five times
+  `federation.unchecked_event_retry_secs`. Then the room goes on without that part, and a warning
+  "going on without an event of the state after a gap" names each event that is left out.
   The next event of the room brings in those that wait. When none comes, Asaroton asks for them
   again by itself, at the times given above: for the last twenty that a server sent for a room,
   as these bring in the ones before them.

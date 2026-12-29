@@ -1061,14 +1061,6 @@ impl Federation {
         min_valid: i64,
         origin: &ServerName,
     ) -> Result<()> {
-        // That a notary has no keys of a server says nothing when the server itself was not heard.
-        // With the keys for a whole state or history it does count: rooms have members on servers
-        // that are gone for good, and are not held up by them. So a member whose server is silent
-        // just then can be missing from the state at a gap.
-        let unheard = |server: &ServerName, e: &Error| {
-            matches!((source, e), (KeySource::Ask, Error::NoKeys(_)))
-                && self.silent_servers.contains_key(server)
-        };
         for server in servers {
             let key_ids = named_keys(pdu.raw(), &server);
             // A key that could not be looked up here (the database did not answer) says
@@ -1079,9 +1071,14 @@ impl Federation {
                 .map_err(|e| {
                     let why =
                         format!("no keys to verify signature of {server} (via {origin}): {e}");
+                    // That a notary has none says nothing when the server itself was not heard. But
+                    // an event that names no key of it has no signature of it, now or later.
+                    let unheard = matches!(e, Error::NoKeys(_))
+                        && !key_ids.is_empty()
+                        && self.silent_servers.contains_key(&server);
                     if e.is_local() {
                         e
-                    } else if e.may_pass() || unheard(&server, &e) {
+                    } else if e.may_pass() || unheard {
                         Error::Unverified(why)
                     } else {
                         Error::Rejected(why)
@@ -2664,8 +2661,9 @@ impl Federation {
 
     /// The state of the room just before an event: `/state_ids` from the origin, and whether it is
     /// whole. Makes sure we have all those events (persisting them as outliers), or fails when one
-    /// is not to be had for now; what is not valid, or what the origin does not have, is left out.
-    /// What has arrived is stored all the same, so that a next try has less to ask for.
+    /// is not to be had for now, or cannot be checked; what is not valid, or what the origin does
+    /// not have, is left out. What has arrived is stored all the same, so that a next try has less
+    /// to ask for.
     async fn fetch_state_before(
         &self,
         origin: &ServerName,
@@ -2725,7 +2723,8 @@ impl Federation {
         // Why an event of the state is not to be had now, when it may be later. The state would be
         // wrong without it, and kept so in `state_after_cache` and in what is stored.
         let mut lacking = None;
-        let mut whole = true;
+        // What is not to be had now, and what cites that and cannot be checked without it.
+        let mut left_out: HashSet<OwnedEventId> = HashSet::new();
         loop {
             let Ok(next) = tokio::time::timeout_at(until, results.next()).await else {
                 lacking = Some(late_state(origin, event_id));
@@ -2742,7 +2741,7 @@ impl Federation {
                 }
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) if e.may_pass() => {
-                    whole = false;
+                    left_out.insert(id.clone());
                     if let Err(e) = self.may_go_without(&id, e, Lacking::Waits) {
                         lacking = Some(e);
                         unanswered += 1;
@@ -2776,10 +2775,10 @@ impl Federation {
                 }
                 Err(e) if e.is_local() => return Err(e),
                 Err(e @ Error::Unverified(_)) => {
-                    whole = false;
                     if let Err(e) = self.may_go_without(&id, e, unverified) {
                         lacking = Some(e);
                     }
+                    left_out.insert(id);
                     continue;
                 }
                 Err(e) => tracing::warn!(%id, error = %e, "could not verify state event"),
@@ -2806,8 +2805,15 @@ impl Federation {
             }
             let rejected = match self.outlier_is_rejected(&p, room_id, rules).await? {
                 Ok(rejected) => rejected,
-                Err(lacking) => {
-                    tracing::info!(event_id = %p.event_id(), auth_event = %lacking, %origin, "not storing a state event: an auth event it cites is unavailable, so it cannot be checked");
+                Err(cited) if left_out.contains(&cited) => {
+                    if lacking.is_none() {
+                        tracing::warn!(event_id = %p.event_id(), auth_event = %cited, "going on without an event of the state after a gap: it cannot be checked without one that it cites");
+                    }
+                    left_out.insert(p.event_id().to_owned());
+                    continue;
+                }
+                Err(cited) => {
+                    tracing::info!(event_id = %p.event_id(), auth_event = %cited, %origin, "not storing a state event: an auth event it cites is unavailable, so it cannot be checked");
                     continue;
                 }
             };
@@ -2841,7 +2847,7 @@ impl Federation {
                 }
             }
         }
-        Ok((map, whole))
+        Ok((map, left_out.is_empty()))
     }
 
     /// State resolution over several state maps of one room. With the events that it looked at, and

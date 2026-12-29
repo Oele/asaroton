@@ -8,6 +8,10 @@ not here, one by one. On a throwaway server with mock servers:
     the server, a connection that breaks, a key that cannot be fetched now), what comes after the
     gap waits. The next event brings the room up to date, and what had arrived is not
     fetched again;
+  * a server that does not answer for its keys is such a reason also when the notary answers that it
+    has none. What rests on an event of that server waits with it, and when the room goes on without
+    them after a while, a warning names each, and a later look at that state brings them in. An event
+    with a wrong signature, or without one, is left out at once;
   * in a quiet room, where no next event comes, this server asks again by itself for what had to
     wait, also after a restart, and when the other server could not say what came before it, but
     not a server that the room shuts out by then, nor about a room that nobody here is in;
@@ -16,11 +20,11 @@ not here, one by one. On a throwaway server with mock servers:
   * the depth that is written in the events does not count: a state, an auth chain and a page of
     history are whole when it is the same everywhere, or runs backwards.
 
-Needs what scripts/fedlab.py needs. Takes about a minute.
+Needs what scripts/fedlab.py needs. Takes about two minutes.
 
 Usage: scripts/partialstatetest.py
 """
-import socket, time
+import re, socket, time
 
 from fedlab import RoomThere, check, run_lab, wait_for
 
@@ -29,6 +33,8 @@ RETRY_SECS = 2
 PATIENCE = 5 * RETRY_SECS
 # How long a server is not asked again for keys that it did not give.
 KEY_PAUSE = 5
+NO_KEYS = 503, {"errcode": "M_UNKNOWN", "error": "mock"}
+HAS_NONE = 200, {"server_keys": []}
 
 
 def hang_up(handler):
@@ -44,7 +50,10 @@ def fails(status, code="M_UNKNOWN"):
 
 
 def run(hs, peers):
-    far, late = peers["far"], peers["late"]
+    # The first is the notary too.
+    far, late, quiet, silent = peers["far"], peers["late"], peers["quiet"], peers["silent"]
+    notary = [NO_KEYS]
+    far.routes.append((re.compile(r"/_matrix/key/v2/query/"), lambda handler, _match: handler.answer(*notary[0])))
     alice, a = hs.register("alice")
     fresh = lambda *others: RoomThere.made(far, hs, a, "bob", *others)
     new = f"@new:{far.name}"
@@ -67,20 +76,61 @@ def run(hs, peers):
         there.push(there.say(mal, "mal", auth=there.before[ban]))
         check("mal" not in there.said(), f"{how}: who was banned in the gap is not heard")
 
+    def with_silent(server):
+        """Two users of a server that does not answer for its keys came in during a gap, and one of
+        them was banned in it. What the server says of the event after the gap."""
+        server.keys_answer = NO_KEYS
+        there, bob = fresh()
+        lou, rae = f"@lou:{server.name}", f"@rae:{server.name}"
+        joins = [there.member(user, "join", by=server) for user in (lou, rae)]
+        ban = there.member(bob, "ban", rae)
+        there.member(new, "join")
+        there.gap = there.say(bob, "in the gap")
+        return there, bob, lou, rae, [*joins, ban], there.after_gap(bob)
+
     print("-- a key that cannot be fetched now")
-    late.keys_answer = 503, {"errcode": "M_UNKNOWN", "error": "mock"}
-    there, bob = fresh()
-    lou = f"@lou:{late.name}"
-    there.member(lou, "join", by=late)
-    there.say(bob, "in the gap")
-    took = there.after_gap(bob)
-    check(bool(took.get("error")) and there.here() == there.state, f"what comes after the gap waits ({str(took)[:100]})")
-    late.keys_answer = None
+    for server, how, answer in ((late, "no notary answers", NO_KEYS), (quiet, "the notary has none", HAS_NONE)):
+        notary[0] = answer
+        there, bob, lou, rae, events, took = with_silent(server)
+        check(bool(took.get("error")) and there.here() == there.state, f"{how}: what comes after the gap waits ({str(took)[:100]})")
+        server.keys_answer = None
+        time.sleep(KEY_PAUSE)
+        took = there.push(there.say(bob, "next"))
+        check(took == {} and there.here() == there.after[there.last], f"{how}: the next event brings all of it ({took})")
+        took = there.push(there.say(lou, "lou", by=server))
+        check(took == {} and "lou" in there.said(), f"{how}: and who came in during the gap is heard ({took})")
+        there.push(there.say(rae, "rae", by=server, auth=there.before[events[2]]))
+        check("rae" not in there.said(), f"{how}: who was banned in it is not")
+
+    there, bob, lou, rae, events, took = with_silent(silent)
+    check(bool(took.get("error")), f"a server that stays silent: the room waits ({str(took)[:100]})")
+    came = wait_for(lambda: new in there.joined(), 3 * PATIENCE)
+    check(came and lou not in there.joined(), f"but not for good ({came})")
+    warned = hs.log_lines("going on without an event of the state after a gap")
+    named = [any(event in line for line in warned) for event in events]
+    check(named == [True] * 3, f"the log names what is left out, the ban too ({named})")
+    silent.keys_answer = None
     time.sleep(KEY_PAUSE)
-    took = there.push(there.say(bob, "next"))
-    check(took == {} and there.here() == there.after[there.last], f"the next event brings all of it ({took})")
-    took = there.push(there.say(lou, "lou", by=late))
-    check(took == {} and "lou" in there.said(), f"and who came in during the gap is heard ({took})")
+    # The same gap once more. What was told of the state there was not all of it.
+    took = there.after_gap(bob, there.gap)
+    state = there.here()
+    here = [state.get(("m.room.member", user)) for user in (lou, rae)]
+    check(took == {} and here == [events[0], events[2]], f"its server answers: they come in with the next look at that state ({took}, {here})")
+
+    print("-- a signature that is wrong, or that is not there")
+    for how, server in (("wrong", quiet), ("not there", peers["mute"])):
+        there, bob = fresh()
+        join = there.member(f"@eve:{server.name}", "join", by=server)
+        if server is quiet:
+            there.events[join]["signatures"][server.name]["ed25519:k1"] = server.sign({"something": "else"})
+        else:
+            server.keys_answer = NO_KEYS
+            there.events[join]["signatures"][server.name] = {}
+        there.member(new, "join")
+        there.say(bob, "in the gap")
+        took = there.after_gap(bob)
+        joined = there.joined()
+        check(took == {} and new in joined and f"@eve:{server.name}" not in joined, f"{how}: that event is left out at once ({took})")
 
     print("-- nothing else is said")
     for how, kind, answer in (("the state", "state_ids", fails(503)), ("a part of it", "ban", fails(429, "M_LIMIT_EXCEEDED")), ("what came before", "missing", hang_up)):
@@ -165,4 +215,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["far", "late"], run, f"unchecked_event_retry_secs = {RETRY_SECS}")
+    run_lab(["far", "late", "quiet", "silent", "mute"], run, f"unchecked_event_retry_secs = {RETRY_SECS}")
