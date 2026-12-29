@@ -1831,7 +1831,8 @@ impl EventStore for PostgresStore {
         let mut args = SearchArgs::default();
         let mut conds = vec![
             format!("s.room_id = ANY({})", args.texts(strings(room_ids))),
-            "NOT e.rejected AND NOT e.soft_failed".to_owned(),
+            // Only what the timeline shows: state that came along with a join can not be opened.
+            "NOT e.rejected AND NOT e.soft_failed AND NOT e.outlier".to_owned(),
             // The text of an edit is that of its message, and goes with it.
             "NOT EXISTS (SELECT 1 FROM event_relations edit
                            JOIN events edited ON edited.event_id = edit.relates_to

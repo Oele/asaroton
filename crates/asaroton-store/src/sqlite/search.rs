@@ -176,7 +176,8 @@ impl SqliteStore {
             }
             sql.push("JOIN word_matches w ON w.rowid = s.stream_ordering ");
         }
-        sql.push("WHERE s.room_id IN allowed_rooms AND NOT e.rejected AND NOT e.soft_failed AND e.original_json IS NULL");
+        // Only what the timeline shows: state that came along with a join can not be opened.
+        sql.push("WHERE s.room_id IN allowed_rooms AND NOT e.rejected AND NOT e.soft_failed AND NOT e.outlier AND e.original_json IS NULL");
         // The text of an edit is that of its message, and goes with it.
         sql.push(
             " AND NOT (e.relation_type IS 'm.replace' AND EXISTS (

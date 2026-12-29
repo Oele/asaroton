@@ -1,6 +1,6 @@
 //! A state event that is known before it has a place in its room, and gets one after others came
 //! in. What finds events by a relation or a word has it at that place, on every database
-//! (tracker #597).
+//! (tracker #597); a word does not find it before that (tracker #767).
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     Direction, EventState, PersistEvent, RoomInfo, SearchFilter, SearchMode, SearchQuery, Store,
@@ -62,6 +62,18 @@ pub(crate) async fn check(db: &dyn Store) {
     let early = outlier().await;
     assert!(early.written);
     assert!(!outlier().await.written);
+    let query = SearchQuery {
+        term: "walrus",
+        mode: SearchMode::Word,
+        min_length: 3,
+        order_recent: true,
+        offset: 0,
+        limit: 10,
+        filter: &SearchFilter::default(),
+    };
+    let rooms = [room.to_owned()];
+    let (hits, count) = db.search_events(&rooms, &query).await.unwrap();
+    assert_eq!((hits.len(), count), (0, 0));
     let message = store(TimelineEventType::RoomMessage, message, in_room()).await;
     let placed = store(TimelineEventType::RoomName, name.clone(), in_room()).await;
     assert_eq!(placed.event_id, early.event_id);
@@ -116,16 +128,8 @@ pub(crate) async fn check(db: &dyn Store) {
         10,
     );
     assert_eq!(ids(related.await.unwrap()), newest_first);
-    let query = SearchQuery {
-        term: "walrus",
-        mode: SearchMode::Word,
-        min_length: 3,
-        order_recent: true,
-        offset: 0,
-        limit: 10,
-        filter: &SearchFilter::default(),
-    };
-    let (hits, _) = (db.search_events(&[room.to_owned()], &query).await).unwrap();
+    let (hits, count) = db.search_events(&rooms, &query).await.unwrap();
+    assert_eq!(count, 2);
     let hits = hits.into_iter().map(|hit| hit.event).collect();
     assert_eq!(ids(hits), newest_first);
 }

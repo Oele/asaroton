@@ -81,10 +81,12 @@ impl MySqlStore {
                     .push(" USING utf8mb4)) AS BINARY), CAST(LOWER(s.value) AS BINARY))>0");
             }
         }
+        // Only what the timeline shows: state that came along with a join can not be opened.
         sql.push(
             " AS substring_hit FROM allowed_rooms a JOIN events e ON e.room_pk=a.id
                   JOIN event_search s ON s.event_pk=e.id
-                  WHERE NOT e.rejected AND NOT e.soft_failed AND e.original_json IS NULL",
+                  WHERE NOT e.rejected AND NOT e.soft_failed AND NOT e.outlier
+                    AND e.original_json IS NULL",
         );
         // The text of an edit is that of its message, and goes with it.
         sql.push(

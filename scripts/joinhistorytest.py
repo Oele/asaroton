@@ -10,7 +10,9 @@ messages; Carol, also on hs2, joins after them, and Alice renames the room; Bob 
 and pages back:
 
   * he gets all 30 of Alice's messages;
-  * and Carol's join and the rename, now part of his history too.
+  * and Carol's join and the rename, now part of his history too;
+  * a search finds the topic that Alice gave the room at first, which came along with the join,
+    once Bob paged back to it, and not before: until then it can not be opened (tracker #767).
 
 The joining server also reports the counts and durations of the join as JSON integers. In a
 second room the first candidate is named twice. It is queried once and its delay counts in the total.
@@ -37,7 +39,7 @@ def joined_via(hs, room, via):
 def run(hs1, hs2, nonresident):
     alice, a = hs2.register("alice")
     carol, c = hs2.register("carol")
-    st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11"}, a)
+    st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11", "topic": "kievit at first"}, a)
     assert st == 200, r
     room = r["room_id"]
     for n in range(1, 31):
@@ -58,6 +60,17 @@ def run(hs1, hs2, nonresident):
     check(len(joined) == 1 and type(joined[0].get("via_attempts")) is int and joined[0]["via_attempts"] == 1,
           "the direct join succeeds in one attempt")
 
+    def found():
+        """What a search for the word of the topic gives, and what opening each of it says."""
+        st, r = hs1.req("POST", "/_matrix/client/v3/search", {"search_categories": {"room_events": {"search_term": "kievit"}}}, b)
+        assert st == 200, r
+        page = r["search_categories"]["room_events"]
+        ids = [x["result"]["event_id"] for x in page["results"]]
+        return page["count"], [hs1.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/context/{q(event_id)}", None, b)[0] for event_id in ids]
+
+    found_before = found()
+    check(found_before == (0, []), f"the topic of before the join, not in his history yet, is not found (count, status of each {found_before})")
+
     events, token = [], None
     for _ in range(6):
         st, r = hs1.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/messages?dir=b&limit=20" + (f"&from={q(token)}" if token else ""), None, b)
@@ -71,6 +84,8 @@ def run(hs1, hs2, nonresident):
     check(any(e.get("type") == "m.room.member" and e.get("state_key") == carol for e in events)
           and any(e.get("type") == "m.room.name" for e in events),
           "and Carol's join and the rename are in his history too")
+    found_after = found()
+    check(found_after == (1, [200]), f"now that he has the history, a search finds the topic and it opens ({found_after})")
 
     st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat"}, a)
     assert st == 200, r
