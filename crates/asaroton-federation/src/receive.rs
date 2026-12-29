@@ -2997,6 +2997,7 @@ impl Federation {
                 continue;
             }
             let judged = self.outlier_is_rejected(&p, room_id, rules).await?;
+            // Also one that is stored as rejected: what could not be checked then is kept so.
             if judged.is_err() && in_state.contains(p.event_id()) {
                 waiting.push(p.clone());
             }

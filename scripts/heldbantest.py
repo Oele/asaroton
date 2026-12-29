@@ -9,6 +9,7 @@ and its sender has the power for it. On a throwaway server with mock servers:
     after a gap, and whether the user's server does not answer or does not know the key. What others
     of that server say is shown, and the state stays as it is;
   * so it is after a restart, and who was banned does not come in through this server;
+  * a ban that a client brought by reading back, and that is not held, is held from the next gap on;
   * after a kick or an unban they are shown again once they come back, also through this server;
   * a ban by somebody without the power for it does not count;
   * once the member event can be checked, the ban is in the state;
@@ -24,7 +25,7 @@ import time
 
 from nacl.signing import SigningKey
 
-from fedlab import RoomThere, b64, check, run_lab, wait_for
+from fedlab import RoomThere, b64, changed, check, run_lab, wait_for
 from partialstatetest import HAS_NONE, KEY_PAUSE, NO_KEYS, PATIENCE, RETRY_SECS
 
 MEMBER = "m.room.member"
@@ -111,6 +112,20 @@ def run(hs, peers):
     except AssertionError:
         came_in = False
     check(not came_in and not it.hears(it.mal, "through this server"), "who was banned does not come in through this server")
+
+    print("-- a ban that was stored before it was held")
+    # As a client brings it that reads back.
+    gap.there.most = 20
+    stored = lambda: hs.query(f"SELECT rejected FROM events WHERE event_id = '{found}'")
+    check(wait_for(lambda: gap.there.said() and stored(), 15), "a client that reads back brings the ban")
+    hs.stop()
+    changed("DELETE FROM held_bans")
+    hs.start()
+    check(gap.hears(gap.mal, "not held"), "who was banned is heard while nothing is held")
+    gap.there.say(gap.bob, "in the next gap")
+    gap.there.after_gap(gap.bob)
+    check(wait_for(lambda: "pushed" in gap.there.said()[-1:], 4 * PATIENCE), "the room goes on after another gap")
+    check(not gap.hears(gap.mal, "after the next gap") and gap.hears(gap.pal, "somebody else, later"), "and who was banned is not heard any more")
 
     print("-- the key can be had after all")
     for this in (it, gap):

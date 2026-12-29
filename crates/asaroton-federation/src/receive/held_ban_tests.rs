@@ -171,9 +171,14 @@ async fn what_keeps_it_out_has_to_be_the_member_event(pool: sqlx::PgPool) {
     let ban = room.makes(bob(), mal(), &is("ban"), &there);
     room.is_set_aside(&ban, &state).await;
     assert!(room.held().await.is_none() && room.hears(mal(), &state).await);
+    // No server takes one that is so large.
+    let (_, there) = renamed(&mut room, &state);
+    let large = json!({ "membership": "ban", "reason": "x".repeat(70_000) });
+    let ban = room.makes(bob(), mal(), &large, &there);
+    room.is_set_aside(&ban, &state).await;
+    assert!(room.held().await.is_none() && room.hears(mal(), &state).await);
 
     // This one waits itself for the one before it.
-    let (_, there) = renamed(&mut room, &state);
     let (member, there) = renamed(&mut room, &there);
     room.is_set_aside(&member, &state).await;
     let ban = room.makes(bob(), mal(), &is("ban"), &there);

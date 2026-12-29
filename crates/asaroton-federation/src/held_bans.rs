@@ -305,6 +305,9 @@ impl Federation {
     /// missing here or waits for something itself, or that it was not looked at yet. Not when it was
     /// refused with all that it needs, and not when something else that it cites is not here.
     async fn waits_for_member_event(&self, event: &Pdu, rules: &RoomVersionRules) -> Result<bool> {
+        if auth::check_size_limits(event).is_err() {
+            return Ok(false);
+        }
         let store = &self.services.store;
         let needed = auth_event_ids(event, event.room_id(), rules);
         let cited = store.get_events(&needed).await?;
