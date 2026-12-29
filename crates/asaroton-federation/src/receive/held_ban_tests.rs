@@ -2,7 +2,9 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use asaroton_core::{Pdu, policy::KEY_ID, state::StateMap};
+use asaroton_core::{
+    Pdu, auth::MAX_EVENT_BYTES, policy::KEY_ID, signing::signable_string, state::StateMap,
+};
 use ruma::{
     EventId, OwnedEventId, RoomVersionId, UInt, UserId,
     api::client::room::create_room::v3::RoomPreset, events::StateEventType, user_id,
@@ -194,10 +196,12 @@ async fn what_keeps_it_out_has_to_be_the_member_event(pool: sqlx::PgPool) {
     let ban = room.makes(bob(), mal(), &is("ban"), &there);
     room.is_set_aside(&ban, &state).await;
     assert!(room.held().await.is_none() && room.hears(mal(), &state).await);
-    // No server takes one that is so large.
+    // One that is too large, if only by its hash: without that it would not get as far as this.
     let (_, there) = renamed(&mut room, &state);
-    let large = json!({ "membership": "ban", "reason": "x".repeat(70_000) });
-    let ban = room.makes(bob(), mal(), &large, &there);
+    let with_reason = |len| json!({ "membership": "ban", "reason": "x".repeat(len) });
+    let small = room.makes(bob(), mal(), &with_reason(0), &there);
+    let left = MAX_EVENT_BYTES - signable_string(small.raw()).len();
+    let ban = room.makes(bob(), mal(), &with_reason(left + 30), &there);
     room.is_set_aside(&ban, &state).await;
     assert!(room.held().await.is_none() && room.hears(mal(), &state).await);
 
