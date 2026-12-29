@@ -1005,6 +1005,17 @@ pub(super) static TABLES: &[Table] = &[
         ],
     ),
     plain(
+        "held_bans",
+        &[
+            text("room_id"),
+            text("user_id"),
+            text("event_id"),
+            flag("is_ban"),
+            int("depth"),
+            text("member_event"),
+        ],
+    ),
+    plain(
         "receipts",
         &[
             text("room_id"),

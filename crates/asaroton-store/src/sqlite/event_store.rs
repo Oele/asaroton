@@ -2,13 +2,13 @@
 
 use super::SqliteStore;
 use crate::{
-    AuthCiter, AwaitingAuth, Direction, EventStore, PersistEvent, PersistedEvent, RedactionRule,
-    RelationRow, Result, SearchHit, SearchQuery, SentAs, StateGroupId, StoredEvent, StreamOrdering,
-    StreamPositions, SyncStream, ThreadSummary, Ts,
+    AuthCiter, AwaitingAuth, Direction, EventStore, HeldBan, PersistEvent, PersistedEvent,
+    RedactionRule, RelationRow, Result, SearchHit, SearchQuery, SentAs, StateGroupId, StoredEvent,
+    StreamOrdering, StreamPositions, SyncStream, ThreadSummary, Ts,
 };
 use asaroton_core::Pdu;
 use async_trait::async_trait;
-use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, ServerName, UserId};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, ServerName, UserId};
 
 #[async_trait]
 impl EventStore for SqliteStore {
@@ -230,6 +230,22 @@ impl EventStore for SqliteStore {
 
     async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()> {
         Self::forget_awaiting_auth(self, event_id).await
+    }
+
+    async fn hold_ban(&self, ban: &HeldBan, most: i64) -> Result<()> {
+        Self::hold_ban(self, ban, most).await
+    }
+
+    async fn held_ban(&self, room_id: &RoomId, user_id: &UserId) -> Result<Option<HeldBan>> {
+        Self::held_ban(self, room_id, user_id).await
+    }
+
+    async fn users_with_held_ban(&self) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+        Self::users_with_held_ban(self).await
+    }
+
+    async fn let_go_of_ban(&self, ban: &HeldBan) -> Result<()> {
+        Self::let_go_of_ban(self, ban).await
     }
 
     async fn have_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {

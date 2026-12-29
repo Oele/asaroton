@@ -143,6 +143,9 @@ class Scene:
         self.key = signing_key(hs)
         self.since_a, self.since_b = sync(hs, a)["next_batch"], sync(hs, self.b)["next_batch"]
         self.moves = 0
+        # Nothing here makes one: scripts/heldbantest.py does.
+        hs.query(f"INSERT INTO held_bans (room_id, user_id, event_id, is_ban, depth)"
+                 f" VALUES ('{self.room}', '@mal:{peer.name}', '$ban', TRUE, 7)")
 
     def before(self):
         """What happens between the last sync and the move."""
@@ -229,6 +232,8 @@ class Scene:
         member = f"/rooms/{q(self.room)}/state/m.room.member/{q(self.bob['user_id'])}"
         say(wait_for(lambda: request(hs, "GET", member, a).get("displayname") == f"Bob {n}", 20, 0.2)
             and hs.query("SELECT count(*) FROM unfinished_profiles") == [["0"]], "a new name that was not in its room yet comes there")
+        held = hs.query("SELECT user_id, event_id, depth FROM held_bans")
+        say(held == [[f"@mal:{self.peer.name}", "$ban", "7"]], f"a ban that is not in the state of its room yet is still held ({held})")
 
 
 def refusals(hs, storage, filled):

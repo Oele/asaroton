@@ -510,7 +510,7 @@ impl Federation {
 
 /// The checks an event gets without the room's state: its size, its form, and the auth events
 /// it cites (which the caller has found to stand).
-fn passes_alone(
+pub(crate) fn passes_alone(
     pdu: &Pdu,
     rules: &RoomVersionRules,
     lookup: impl Fn(&EventId) -> Option<Pdu> + Copy,

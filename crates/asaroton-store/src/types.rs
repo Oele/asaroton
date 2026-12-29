@@ -3,11 +3,11 @@
 use asaroton_core::Pdu;
 use ruma::{
     DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId,
-    OwnedRoomId, OwnedServerName, OwnedServerSigningKeyId, OwnedUserId, RoomVersionId, UInt,
-    UserId, events::StateEventType,
+    OwnedRoomId, OwnedServerName, OwnedServerSigningKeyId, OwnedUserId, RoomId, RoomVersionId,
+    UInt, UserId, events::StateEventType,
 };
 
-use crate::KeyNews;
+use crate::{Error, KeyNews, Result};
 
 /// Position in the event stream. Positive for live events, negative for backfilled ones.
 pub type StreamOrdering = i64;
@@ -556,6 +556,50 @@ pub struct AwaitingAuth {
     pub origin: OwnedServerName,
     pub first_ts: Ts,
     pub tries: i32,
+}
+
+/// A ban or a kick that is not in the state of its room, as it cites a member event of its user
+/// that cannot be checked here. It counts for what that user sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBan {
+    pub room_id: OwnedRoomId,
+    pub user_id: OwnedUserId,
+    pub event_id: OwnedEventId,
+    /// Not a kick.
+    pub is_ban: bool,
+    pub depth: i64,
+    /// The member event of the user in the state of the room by then.
+    pub member_event: Option<OwnedEventId>,
+}
+
+/// The columns `event_id, is_ban, depth, member_event` of [`HeldBan`].
+pub(crate) type HeldBanRow = (String, bool, i64, Option<String>);
+
+impl HeldBan {
+    pub(crate) fn from_row(room_id: &RoomId, user_id: &UserId, row: HeldBanRow) -> Result<Self> {
+        let id = |id: String| {
+            OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(format!("held_bans: {e}")))
+        };
+        let (event_id, is_ban, depth, member_event) = row;
+        Ok(Self {
+            room_id: room_id.to_owned(),
+            user_id: user_id.to_owned(),
+            event_id: id(event_id)?,
+            is_ban,
+            depth,
+            member_event: member_event.map(id).transpose()?,
+        })
+    }
+
+    /// Who has one, and in which room.
+    pub(crate) fn users(rows: Vec<(String, String)>) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+        let corrupt = |e: ruma::IdParseError| Error::Corrupt(format!("held_bans: {e}"));
+        let rows = rows.into_iter().map(|(room, user)| {
+            let room = OwnedRoomId::try_from(room).map_err(corrupt)?;
+            Ok((room, OwnedUserId::try_from(user).map_err(corrupt)?))
+        });
+        rows.collect()
+    }
 }
 
 impl StoredEvent {

@@ -701,12 +701,16 @@ impl Federation {
                 // The room was joined anew, or left.
                 return Ok(());
             };
+            let judged = state.clone();
             if after_gap {
                 state = self.late_that_hold_now(room_id, &rules, state).await?;
             }
             let brought_in = (self.services)
                 .bring_in_state(room_id, &state, after_gap)
                 .await?;
+            for event in &judged {
+                self.was_accepted(event).await;
+            }
             if brought_in
                 && after_gap
                 && let Some(mut late) = self.late_state.get_mut(room_id)

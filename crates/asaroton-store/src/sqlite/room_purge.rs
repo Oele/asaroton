@@ -152,6 +152,7 @@ impl SqliteStore {
             "DELETE FROM forward_extremities WHERE room_id = ?",
             "DELETE FROM missing_events WHERE room_id = ?",
             "DELETE FROM events_awaiting_auth WHERE room_id = ?",
+            "DELETE FROM held_bans WHERE room_id = ?",
             "DELETE FROM sticky_events WHERE room_id = ?",
             "DELETE FROM soft_failed_sticky WHERE room_id = ?",
             "DELETE FROM invite_state WHERE room_id = ?",

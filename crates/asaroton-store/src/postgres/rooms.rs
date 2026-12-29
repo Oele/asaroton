@@ -693,6 +693,7 @@ impl RoomStore for PostgresStore {
             "DELETE FROM receipts WHERE room_id = $1",
             "DELETE FROM missing_events WHERE room_id = $1",
             "DELETE FROM events_awaiting_auth WHERE room_id = $1",
+            "DELETE FROM held_bans WHERE room_id = $1",
             "DELETE FROM sticky_events WHERE room_id = $1",
             "DELETE FROM soft_failed_sticky WHERE room_id = $1",
             "DELETE FROM forward_extremities WHERE room_id = $1",

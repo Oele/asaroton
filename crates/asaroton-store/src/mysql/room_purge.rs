@@ -194,6 +194,7 @@ impl MySqlStore {
         // the local server learns the room; these use the complete protocol ID.
         for stmt in [
             "DELETE FROM events_awaiting_auth WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+            "DELETE FROM held_bans WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
             "DELETE FROM invite_state WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
             "DELETE FROM room_aliases WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
             "DELETE FROM thread_subscriptions WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",

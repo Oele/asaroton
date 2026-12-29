@@ -983,6 +983,7 @@ impl Federation {
         let mut unchecked: HashSet<OwnedEventId> = HashSet::new();
         let mut accepted: Vec<OwnedEventId> = Vec::new();
         let mut batch: Vec<PersistEvent> = Vec::new();
+        let mut waiting = Vec::new();
         // Auth events of another room never get into `all`; prev events are looked up here,
         // at once for the whole response (tracker #142).
         let foreign = self.foreign_links(room_id, &ordered).await?;
@@ -1009,6 +1010,9 @@ impl Federation {
                 .filter(|a| !all.contains_key(*a) || unchecked.contains(*a))
                 .peekable();
             if let Some(&lacking_one) = lacking.peek() {
+                if in_state.contains(p.event_id()) {
+                    waiting.push(p.clone());
+                }
                 tracing::warn!(
                     %room_id, event_id = %p.event_id(), sender = %p.sender(), auth_event = %lacking_one,
                     "not storing an event of the join response: an auth event it cites is unavailable, so it cannot be checked"
@@ -1139,6 +1143,11 @@ impl Federation {
         services.recheck_guest_access(room_id);
         if let Err(e) = self.keep_left_out(room_id, &join, via, left_out).await {
             tracing::warn!(%room_id, error = %e, "could not note what was left out of a joined room");
+        }
+        // Once the caller lets go of the room.
+        if !waiting.is_empty() {
+            let (fed, room_id, rules) = (self.self_arc(), room_id.to_owned(), rules.clone());
+            tokio::spawn(async move { fed.weigh_member_events(&room_id, waiting, &rules).await });
         }
         Ok(())
     }
@@ -1981,6 +1990,7 @@ impl Federation {
         let place = services
             .state_place_for_join_of(room_id, origin, omit_members)
             .await?;
+        self.joins_through_us(&pdu, &rules).await?;
         self.take_in_resident_membership(origin, incoming, &pdu)
             .await?;
         self.fan_out_own_event(room_id, pdu.event_id(), origin)

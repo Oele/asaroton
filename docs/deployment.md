@@ -665,6 +665,12 @@ administration API shows none and finds nobody by them: look them up in MAS.
   with an event of a user of this server that clients do not show, if it holds against what the
   room has by then: a ban does, unless it was taken back, and a topic that is older than the one
   that is there does not.
+- A ban or a kick that cannot come into the state of a room yet, as the member event of its user
+  cannot be checked, counts all the same for what that user sends: Asaroton does not show it. The
+  log says so ("a ban or kick cannot come into the state of the room for now"). The user stays in
+  the member list, and their server goes on getting what is sent in the room. This is over when the
+  ban is in the state or is refused, when somebody here gives the user another membership, and after
+  a kick or an unban when the user comes back. For users of this server the state alone decides.
 - Once, from ten minutes after the first start of the version that brings it, Asaroton compares
   the state of each room that it shares with other servers with what one of them has: the state
   before an event which that server sent itself. It asks about one room at a time, with ten

@@ -124,11 +124,11 @@ impl Room {
         self.signed(event.redacts(target.to_owned()))
     }
 
-    fn signed(&self, event: PduBuilder) -> Pdu {
+    pub(super) fn signed(&self, event: PduBuilder) -> Pdu {
         (event.build(&self.rules, &self.remote.key, &self.remote.name)).unwrap()
     }
 
-    fn builder(
+    pub(super) fn builder(
         &mut self,
         (sender, kind, key): (&UserId, &str, Option<&str>),
         content: &Value,
@@ -141,7 +141,7 @@ impl Room {
             .room_id(self.id.clone())
             .content(content)
             .unwrap()
-            .depth(UInt::from(50_u8))
+            .depth(UInt::try_from(self.now / 1_000).unwrap())
             .origin_server_ts(self.next_moment())
             .prev_events(prevs.to_vec())
             .auth_events(auth.unwrap());

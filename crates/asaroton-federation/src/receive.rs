@@ -1208,6 +1208,32 @@ impl Federation {
         arrival: Arrival<'_>,
         stream_ordering: Option<i64>,
     ) -> Result<Outcome> {
+        let is_member_event = pdu.event_type() == &TimelineEventType::RoomMember;
+        let member_event = (is_member_event && !backfilled).then(|| pdu.clone());
+        let outcome = self
+            .judge_and_store(origin, pdu, rules, backfilled, arrival, stream_ordering)
+            .await;
+        if let Some(event) = member_event {
+            match &outcome {
+                Ok(Outcome::Accepted) => self.was_accepted(&event).await,
+                Ok(Outcome::Rejected(_)) | Err(Error::Rejected(_) | Error::Waits(_)) => {
+                    self.weigh_member_event(&event, rules).await;
+                }
+                Ok(Outcome::SoftFailed | Outcome::AlreadyKnown) | Err(_) => {}
+            }
+        }
+        outcome
+    }
+
+    async fn judge_and_store(
+        &self,
+        origin: &ServerName,
+        pdu: Pdu,
+        rules: &RoomVersionRules,
+        backfilled: bool,
+        arrival: Arrival<'_>,
+        stream_ordering: Option<i64>,
+    ) -> Result<Outcome> {
         let services = &self.services;
         // Rechecks of events stored under an earlier policy can skip parsing.
         crate::check_server(services, pdu.sender().server_name())?;
@@ -1395,10 +1421,11 @@ impl Federation {
             let mut wanted = auth::auth_types(&pdu, rules)?;
             wanted.extend(ASKED_OF_THE_ROOM.map(|ty| (ty, String::new())));
             now.read(wanted).await?;
-            soft_failed = now.allow(&pdu, rules).await?.is_err()
-                && !self
-                    .passes_beyond_gap(&room_id, &pdu, rules, &before)
-                    .await?;
+            soft_failed = (self.has_held_ban(&room_id, pdu.sender(), rules, &mut now)).await?
+                || now.allow(&pdu, rules).await?.is_err()
+                    && !self
+                        .passes_beyond_gap(&room_id, &pdu, rules, &before)
+                        .await?;
         } else if pdu.event_type() == &TimelineEventType::RoomRedaction {
             // It can be the event that lets guests in.
             now.read([(StateEventType::RoomGuestAccess, String::new())])
@@ -1627,9 +1654,16 @@ impl Federation {
             {
                 continue;
             }
-            match now.allow(&ev.pdu, &rules).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => continue,
+            let allowed = match now.allow(&ev.pdu, &rules).await {
+                Ok(Ok(())) => {
+                    let held = self.has_held_ban(room_id, ev.pdu.sender(), &rules, &mut now);
+                    held.await.map(|held| !held)
+                }
+                refused => refused.map(|_| false),
+            };
+            match allowed {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(e) => {
                     tracing::warn!(error = %e, %room_id, "soft-failed sticky events: no current state");
                     return;
@@ -2614,6 +2648,10 @@ impl Federation {
             && let Some(cited) = (citing.auth_events().iter()).find(|id| left_out.contains(*id))
         {
             go_without_citing(event_id, cited);
+            if lacking == Lacking::Waits {
+                let event = vec![citing.clone()];
+                self.weigh_member_events(room_id, event, rules).await;
+            }
             let citing = LeftOutEvent::new(citing, true, Vec::new());
             unchecked.insert(event_id.to_owned(), citing);
             event = None;
@@ -2627,6 +2665,10 @@ impl Federation {
                     Ok(Some(event)) => self.state_with(state, &event, rules).await?,
                     Ok(None) => state,
                     Err(e @ Error::Unverified(..)) => {
+                        if lacking == Lacking::Waits {
+                            let event = vec![event.clone()];
+                            self.weigh_member_events(room_id, event, rules).await;
+                        }
                         let why = self.may_go_without(room_id, event_id, e, lacking).await?;
                         go_without(event_id, &why);
                         whole = false;
@@ -2940,6 +2982,7 @@ impl Federation {
         let fetched = auth_events_first(fetched);
         let foreign = self.foreign_links(room_id, &fetched).await?;
         let mut restored = 0;
+        let mut waiting = Vec::new();
         for p in fetched {
             // An event of another room, or one that names events of another room, has no
             // place in this room's state (tracker #142).
@@ -2953,7 +2996,11 @@ impl Federation {
                 tracing::info!(event_id = %p.event_id(), %origin, %room_id, "not storing a state event: it is in, or names events of, another room");
                 continue;
             }
-            let rejected = match self.outlier_is_rejected(&p, room_id, rules).await? {
+            let judged = self.outlier_is_rejected(&p, room_id, rules).await?;
+            if judged.is_err() && in_state.contains(p.event_id()) {
+                waiting.push(p.clone());
+            }
+            let rejected = match judged {
                 Ok(rejected) => rejected,
                 Err(cited) if left_out.contains(&cited) => {
                     if lacking.is_none() {
@@ -2993,6 +3040,9 @@ impl Federation {
         }
         if restored > 0 {
             tracing::info!(%room_id, %event_id, restored, "events of the state that had been rejected pass their checks now");
+        }
+        if unverified == Lacking::Waits {
+            self.weigh_member_events(room_id, waiting, rules).await;
         }
         if let Some(why) = lacking {
             return Err(why);
@@ -3706,6 +3756,8 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
 
 #[cfg(test)]
 mod beyond_gap_tests;
+#[cfg(test)]
+mod held_ban_tests;
 #[cfg(test)]
 mod known_state_tests;
 #[cfg(test)]

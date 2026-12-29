@@ -1,6 +1,8 @@
 use asaroton_core::Pdu;
 use async_trait::async_trait;
-use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName, UserId};
+use ruma::{
+    EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
+};
 use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
@@ -12,10 +14,10 @@ use crate::redactions::{
     Settled, WaitingReach, WaitingRow, can_be_filed, is_waited_for_already, judge,
 };
 use crate::{
-    AuthCiter, AwaitingAuth, Direction, ErasedSender, Error, EventState, EventStore, PersistEvent,
-    PersistedEvent, RedactionRule, RelationRow, Result, RoomPart, SearchHit, SearchMode,
-    SearchQuery, SentAs, StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids, sized,
-    uint_to_i64,
+    AuthCiter, AwaitingAuth, Direction, ErasedSender, Error, EventState, EventStore, HeldBan,
+    PersistEvent, PersistedEvent, RedactionRule, RelationRow, Result, RoomPart, SearchHit,
+    SearchMode, SearchQuery, SentAs, StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids,
+    sized, uint_to_i64,
 };
 use crate::{SyncStream as Stream, types::substring_terms};
 
@@ -1541,6 +1543,64 @@ impl EventStore for PostgresStore {
     async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()> {
         sqlx::query("DELETE FROM events_awaiting_auth WHERE event_id = $1")
             .bind(event_id.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn hold_ban(&self, ban: &HeldBan, most: i64) -> Result<()> {
+        let mut tx = self.begin().await?;
+        sqlx::query(
+            "INSERT INTO held_bans (room_id, user_id, event_id, is_ban, depth, member_event)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (room_id, user_id) DO UPDATE SET event_id = EXCLUDED.event_id,
+                is_ban = EXCLUDED.is_ban, depth = EXCLUDED.depth,
+                member_event = EXCLUDED.member_event",
+        )
+        .bind(ban.room_id.as_str())
+        .bind(ban.user_id.as_str())
+        .bind(ban.event_id.as_str())
+        .bind(ban.is_ban)
+        .bind(ban.depth)
+        .bind(ban.member_event.as_ref().map(|id| id.as_str()))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM held_bans WHERE room_id = $1 AND user_id IN (
+                SELECT user_id FROM held_bans WHERE room_id = $1
+                ORDER BY depth DESC, user_id OFFSET $2)",
+        )
+        .bind(ban.room_id.as_str())
+        .bind(most)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn held_ban(&self, room_id: &RoomId, user_id: &UserId) -> Result<Option<HeldBan>> {
+        let row = sqlx::query_as(
+            "SELECT event_id, is_ban, depth, member_event FROM held_bans
+             WHERE room_id = $1 AND user_id = $2",
+        )
+        .bind(room_id.as_str())
+        .bind(user_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| HeldBan::from_row(room_id, user_id, row))
+            .transpose()
+    }
+
+    async fn users_with_held_ban(&self) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+        let rows = sqlx::query_as("SELECT room_id, user_id FROM held_bans");
+        HeldBan::users(rows.fetch_all(&self.pool).await?)
+    }
+
+    async fn let_go_of_ban(&self, ban: &HeldBan) -> Result<()> {
+        sqlx::query("DELETE FROM held_bans WHERE room_id = $1 AND user_id = $2 AND event_id = $3")
+            .bind(ban.room_id.as_str())
+            .bind(ban.user_id.as_str())
+            .bind(ban.event_id.as_str())
             .execute(&self.pool)
             .await?;
         Ok(())

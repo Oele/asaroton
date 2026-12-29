@@ -1,10 +1,12 @@
 //! Persistent retry queue for federation events awaiting an auth check.
 
-use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName};
+use ruma::{
+    EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
+};
 use sqlx::Row;
 
 use super::SqliteStore;
-use crate::{AwaitingAuth, Error, Result, Ts, parse_ids};
+use crate::{AwaitingAuth, Error, HeldBan, Result, Ts, parse_ids};
 
 impl SqliteStore {
     pub async fn await_auth(
@@ -147,6 +149,65 @@ impl SqliteStore {
     pub async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()> {
         sqlx::query("DELETE FROM events_awaiting_auth WHERE event_id = ?")
             .bind(event_id.as_str())
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn hold_ban(&self, ban: &HeldBan, most: i64) -> Result<()> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO held_bans (room_id, user_id, event_id, is_ban, depth, member_event)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (room_id, user_id) DO UPDATE SET event_id = EXCLUDED.event_id,
+                is_ban = EXCLUDED.is_ban, depth = EXCLUDED.depth,
+                member_event = EXCLUDED.member_event",
+        )
+        .bind(ban.room_id.as_str())
+        .bind(ban.user_id.as_str())
+        .bind(ban.event_id.as_str())
+        .bind(ban.is_ban)
+        .bind(ban.depth)
+        .bind(ban.member_event.as_ref().map(|id| id.as_str()))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM held_bans WHERE room_id = ? AND user_id IN (
+                SELECT user_id FROM held_bans WHERE room_id = ?
+                ORDER BY depth DESC, user_id LIMIT -1 OFFSET ?)",
+        )
+        .bind(ban.room_id.as_str())
+        .bind(ban.room_id.as_str())
+        .bind(most)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn held_ban(&self, room_id: &RoomId, user_id: &UserId) -> Result<Option<HeldBan>> {
+        let row = sqlx::query_as(
+            "SELECT event_id, is_ban, depth, member_event FROM held_bans
+             WHERE room_id = ? AND user_id = ?",
+        )
+        .bind(room_id.as_str())
+        .bind(user_id.as_str())
+        .fetch_optional(&self.readers)
+        .await?;
+        row.map(|row| HeldBan::from_row(room_id, user_id, row))
+            .transpose()
+    }
+
+    pub async fn users_with_held_ban(&self) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+        let rows = sqlx::query_as("SELECT room_id, user_id FROM held_bans");
+        HeldBan::users(rows.fetch_all(&self.readers).await?)
+    }
+
+    pub async fn let_go_of_ban(&self, ban: &HeldBan) -> Result<()> {
+        sqlx::query("DELETE FROM held_bans WHERE room_id = ? AND user_id = ? AND event_id = ?")
+            .bind(ban.room_id.as_str())
+            .bind(ban.user_id.as_str())
+            .bind(ban.event_id.as_str())
             .execute(&self.writer)
             .await?;
         Ok(())

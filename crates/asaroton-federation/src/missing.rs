@@ -595,8 +595,12 @@ impl Federation {
     ) -> Result<()> {
         let states = self
             .states_and_auth_events(origin, pdu, rules, allowance)
-            .await?;
+            .await;
         let _guard = self.services.lock_room(pdu.room_id()).await;
+        if states.as_ref().is_err_and(|e| !e.is_local()) {
+            self.weigh_member_event(pdu, rules).await;
+        }
+        let states = states?;
         if self.is_placed(pdu).await? {
             return Ok(());
         }

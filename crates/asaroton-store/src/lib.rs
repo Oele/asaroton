@@ -915,6 +915,14 @@ pub trait EventStore: Send + Sync {
     async fn hasten_awaiting_auth(&self, room_id: &RoomId, now: Ts) -> Result<()>;
     /// Take an event off the list: it has been checked, or is given up on.
     async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()>;
+    /// Hold a ban, in the place of another one of that user in the room. The room keeps `most`:
+    /// those with the least depth go.
+    async fn hold_ban(&self, ban: &HeldBan, most: i64) -> Result<()>;
+    async fn held_ban(&self, room_id: &RoomId, user_id: &UserId) -> Result<Option<HeldBan>>;
+    /// Who has a ban that is held, and in which room.
+    async fn users_with_held_ban(&self) -> Result<Vec<(OwnedRoomId, OwnedUserId)>>;
+    /// Hold this ban no longer.
+    async fn let_go_of_ban(&self, ban: &HeldBan) -> Result<()>;
     async fn have_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>>;
     /// Those of the given events that are stored as rejected, outside the timeline.
     async fn rejected_outliers(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>>;

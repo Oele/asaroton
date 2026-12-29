@@ -26,6 +26,7 @@ mod failed_txns;
 mod fan_out;
 mod faults;
 mod for_servers;
+mod held_bans;
 pub mod hooks;
 mod housekeeping;
 pub mod inbound;
@@ -147,6 +148,8 @@ pub struct Federation {
     left_out_turn: tokio::sync::Semaphore,
     gap_turns: tokio::sync::Semaphore,
     late_state: dashmap::DashMap<ruma::OwnedRoomId, left_out::LateStates>,
+    /// Of whom a ban is held that is not in the state of the room (see `held_bans`).
+    held_bans: held_bans::UsersWithHeldBan,
     /// The keys of servers that sent a request and are not known otherwise.
     visitors: visitors::Visitors,
     /// Servers that were asked for their keys on behalf of others.
@@ -221,6 +224,7 @@ impl Federation {
             left_out_turn: tokio::sync::Semaphore::new(1),
             gap_turns: tokio::sync::Semaphore::new(left_out::LOOKS_AT_GAPS),
             late_state: dashmap::DashMap::new(),
+            held_bans: held_bans::UsersWithHeldBan::new(),
             visitors: visitors::Visitors::default(),
             notary: notary::Notary::default(),
             asked_about: pending::AskedAbout::default(),

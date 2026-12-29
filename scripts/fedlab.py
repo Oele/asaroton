@@ -1045,10 +1045,11 @@ class RoomThere:
             if st == 200:
                 self.known[event_id] = r["pdus"][0]
 
-    def write(self, user, kind, content, prevs=None, *, by=None, auth=None, **more):
+    def write(self, user, kind, content, prevs=None, *, by=None, auth=None, key=None, **more):
         """An event of `user`, after `prevs` (the last one written, if not given). Returns its ID.
         `by` is the mock server of the user, if that is another one; `auth` the state that its
-        auth events come from, if that is not the one before it."""
+        auth events come from, if that is not the one before it; `key` the ID and the key that it
+        is signed with, if that is another one than the server tells of."""
         prevs = [self.last] if prevs is None else prevs
         # Where branches meet, what was written last holds.
         written = {event_id: n for n, event_id in enumerate(self.events)}
@@ -1064,7 +1065,8 @@ class RoomThere:
         # No two at the same moment: state resolution goes by it.
         self.written_at = max(self.written_at + 1, int(time.time() * 1000))
         by = by or self.peer
-        event_id, event = signed_event(by.name, by.key, "ed25519:k1", {
+        key_id, key = key or ("ed25519:k1", by.key)
+        event_id, event = signed_event(by.name, key, key_id, {
             "type": kind, "room_id": self.room_id, "sender": user, "content": content, "prev_events": prevs,
             "auth_events": [auth[k] for k in dict.fromkeys(needed) if k in auth],
             "depth": self.depth, "origin_server_ts": self.written_at, **more})
@@ -1079,10 +1081,12 @@ class RoomThere:
         """`user` joins or leaves, or does this to `target`."""
         return self.write(user, "m.room.member", {"membership": membership}, prevs, state_key=target or user, **more)
 
-    def push(self, *event_ids):
-        """Sends events; what the server under test says of each: {} when it took it."""
-        st, r = self.peer.fed(self.hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}", {
-            "origin": self.peer.name, "origin_server_ts": int(time.time() * 1000), "pdus": [self.events[i] for i in event_ids], "edus": []})
+    def push(self, *event_ids, by=None):
+        """Sends events, from the mock server `by` if that is another one; what the server under
+        test says of each: {} when it took it."""
+        by = by or self.peer
+        st, r = by.fed(self.hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}", {
+            "origin": by.name, "origin_server_ts": int(time.time() * 1000), "pdus": [self.events[i] for i in event_ids], "edus": []})
         assert st == 200, (st, r)
         found = [r["pdus"].get(i) for i in event_ids]
         return found[0] if len(found) == 1 else found
