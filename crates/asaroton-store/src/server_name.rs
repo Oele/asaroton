@@ -49,9 +49,10 @@ pub trait ServerNameStore: Send + Sync {
     /// `None` when there are no accounts.
     async fn server_of_accounts(&self, name: &ServerName) -> Result<Option<String>>;
 
-    /// Notes that what is in the database comes from an import, and from what `copy`.
+    /// Notes that what is in the database comes from an import, and of what `copy`, or that the
+    /// import is not finished.
     async fn note_import(&self, copy: &str) -> Result<()>;
-    /// The copy that was imported, if nothing but the import of it has written to the database.
+    /// What [`Self::note_import`] noted, if nothing but an import has written to the database.
     async fn only_imported(&self) -> Result<Option<String>>;
     /// A server begins to use the database. From now on it has more than what was imported.
     async fn put_to_use(&self) -> Result<()>;

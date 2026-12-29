@@ -1,40 +1,134 @@
-use asaroton_store::{PostgresStore, ServerNameStore as _};
+use asaroton_store::{NewUser, PostgresStore, ServerNameStore as _, UserStore as _};
 use sqlx::PgPool;
 
-use super::{begin_on, copy_of};
+use super::{ImportArgs, UNFINISHED, check_destination, check_sequences, copy_of};
+
+fn asked(force: bool, staging: bool) -> ImportArgs {
+    ImportArgs {
+        from: String::new(),
+        signing_key: None,
+        media_src: None,
+        force,
+        only_server_keys: false,
+        staging: staging.then(String::new),
+    }
+}
+
+/// Why the import of the copy "this" is refused; nothing when it is not.
+async fn refusal(store: &PostgresStore, args: &ImportArgs) -> String {
+    let name = <&ruma::ServerName>::try_from("example.org").unwrap();
+    let refused = check_destination(store, name, "this", args).await;
+    refused.err().map_or_else(String::new, |e| e.to_string())
+}
 
 #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
-async fn an_import_goes_over_nothing_but_an_import(pool: PgPool) -> anyhow::Result<()> {
+async fn an_import_goes_over_nothing_but_a_finished_one(pool: PgPool) -> anyhow::Result<()> {
     let store = PostgresStore::from_pool(pool);
-    let refusal_of = async |copy, force| {
-        let refused = begin_on(&store, 3, copy, force).await;
-        refused.err().map_or_else(String::new, |e| e.to_string())
-    };
-    let refusal = async |force| refusal_of("this", force).await;
-    // One of a server, or of before the mark.
-    for force in [false, true] {
-        let why = refusal(force).await;
-        assert!(why.contains("into a fresh database"), "{why}");
-        assert!(!why.contains("--force"), "{why}");
-    }
     // A server can have been started before the import, without any accounts.
     store.put_to_use().await?;
-    begin_on(&store, 0, "this", false).await?;
-    assert!(refusal(false).await.contains("--force"));
-    assert_eq!(refusal(true).await, "");
-    for force in [false, true] {
-        let why = refusal_of("a later one", force).await;
-        assert!(
-            why.contains("another copy") && why.contains("into a fresh database"),
-            "{why}"
-        );
-        assert!(!why.contains("--force"), "{why}");
-    }
-    assert_eq!(refusal(true).await, "");
+    assert_eq!(refusal(&store, &asked(false, false)).await, "");
+    // Nor did an import get far that wrote no accounts.
+    store.note_import(UNFINISHED).await?;
+    assert_eq!(refusal(&store, &asked(false, false)).await, "");
 
-    store.put_to_use().await?;
-    assert!(refusal(true).await.contains("into a fresh database"));
+    let user = NewUser {
+        user_id: "@alice:example.org".try_into()?,
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    };
+    store.create_user(user).await?;
+    for (noted, expected) in [
+        // One of a server, or of before the mark.
+        (None, "more than an import has written to it"),
+        (Some(UNFINISHED), "was cut short"),
+        (Some("a later one"), "another copy"),
+    ] {
+        store.put_to_use().await?;
+        if let Some(noted) = noted {
+            store.note_import(noted).await?;
+        }
+        for force in [false, true] {
+            let why = refusal(&store, &asked(force, false)).await;
+            assert!(
+                why.contains(expected) && why.contains("into a fresh database"),
+                "{why}"
+            );
+            assert!(!why.contains("--force"), "{why}");
+        }
+    }
+    store.note_import("this").await?;
+    let why = refusal(&store, &asked(false, false)).await;
+    assert!(why.contains("--force"), "{why}");
+    assert_eq!(refusal(&store, &asked(true, false)).await, "");
+    // There --force cannot be used.
+    let why = refusal(&store, &asked(false, true)).await;
+    assert!(why.contains("staging") && !why.contains("--force"), "{why}");
     Ok(())
+}
+
+/// The names of the tables, and how many migrations there were.
+async fn schema(pool: &PgPool) -> sqlx::Result<(Vec<String>, i64)> {
+    let tables = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables WHERE schemaname = 'public' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    let applied = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(pool)
+        .await?;
+    Ok((tables, applied))
+}
+
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn a_database_of_an_older_version_stays_that(pool: PgPool) -> anyhow::Result<()> {
+    // The last migration did not run yet, and nor did the one of the settings.
+    sqlx::raw_sql(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations);
+         INSERT INTO users (user_id, created_ts) VALUES ('@alice:elsewhere.example', 0);",
+    )
+    .execute(&pool)
+    .await?;
+    let store = PostgresStore::from_pool(pool.clone());
+    let before = schema(&pool).await?;
+    let why = refusal(&store, &asked(true, false)).await;
+    assert!(why.contains("elsewhere.example"), "{why}");
+    sqlx::query("DROP TABLE server_settings")
+        .execute(&pool)
+        .await?;
+    let why = refusal(&store, &asked(true, false)).await;
+    assert!(why.contains("into a fresh database"), "{why}");
+    let (tables, applied) = schema(&pool).await?;
+    assert_eq!(applied, before.1);
+    assert_eq!(tables.len() + 1, before.0.len());
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_empty_database_is_there_for_an_import(pool: PgPool) -> anyhow::Result<()> {
+    let store = PostgresStore::from_pool(pool.clone());
+    assert_eq!(refusal(&store, &asked(false, false)).await, "");
+    let tables: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(tables, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_sequences_have_to_be_there_to_read(pool: PgPool) -> anyhow::Result<()> {
+    sqlx::raw_sql("CREATE SEQUENCE device_inbox_sequence")
+        .execute(&pool)
+        .await?;
+    let why = check_sequences(&pool).await.unwrap_err();
+    assert!(why.to_string().contains("device_lists_sequence"), "{why}");
+    sqlx::raw_sql("CREATE SEQUENCE device_lists_sequence")
+        .execute(&pool)
+        .await?;
+    check_sequences(&pool).await
 }
 
 #[sqlx::test(migrations = false)]

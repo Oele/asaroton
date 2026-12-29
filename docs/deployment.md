@@ -208,14 +208,24 @@ client traffic, federation and outbound push traffic isolated during the rehears
    database owned by the Asaroton role and `data_dir` to a fresh writable directory.
    To keep the homeserver on SQLite or MySQL, set `database_url` to that database instead and
    create an empty PostgreSQL database besides, for use during the import only.
-   Leave the Asaroton service stopped. Give the import process read access to the
-   source tables, signing key and local media. If an import stops partway through,
-   retry with a fresh destination database and data directory. An import writes over the
-   accounts, keys and settings that are there, and takes away nothing that a later copy of
-   Synapse's database has no longer, such as a session that was signed out. So it refuses a
-   database that Asaroton has served, and one with an import from another copy, also with
-   `--force`: that goes over an import of the same copy again. For the final copy use a fresh
-   database, not that of a rehearsal.
+   Leave the Asaroton service stopped. Give the import process read access to the signing
+   key, to the local media and to the source database: to its tables, and to its sequences as
+   well, which have the numbers that Asaroton goes on after. For a role of its own:
+
+   ```sql
+   GRANT USAGE ON SCHEMA public TO synapse_reader;
+   GRANT SELECT ON ALL TABLES IN SCHEMA public TO synapse_reader;
+   GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO synapse_reader;
+   ```
+
+   If the role cannot read those numbers, the import says so before it writes anything. If an
+   import stops partway through, retry with a fresh destination database and data directory. An
+   import writes over the accounts, keys and settings that are there, and takes away nothing that a
+   later copy of Synapse's database has no longer, such as a session that was signed out. So it
+   refuses a database that Asaroton has served, one with an import that was cut short, and one with
+   an import from another copy, also with `--force`: that goes over a finished import of the same
+   copy again, for example with an option that was forgotten. A database that it refuses stays as it
+   is. For the final copy use a fresh database, not that of a rehearsal.
 3. **Import and compare.** In this example the two URLs refer to local databases.
    Substitute your connection settings and paths. The destination URL passed to the
    comparison script must refer to the database configured in `asaroton.toml`.

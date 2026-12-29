@@ -22,7 +22,7 @@ And what is easily forgotten:
     and after that in each of its forms (tracker #800);
   * what a ban hid in a room stays hidden;
   * into PostgreSQL it is done twice: over an import goes the same copy of Synapse's database again,
-    and not a later one;
+    and not a later one. A database that is refused keeps the schema of its version (tracker #801);
   * an account that waits for approval is locked, and an administrator can let it in;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
@@ -43,7 +43,10 @@ And what is easily forgotten:
   * of two signing keys the one signs with which Synapse signed, and the other is published as an
     earlier one (tracker #796);
   * the import says how much it left behind;
-  * the database of a Synapse that is too old is refused before anything is written (tracker #758).
+  * the database of a Synapse that is too old is refused before anything is written (tracker #758),
+    and so it is when the role that reads it may not read the sequences: the import says which right
+    it needs, and with that it goes on. All imports here are done with that role (tracker #801);
+  * nothing goes over an import that was cut short, also not with --force (tracker #801).
 
 At last an import into MySQL with an event that cannot be read: a number with a fraction in the
 state of a room of version 5. It is left out with the entries of the state that name it, the import
@@ -70,6 +73,7 @@ import urllib.request
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 from nacl.signing import SigningKey
 
@@ -176,6 +180,8 @@ class Synapse:
 
     def __init__(self, url, database, container):
         self.url, self.database, self.container = url, database, container
+        # With which the import reads it.
+        self.reader = database
 
     def up(self):
         try:
@@ -745,9 +751,10 @@ def verify(hs, left, key, where):
     say(left["other key"].items() <= earlier.items(), f"and its other one is published as an earlier one ({[*earlier]})")
 
 
-def run_import(source, data, kind, work, storages, name, services="", tried=None):
+def run_import(source, data, kind, work, storages, name, services="", tried=None, until=None):
     """What the import said, the database, and the one that compare-synapse.py can read. With `tried`,
-    a mock server, the new server was started before, on that database."""
+    a mock server, the new server was started before, on that database. The import is stopped when
+    `until` says so."""
     target = Storage(kind, work, f"asaroton_fedlab_{os.getpid()}_{name}")
     storages.append(target)
     if tried:
@@ -758,21 +765,34 @@ def run_import(source, data, kind, work, storages, name, services="", tried=None
     config = Path(work) / "import.toml"
     config.write_text(
         f'server_name = "{NAME}"\ndatabase_url = {json.dumps(target.url)}\ndata_dir = "{work}/data"\n{services}')
-    command = [fedlab.BINARY, "--config", str(config), "import-synapse", "--from", source.database,
+    command = [fedlab.BINARY, "--config", str(config), "import-synapse", "--from", source.reader,
                "--signing-key", str(data / "signing.key"), "--media-src", str(data / "media_store")]
     compared = target
     if kind != "postgres":
         compared = Storage("postgres", work, f"{target.name}_staging")
         storages.append(compared)
         command += ["--staging", compared.url]
-    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+    if until:
+        with (Path(work) / "import.log").open("w+") as log, subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as process:
+            reached = wait_for(lambda: until() or process.poll() is not None, 60, 0.1)
+            process.kill()
+            process.wait()
+            log.seek(0)
+            done = subprocess.CompletedProcess(command, process.returncode, log.read())
+        assert reached, done
+    else:
+        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
     return done, target, compared
 
 
-def again(source, data, work):
+def in_postgres(target, statement):
+    return subprocess.check_output(["psql", "-qXAt", "-v", "ON_ERROR_STOP=1", target.url, "-c", statement], text=True).strip()
+
+
+def again(source, data, work, target):
     """Over the import that has just been made."""
     def once_more(*options):
-        done = subprocess.run([fedlab.BINARY, "--config", str(Path(work) / "import.toml"), "import-synapse", "--from", source.database,
+        done = subprocess.run([fedlab.BINARY, "--config", str(Path(work) / "import.toml"), "import-synapse", "--from", source.reader,
                                "--signing-key", str(data / "signing.key"), "--media-src", str(data / "media_store"), *options],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
         return done.returncode, done.stdout
@@ -782,6 +802,15 @@ def again(source, data, work):
     status, said = once_more("--force")
     sql(source, "DELETE FROM access_tokens WHERE token = 'later'")
     check(status != 0 and "another copy of Synapse's database" in said, f"a later copy does not go over it ({said.strip()[-200:]!r})")
+    # As if the import was of the version before.
+    versions = lambda: in_postgres(target, "SELECT max(version) FROM _sqlx_migrations")
+    newest = versions()
+    in_postgres(target, f"CREATE TABLE newest AS SELECT * FROM _sqlx_migrations WHERE version = {newest}; "
+                        f"DELETE FROM _sqlx_migrations WHERE version = {newest}")
+    status, said = once_more()
+    before = versions()
+    in_postgres(target, "INSERT INTO _sqlx_migrations SELECT * FROM newest ON CONFLICT DO NOTHING; DROP TABLE newest")
+    check(status != 0 and "--force" in said and int(before) < int(newest), f"a database that is refused stays of its version ({before} of {newest}: {said.strip()[-200:]!r})")
     status, said = once_more("--force")
     check(status == 0, f"the same copy does ({'' if status == 0 else said[-3000:]})")
 
@@ -820,7 +849,7 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
         (SELECT max(stream_ordering) FROM events) FROM appservice_positions'''], text=True).split()
     check(rows == ["bridge|t"], f"{kind}: the application service goes on after the events that came along ({rows})")
     if kind == "postgres":
-        again(source, data, work)
+        again(source, data, work, target)
     # An email address signs in on a server that sends mail, and a registration token is good on one
     # that asks for it.
     mail = Path(work) / "mail"
@@ -853,6 +882,42 @@ def too_old(source, data, work, storages):
     tables = subprocess.check_output(["psql", "-qXAt", target.url, "-c", "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"], text=True)
     check(done.returncode != 0 and "Synapse 1.128 or newer" in done.stdout and tables == "0\n",
           f"the database of a Synapse that is too old is refused, and nothing is written ({done.stdout.strip()[-200:]!r}, {tables.strip()} tables)")
+
+
+def tables_only(source, data, work, storages):
+    """From here on the import reads with a role of its own."""
+    sql(source, "CREATE ROLE \"synapse-reader\" LOGIN PASSWORD 'reads'")
+    sql(source, "GRANT USAGE ON SCHEMA public TO \"synapse-reader\"; GRANT SELECT ON ALL TABLES IN SCHEMA public TO \"synapse-reader\"")
+    source.reader = source.database.replace("postgres:lab@", "synapse-reader:reads@")
+    done, target, _ = run_import(source, data, "postgres", work, storages, "tables_only")
+    tables = in_postgres(target, "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
+    grant = re.search(r"^GRANT .*;$", done.stdout, re.M)
+    check(done.returncode != 0 and grant and tables == "0",
+          f"a role that may read no more than the tables is refused, and nothing is written ({done.stdout.strip()[-300:]!r}, {tables} tables)")
+    # Without it nothing below can be imported.
+    sql(source, grant[0] if grant else 'GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO "synapse-reader"')
+    print("given:", grant and grant[0])
+
+
+def cut_short(source, data, work, storages):
+    """One is stopped while it reads the receipts, for which it has to wait here."""
+    holds = subprocess.Popen(["psql", "-qX", source.database], stdin=subprocess.PIPE, text=True)
+    holds.stdin.write("BEGIN; LOCK TABLE receipts_linearized;\n")
+    holds.stdin.flush()
+    locks = lambda granted: in_postgres(SimpleNamespace(url=source.database), f"""SELECT count(*) FROM pg_locks
+        WHERE relation = 'receipts_linearized'::regclass AND granted = {granted}""") != "0"
+    try:
+        assert wait_for(lambda: locks("true"), 10, 0.1), "the receipts are not locked"
+        done, target, _ = run_import(source, data, "postgres", work, storages, "cut_short", until=lambda: locks("false"))
+    finally:
+        holds.communicate("ROLLBACK;\n", timeout=10)
+    users = in_postgres(target, "SELECT count(*) FROM users")
+    assert done.returncode < 0 and int(users) > 0, (done, users)
+    for options in ([], ["--force"]):
+        done = subprocess.run([*done.args[:3], "import-synapse", "--from", source.reader, *options],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+        check(done.returncode != 0 and "was cut short: import into a fresh database" in done.stdout and "or use --force" not in done.stdout,
+              f"nothing goes over an import that was cut short, {options or 'without --force'} ({done.stdout.strip()[-200:]!r})")
 
 
 def unreadable(source, data, work, storages, left, resident):
@@ -917,6 +982,10 @@ def main():
             work = root / "too old"
             work.mkdir()
             too_old(source, data, str(work), storages)
+            for refused in (tables_only, cut_short):
+                work = root / refused.__name__
+                work.mkdir()
+                refused(source, data, str(work), storages)
             for kind in fedlab.BACKENDS:
                 work = root / kind
                 work.mkdir()

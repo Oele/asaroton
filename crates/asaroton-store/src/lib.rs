@@ -2031,7 +2031,8 @@ pub trait ThreepidStore: Send + Sync {
     /// address in whatever case.
     async fn add_user_threepid(&self, threepid: UserThreepid) -> Result<bool>;
     /// Bind the confirmed address and consume its proof together. A proof for an address
-    /// already on this account succeeds and leaves its original timestamps in place.
+    /// already on this account succeeds and leaves its original timestamps in place, unless
+    /// another account has that email address too, in another case.
     async fn bind_validated_threepid(
         &self,
         user: &UserId,

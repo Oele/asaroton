@@ -165,8 +165,14 @@ async fn connect_postgres(config: &Config, max_connections: u32) -> anyhow::Resu
 }
 
 pub async fn connect_postgres_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
-    let store = connect_postgres(config, config.database_max_connections).await?;
+    let store = open_postgres_store(config).await?;
     store.migrate().await.context("running migrations")?;
+    Ok(store)
+}
+
+/// As [`connect_postgres_store`], but the schema stays that of the version that made it.
+pub async fn open_postgres_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
+    let store = connect_postgres(config, config.database_max_connections).await?;
     store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
     Ok(Arc::new(store))
 }

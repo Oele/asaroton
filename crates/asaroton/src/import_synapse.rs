@@ -31,7 +31,7 @@ use asaroton_service::{
     directory::APPSERVICE_DIRECTORIES,
     rooms::{pipeline::redaction_rule, power::StatePdus},
 };
-use asaroton_store::{PostgresStore, RedactionRule};
+use asaroton_store::{PostgresStore, RedactionRule, ServerNameStore as _, Store as _};
 use futures::StreamExt;
 use ruma::{OwnedEventId, OwnedRoomId, RoomVersionId};
 use serde_json::{Value, json};
@@ -69,9 +69,10 @@ pub struct ImportArgs {
     /// Synapse's `media_store_path`; local uploads are hard-linked (or copied) into `data_dir`.
     #[arg(long)]
     pub media_src: Option<PathBuf>,
-    /// Import the same copy again into a database that holds nothing but an earlier import of it,
-    /// such as one that was cut short. A later copy needs a fresh database, and so does an import
-    /// after a server has run on this one.
+    /// Import the same copy again into a database that holds nothing but a finished import of it,
+    /// for example with an option that was forgotten. After an import that was cut short this needs
+    /// a fresh database and data directory. So does a later copy, and an import after a server has
+    /// run on this database.
     #[arg(long)]
     pub force: bool,
     /// Copy nothing but Synapse's cache of other servers' signing keys. This is safe on a
@@ -103,7 +104,7 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
             args.staging.is_none(),
             "--staging is for an import into SQLite or MySQL"
         );
-        return import(&config, &args).await;
+        return import(&config, &args, open_source(&config, &args).await?).await;
     }
     #[cfg(not(any(feature = "sqlite", feature = "mysql")))]
     anyhow::bail!("this build of Asaroton supports PostgreSQL only");
@@ -117,6 +118,7 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
             "an import into SQLite or MySQL goes by way of PostgreSQL: give the URL of an empty \
              PostgreSQL database with --staging",
         )?;
+        let source = open_source(&config, &args).await?;
         // Not after an import of hours.
         asaroton_store::convert::check_target(&config.database_url)
             .await
@@ -125,38 +127,69 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
             database_url: staging.clone(),
             ..config.clone()
         };
-        import(&on_the_way, &args).await?;
+        import(&on_the_way, &args, source).await?;
         crate::convert_database::convert_into(&staging, &config.database_url).await?;
         println!("the staging database is no longer needed");
         Ok(())
     }
 }
 
-async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
-    let src = PgPoolOptions::new()
+/// Synapse's database, and what the import needs to know before it writes anything: what it finds
+/// out later costs a fresh database.
+struct Source {
+    db: PgPool,
+    /// See [`copy_of`].
+    copy: String,
+    appservices: Vec<Registration>,
+}
+
+async fn open_source(config: &Config, args: &ImportArgs) -> anyhow::Result<Source> {
+    let db = PgPoolOptions::new()
         .max_connections(4)
         .connect(&args.from)
         .await
         .context("connecting to the Synapse database")?;
-    if !args.only_server_keys {
-        check_version(&src).await?;
-        check_source(&src, &config.server_name).await?;
+    let mut source = Source {
+        db,
+        copy: String::new(),
+        appservices: Vec::new(),
+    };
+    if args.only_server_keys {
+        return Ok(source);
     }
-    let store = crate::server::connect_postgres_store(config).await?;
+    check_version(&source.db).await?;
+    check_source(&source.db, &config.server_name).await?;
+    check_sequences(&source.db).await?;
+    source.copy = copy_of(&source.db).await?;
+    source.appservices = crate::server::load_appservices(config)?;
+    if let Some(path) = &args.signing_key {
+        signing_keys_in(path)?;
+    }
+    config.media.legacy_frozen_since_ms()?;
+    Ok(source)
+}
+
+async fn import(config: &Config, args: &ImportArgs, source: Source) -> anyhow::Result<()> {
+    let store = crate::server::open_postgres_store(config).await?;
+    check_destination(&store, &config.server_name, &source.copy, args).await?;
+    let media_dir = config.data_dir.join("media");
+    if args.media_src.is_some() {
+        std::fs::create_dir_all(&media_dir)
+            .with_context(|| format!("making {}", media_dir.display()))?;
+    }
+    store.migrate().await.context("running migrations")?;
     asaroton_store::claim_database(&*store, &config.server_name).await?;
+    let Source {
+        db: src,
+        copy,
+        appservices,
+    } = source;
     let dst = store.pool().clone();
-    let existing: i64 = sqlx::query("SELECT count(*) FROM users")
-        .fetch_one(&dst)
-        .await?
-        .get(0);
-    if !args.only_server_keys {
-        begin_on(&*store, existing, &copy_of(&src).await?, args.force).await?;
-    }
     let mut imp = Importer {
         src,
         dst,
         server_name: config.server_name.to_string(),
-        media_dir: config.data_dir.join("media"),
+        media_dir,
         now: asaroton_store::now_ts(),
         active_users: Vec::new(),
         rooms: Vec::new(),
@@ -168,8 +201,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
         println!("import finished");
         return Ok(());
     }
-    // First of all, so that a registration that cannot be read does not end a long import.
-    let appservices = crate::server::load_appservices(config)?;
+    store.note_import(UNFINISHED).await?;
     imp.select().await?;
     imp.look_for_media_again().await?;
     imp.users().await?;
@@ -205,6 +237,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.sequences().await?;
     imp.left_behind(&config.oauth.oidc_providers, skipped, entries)
         .await?;
+    store.note_import(&copy).await?;
     println!("import finished");
     imp.src.close().await;
     imp.dst.close().await;
@@ -247,9 +280,44 @@ async fn check_source(src: &PgPool, name: &ruma::ServerName) -> anyhow::Result<(
     Ok(())
 }
 
+/// Where Synapse has the last number of the messages between devices, and of the changes to lists of
+/// devices.
+const TO_DEVICE: &str = "device_inbox_sequence";
+const DEVICE_LISTS: &str = "device_lists_sequence";
+
+/// That the numbers with which this server goes on can be read. The right to read the tables does
+/// not include that.
+async fn check_sequences(src: &PgPool) -> anyhow::Result<()> {
+    let (role, schema): (String, String) = sqlx::query_as(
+        "SELECT quote_ident(current_user), quote_ident(COALESCE(current_schema(), 'public'))",
+    )
+    .fetch_one(src)
+    .await?;
+    for sequence in [TO_DEVICE, DEVICE_LISTS] {
+        match last_number(src, sequence).await {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501") => {
+                anyhow::bail!(
+                    "the role {role} may not read the sequence {sequence} of the Synapse database, \
+                     which has the number to go on after. Give it that right, and import then:\n\
+                     GRANT SELECT ON ALL SEQUENCES IN SCHEMA {schema} TO {role};\n\
+                     Nothing was written"
+                );
+            }
+            read => read.with_context(|| format!("reading {sequence} of the Synapse database"))?,
+        };
+    }
+    Ok(())
+}
+
+async fn last_number(src: &PgPool, sequence: &'static str) -> sqlx::Result<i64> {
+    let read = format!("SELECT last_value FROM {sequence}");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(read))
+        .fetch_one(src)
+        .await
+}
+
 /// What tells a copy of Synapse's database from a later one. It is the same for one that was
-/// dumped and restored. A role that may read no more than the tables gets no values of sequences:
-/// for that there are the tokens and the events.
+/// dumped and restored.
 async fn copy_of(src: &PgPool) -> anyhow::Result<String> {
     Ok(sqlx::query_scalar(
         "SELECT concat_ws(' ', (SELECT 'access_tokens=' || count(*) FROM access_tokens),
@@ -262,34 +330,104 @@ async fn copy_of(src: &PgPool) -> anyhow::Result<String> {
     .await?)
 }
 
+/// What [`asaroton_store::ServerNameStore::note_import`] is told while an import goes on. How far
+/// it came is not known afterwards.
+const UNFINISHED: &str = "unfinished";
+
+/// That the database is there for an import. This only looks: a server of an older version that
+/// uses the database could not start on it again once its schema is that of this one.
+async fn check_destination(
+    store: &PostgresStore,
+    name: &ruma::ServerName,
+    copy: &str,
+    args: &ImportArgs,
+) -> anyhow::Result<()> {
+    let has = async |table: &str| -> sqlx::Result<bool> {
+        sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(store.pool())
+            .await
+    };
+    if !has("users").await? {
+        return Ok(());
+    }
+    // Of a version from before there were settings nothing is noted.
+    let notes = has("server_settings").await?;
+    if notes {
+        asaroton_store::check_owner(store, name).await?;
+    }
+    if args.only_server_keys {
+        return Ok(());
+    }
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(store.pool())
+        .await?;
+    if users == 0 {
+        return Ok(());
+    }
+    let imported = if notes {
+        store.only_imported().await?
+    } else {
+        None
+    };
+    may_go_over(users, imported.as_deref(), copy, args)
+}
+
 /// That the import puts nothing back that a server here has changed since: it writes over the
 /// accounts, keys and settings that are there, whoever made them. Nor does it take away what a
-/// later copy of Synapse's database has no longer, such as a session that was signed out.
-async fn begin_on(
-    store: &dyn asaroton_store::Store,
+/// later copy of Synapse's database has no longer, such as a session that was signed out. And of an
+/// import that was cut short it would leave out some of the rest.
+fn may_go_over(
     users: i64,
+    imported: Option<&str>,
     copy: &str,
-    force: bool,
+    args: &ImportArgs,
 ) -> anyhow::Result<()> {
-    if users > 0 {
-        let imported = store.only_imported().await?.with_context(|| {
-            format!(
-                "the Asaroton database already holds {users} users, and more than an import has \
-                 written to it: import into a fresh database"
-            )
-        })?;
-        anyhow::ensure!(
-            imported == copy,
-            "the Asaroton database holds an import from another copy of Synapse's database: \
-             import into a fresh database"
-        );
-        anyhow::ensure!(
-            force,
-            "the Asaroton database already holds {users} users of an earlier import: import into \
-             a fresh database, or use --force to go over this one again"
-        );
+    anyhow::ensure!(
+        args.staging.is_none(),
+        "the staging database already holds {users} users: give an empty one with --staging"
+    );
+    let imported = imported.with_context(|| {
+        format!(
+            "the Asaroton database already holds {users} users, and more than an import has \
+             written to it: import into a fresh database"
+        )
+    })?;
+    anyhow::ensure!(
+        imported != UNFINISHED,
+        "the Asaroton database holds an import that was cut short: import into a fresh database, \
+         with a fresh data directory"
+    );
+    anyhow::ensure!(
+        imported == copy,
+        "the Asaroton database holds an import from another copy of Synapse's database: import \
+         into a fresh database"
+    );
+    anyhow::ensure!(
+        args.force,
+        "the Asaroton database already holds {users} users of an earlier import: import into a \
+         fresh database, or use --force to go over this one again"
+    );
+    Ok(())
+}
+
+/// The keys in Synapse's file, each with its ID, in their order. It writes the seed as unpadded
+/// base64, as Asaroton does.
+fn signing_keys_in(path: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        if let ["ed25519", version, seed] = line.split_whitespace().collect::<Vec<_>>()[..] {
+            keys.push((format!("ed25519:{version}"), seed.to_owned()));
+        }
     }
-    Ok(store.note_import(copy).await?)
+    anyhow::ensure!(
+        !keys.is_empty(),
+        "no ed25519 key found in {}",
+        path.display()
+    );
+    Ok(keys)
 }
 
 /// What a signed key document of `server` says about `key_id`: the public key (unpadded
@@ -656,8 +794,7 @@ impl Importer {
 
         // Pending to-device messages (room keys for devices that were offline). A client says up to
         // which number it had them on Synapse, so that these come after all of Synapse's.
-        self.go_on_after("to_device_seq", "device_inbox_sequence")
-            .await?;
+        self.go_on_after("to_device_seq", TO_DEVICE).await?;
         let rows = sqlx::query("SELECT user_id, device_id, message_json FROM device_inbox WHERE user_id = ANY($1) ORDER BY stream_id")
             .bind(&self.active_users).fetch_all(&self.src).await?;
         // Those of an earlier import have other numbers.
@@ -683,8 +820,7 @@ impl Importer {
 
         // The device-list stream: one entry per active user at Synapse's position, and the
         // sequence continues from there so remote servers keep accepting updates.
-        self.go_on_after("device_lists_seq", "device_lists_sequence")
-            .await?;
+        self.go_on_after("device_lists_seq", DEVICE_LISTS).await?;
         let rows = sqlx::query("SELECT user_id, max(stream_id) AS stream_id FROM device_lists_stream WHERE user_id = ANY($1) GROUP BY user_id")
             .bind(&self.active_users).fetch_all(&self.src).await?;
         for r in &rows {
@@ -1741,29 +1877,18 @@ impl Importer {
     }
 
     async fn signing_key(&self, path: &Path) -> anyhow::Result<()> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut ids = Vec::new();
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() != 3 || parts[0] != "ed25519" {
-                continue;
-            }
-            // Synapse writes the seed as unpadded base64, as Asaroton does.
-            let key_id = format!("ed25519:{}", parts[1]);
+        let keys = signing_keys_in(path)?;
+        for (key_id, seed) in &keys {
             // Since when Synapse has it the file does not say: an event of any time can be from it.
             sqlx::query("INSERT INTO server_signing_keys (key_id, seed_b64, created_ts) VALUES ($1, $2, 0) ON CONFLICT (key_id) DO UPDATE SET seed_b64 = EXCLUDED.seed_b64")
-                .bind(&key_id).bind(parts[2]).execute(&self.dst).await?;
-            ids.push(key_id);
+                .bind(key_id).bind(seed).execute(&self.dst).await?;
         }
-        let Some(signs) = ids.first() else {
-            anyhow::bail!("no ed25519 key found in {}", path.display());
-        };
+        let signs = &keys[0].0;
         // Synapse signs with the first one. The others are earlier ones, and so is the one that a
         // server made which was started before the import.
         sqlx::query("UPDATE server_signing_keys SET expired_ts = CASE WHEN key_id <> $1 THEN COALESCE(expired_ts, $2) END")
             .bind(signs).bind(self.now).execute(&self.dst).await?;
-        println!("signing keys: {}, of which {signs} signs", ids.len());
+        println!("signing keys: {}, of which {signs} signs", keys.len());
         Ok(())
     }
 
@@ -1785,12 +1910,8 @@ impl Importer {
     }
 
     /// The numbers of `ours` begin after the last one that Synapse gave out from `theirs`.
-    async fn go_on_after(&self, ours: &str, theirs: &str) -> anyhow::Result<()> {
-        let last: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT last_value FROM {theirs}"
-        )))
-        .fetch_one(&self.src)
-        .await?;
+    async fn go_on_after(&self, ours: &str, theirs: &'static str) -> anyhow::Result<()> {
+        let last = last_number(&self.src, theirs).await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT setval('{ours}', GREATEST(last_value, $1)) FROM {ours}"
         )))
