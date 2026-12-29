@@ -250,7 +250,9 @@ pub async fn changes(
     req: Ruma<get_key_changes::v3::Request>,
 ) -> Result<get_key_changes::v3::Response> {
     let sender = req.sender()?;
-    let from = SyncToken::parse(&req.body.from)
+    let from = services
+        .resolve_since_token(&req.body.from)
+        .await?
         .ok_or_else(|| Error::invalid_param("Invalid from token."))?;
     let to =
         SyncToken::parse(&req.body.to).ok_or_else(|| Error::invalid_param("Invalid to token."))?;

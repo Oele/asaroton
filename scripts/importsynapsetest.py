@@ -26,6 +26,7 @@ And what is easily forgotten:
   * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
   * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
     of it comes along (tracker #644);
+  * who goes on from a sync on Synapse looks at everybody's devices again, once (tracker #752);
   * a room of a version that this server does not know is left out, and named (tracker #756);
   * the import says how much it left behind;
   * the database of a Synapse that is too old is refused before anything is written (tracker #758).
@@ -496,6 +497,26 @@ def waiting(server, there, left):
     return stopped
 
 
+def places(server, left):
+    """Where the clients are when Synapse stops."""
+    left["since"] = request(server, "GET", "/sync?timeout=0", left["a"])["next_batch"]
+    request(server, "POST", "/login", None, {"type": "m.login.password", "password": "pwpwpwpw",
+            "identifier": {"type": "m.id.user", "user": "bob"}, "initial_device_display_name": "New"})
+
+
+def verify_places(hs, left, say):
+    a, since = left["a"], left["since"]
+    changed, after = [], since
+    for _ in range(2):
+        seen = request(hs, "GET", f"/sync?timeout=0&since={q(after)}", a)
+        changed.append(seen.get("device_lists", {}).get("changed", []))
+        after = seen["next_batch"]
+    say(left["bob"] in changed[0] and left["alice"] in changed[0] and changed[1] == [],
+        f"who goes on from a sync on Synapse looks at the devices of everybody again, once ({changed})")
+    status, answer = hs.req("GET", f"/_matrix/client/v3/keys/changes?from={q(since)}&to={q(after)}", None, a)
+    say(status == 200 and sorted(answer["changed"]) == sorted(changed[0]), f"and is told so when asking for the changes ({status} {answer})")
+
+
 def verify_waiting(hs, left, there, since, say):
     def reached():
         edus = [edu for r in there.requests(since) for edu in r["body"].get("edus", []) if edu["edu_type"] == "m.direct_to_device"]
@@ -730,6 +751,7 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
         hs.start(registration="enabled = true\nrequire_token = true")
         say = lambda ok, what: check(ok, f"{kind}: {what}")
         verify_waiting(hs, left, resident.peer, since, say)
+        verify_places(hs, left, say)
         verify_outside(hs, left, resident, say)
         verify_accounts(hs, left, say)
         verify_nuls(hs, left, say)
@@ -804,6 +826,7 @@ def main():
             bans(source, left)
             accounts(source, there, left)
             stopped = waiting(source, there, left)
+            places(source, left)
             docker("stop", source.container)
             stopped()
             work = root / "too old"

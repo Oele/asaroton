@@ -79,12 +79,16 @@ impl SyncToken {
     }
 }
 
+/// The position in the device lists of who has to look at those of everybody again.
+const EVERY_DEVICE_LIST: i64 = -1;
+
 impl SyncToken {
     /// A token issued by Synapse (`s<events>_<presence>_<typing>_<receipt>_<account_data>_...`,
-    /// ten parts) mapped onto ours after a migration. The event position is shared because the
-    /// stream orderings were imported unchanged; the other streams start over so pending
-    /// to-device messages, account data and receipts are delivered, while device lists and
-    /// typing continue from now.
+    /// ten parts or more) mapped onto ours after a migration. The event position is shared
+    /// because the stream orderings were imported unchanged; the other streams start over so
+    /// pending to-device messages, account data and receipts are delivered, while typing
+    /// continues from now. Whose devices changed on Synapse since then is not known here, so
+    /// that everybody's lists count as changed, once.
     #[must_use]
     pub fn from_synapse(s: &str, now: &SyncToken) -> Option<Self> {
         let rest = s.strip_prefix('s')?;
@@ -99,7 +103,7 @@ impl SyncToken {
             receipts: 0,
             typing: now.typing,
             to_device: 0,
-            device_lists: now.device_lists,
+            device_lists: EVERY_DEVICE_LIST,
             presence: 0,
             thread_subscriptions: 0,
             profile: now.profile,
@@ -1951,10 +1955,16 @@ impl Services {
         all_my_rooms: &[OwnedRoomId],
         changed_in_my_rooms: &[Membership],
     ) -> Result<(Vec<OwnedUserId>, Vec<OwnedUserId>)> {
-        let (listed, _) = self
-            .device_list_changes_for(user, s.device_lists, now.device_lists)
-            .await?;
-        let mut changed = OnceEach::from(listed);
+        let mut changed = if s.device_lists == EVERY_DEVICE_LIST {
+            let mut everybody = OnceEach::from(self.store.users_sharing_rooms_with(user).await?);
+            everybody.add(user);
+            everybody
+        } else {
+            let (listed, _) = self
+                .device_list_changes_for(user, s.device_lists, now.device_lists)
+                .await?;
+            OnceEach::from(listed)
+        };
         // Who may share no room with us any more: they left a room we are in, or we left theirs.
         let mut parted = OnceEach::default();
         // Users who joined or left rooms we are in during the window.
@@ -2149,11 +2159,12 @@ mod token_tests {
         let now = SyncToken::parse("s10_2_3_4_5_6_7_8_9").unwrap_or_else(|| panic!("new token"));
         assert_eq!(now.profile, 9);
         assert_eq!(now.to_string(), "s10_2_3_4_5_6_7_8_9");
-        // Synapse's tokens have ten parts and are not ours to read position by position.
+        // Synapse's tokens have ten parts or more and are not ours to read position by position.
         assert!(SyncToken::parse("s10_2_3_4_5_6_7_8_9_10").is_none());
         let mapped = SyncToken::from_synapse("s10_2_3_4_5_6_7_8_9_10", &now)
             .unwrap_or_else(|| panic!("synapse token"));
         assert_eq!((mapped.events, mapped.profile), (10, 9));
+        assert_eq!(mapped.device_lists, super::EVERY_DEVICE_LIST);
         assert!(SyncToken::from_synapse("s10_2_3_4_5_6_7_8_9", &now).is_none());
     }
 }
