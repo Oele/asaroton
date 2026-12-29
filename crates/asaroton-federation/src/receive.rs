@@ -46,14 +46,16 @@ use serde_json::Value;
 
 use crate::{
     Error, Federation, Result,
-    around::{Before, Places, changes, state_map},
+    around::{Before, Place, Places, Settled, changes, differing, state_map},
     failed_txns::{self, Part},
     for_servers::BATCH,
     join::auth_events_first,
     keys::{KeySource, named_keys, signed_at},
     meetings::Met,
     missing::{Allowance, Prepared, StatesAfter},
+    parted::Taken,
     policy::AskedAhead,
+    state_res::Shared,
     tips::{MAX_TIPS, States},
 };
 
@@ -111,24 +113,73 @@ const ASKED_OF_THE_ROOM: [StateEventType; 4] = [
     StateEventType::RoomGuestAccess,
 ];
 
+/// In how many places the current state can differ from that of the group it is compared with.
+const MAX_BUT: usize = 50;
+
 /// What becomes of a room with an event that is accepted.
-struct NextState {
-    delta: CurrentStateDelta,
-    tips: Vec<OwnedEventId>,
-    settles: Option<Settles>,
+pub(crate) struct NextState {
+    pub delta: CurrentStateDelta,
+    pub tips: Vec<OwnedEventId>,
+    pub settles: Option<Settles>,
 }
 
 /// The current state becomes that of a group.
-#[derive(Clone, Copy)]
-struct Settles {
+pub(crate) struct Settles {
     /// `None`: the group that the event itself gets.
     group: Option<StateGroupId>,
+    /// But for these places.
+    but: Vec<Place>,
     /// A position that was handed out before the current state was read.
     as_of: i64,
 }
 
+impl Settles {
+    /// For when it becomes `state`, which came of `states`: the one that it is nearest to.
+    pub(crate) fn near(
+        states: &States,
+        state: &StateMap<OwnedEventId>,
+        as_of: i64,
+    ) -> Option<Self> {
+        let but = |map: &StateMap<OwnedEventId>| {
+            let new = state
+                .iter()
+                .filter(|(place, id)| map.get(place) != Some(id));
+            let gone = map.keys().filter(|place| !state.contains_key(place));
+            let but = new.map(|(place, _)| place).chain(gone).take(MAX_BUT + 1);
+            let but: Vec<Place> = but.cloned().collect();
+            (but.len() <= MAX_BUT).then_some(but)
+        };
+        let near = states.groups.iter().zip(&states.maps);
+        let near = near.filter_map(|(group, map)| Some((*group, but(map)?)));
+        let (group, but) = near.min_by_key(|(_, but)| but.len())?;
+        Some(Self { group, but, as_of })
+    }
+}
+
+/// The tips that a room keeps, where these states of theirs come together as `state` (see
+/// [`States::spare`]).
+pub(crate) fn without_spare(
+    tips: &[OwnedEventId],
+    others: &[StoredEvent],
+    states: &States,
+    state: &StateMap<OwnedEventId>,
+    own_group: Option<StateGroupId>,
+) -> Vec<OwnedEventId> {
+    let mut tips = tips.to_vec();
+    if tips.len() > MAX_TIPS {
+        let mut old: Vec<&StoredEvent> = others.iter().collect();
+        old.sort_by_key(|other| other.stream_ordering);
+        let old: Vec<_> = (old.iter())
+            .map(|other| (other.event_id(), other.state_group))
+            .collect();
+        let spare = states.spare(state, &old, own_group);
+        tips.retain(|tip| !spare.contains(tip));
+    }
+    tips
+}
+
 /// The events that a resolution looked at, and when that began (see [`crate::meetings`]).
-type LookedAt = (HashSet<OwnedEventId>, u64);
+pub(crate) type LookedAt = (HashSet<OwnedEventId>, u64);
 
 /// A state of its own, that builds on no other group.
 fn all_new(state: &StateMap<OwnedEventId>) -> EventState {
@@ -2158,6 +2209,29 @@ impl Federation {
         afters: Vec<After>,
         rules: &RoomVersionRules,
     ) -> Result<(Before, Option<Met>)> {
+        let groups: Option<Vec<StateGroupId>> = (afters.iter())
+            .map(|after| match after {
+                After::Group(group) => Some(*group),
+                After::Outlier(..) | After::Told(_) => None,
+            })
+            .collect();
+        if let Some(mut groups) = groups {
+            // Each once. In rooms of version 1 the last one counts.
+            let mut seen = HashSet::new();
+            groups.reverse();
+            groups.retain(|group| seen.insert(*group));
+            groups.reverse();
+            if let Some(parted) = self.parted(room_id, &groups).await? {
+                let resolved = self.resolve_parted(room_id, rules, &parted, &[]).await?;
+                let (state, looked_at) = resolved;
+                let met = self.met(&parted.states, looked_at);
+                if let Some(group) = parted.states.group_of(&state) {
+                    return Ok((Before::Group(group), met));
+                }
+                let state = parted.whole(&state).await?;
+                return self.before_whole(room_id, state, met).await;
+            }
+        }
         let mut groups: HashSet<StateGroupId> = HashSet::new();
         let mut branches = 0;
         for after in &afters {
@@ -2193,8 +2267,18 @@ impl Federation {
         if let Some(group) = states.group_of(&resolved) {
             return Ok((Before::Group(group), met));
         }
-        let entries = resolved.len();
-        let state = self.events_of_room(room_id, resolved).await?;
+        self.before_whole(room_id, resolved, met).await
+    }
+
+    /// The state before an event that is that of no group.
+    async fn before_whole(
+        &self,
+        room_id: &RoomId,
+        state: StateMap<OwnedEventId>,
+        met: Option<Met>,
+    ) -> Result<(Before, Option<Met>)> {
+        let entries = state.len();
+        let state = self.events_of_room(room_id, state).await?;
         // One that is not here may come in.
         let met = met.filter(|_| state.len() == entries);
         Ok((Before::Whole(state), met))
@@ -2215,7 +2299,7 @@ impl Federation {
     }
 
     /// The state of the room where these come together.
-    async fn resolve_all(
+    pub(crate) async fn resolve_all(
         &self,
         room_id: &RoomId,
         rules: &RoomVersionRules,
@@ -2226,7 +2310,9 @@ impl Federation {
             [] => Ok(StateMap::new()),
             [only] => Ok(only.clone()),
             maps => {
-                let resolved = self.resolve_states(room_id, rules, maps, pinned).await?;
+                let resolved = self
+                    .resolve_states(room_id, rules, maps, None, pinned)
+                    .await?;
                 Ok(resolved.0)
             }
         }
@@ -2240,17 +2326,21 @@ impl Federation {
         rules: &RoomVersionRules,
         states: &States,
     ) -> Result<(StateMap<OwnedEventId>, Option<Met>)> {
-        let groups: Option<Vec<StateGroupId>> = states.groups.iter().copied().collect();
-        if let (Some(groups), [_, _, ..]) = (groups, states.maps.as_slice()) {
+        if states.maps.len() > 1 && states.groups.iter().all(Option::is_some) {
             let resolved = self
-                .resolve_states(room_id, rules, &states.maps, &[])
+                .resolve_states(room_id, rules, &states.maps, None, &[])
                 .await?;
             let (state, looked_at) = resolved;
-            let meetings = &self.event_cache.meetings;
-            let met = looked_at.and_then(|(ids, as_of)| meetings.met(groups, &ids, as_of));
-            return Ok((state, met));
+            return Ok((state, self.met(states, looked_at)));
         }
         Ok((self.resolve_all(room_id, rules, states, &[]).await?, None))
+    }
+
+    /// What the answer rests on where these states come together: `None` if it cannot be remembered.
+    pub(crate) fn met(&self, states: &States, looked_at: Option<LookedAt>) -> Option<Met> {
+        let groups: Option<Vec<StateGroupId>> = states.groups.iter().copied().collect();
+        let (ids, as_of) = looked_at?;
+        self.event_cache.meetings.met(groups?, &ids, as_of)
     }
 
     /// The state where branches with the states of these groups come together, if that was worked
@@ -2292,7 +2382,12 @@ impl Federation {
     }
 
     /// A group was made of the state before an event, which was worked out from its branches.
-    fn remember_meeting(&self, room_id: &RoomId, met: Option<&Met>, group: StateGroupId) {
+    pub(crate) fn remember_meeting(
+        &self,
+        room_id: &RoomId,
+        met: Option<&Met>,
+        group: StateGroupId,
+    ) {
         if let Some(met) = met {
             let meetings = &self.event_cache.meetings;
             meetings.remember(room_id, met.clone(), group);
@@ -2749,12 +2844,14 @@ impl Federation {
     /// State resolution over several state maps of one room. With the events that it looked at, and
     /// when that began, if it follows from them and the maps alone and found them all.
     /// `pinned`: events of the maps that are not stored yet (the event being processed); they
-    /// are found whatever the event cache holds by then (tracker #127).
-    async fn resolve_states(
+    /// are found whatever the event cache holds by then (tracker #127). With `shared` the maps have
+    /// no more than the places in which they differ, and so has what comes out (see `state_res`).
+    pub(crate) async fn resolve_states(
         &self,
         room_id: &RoomId,
         rules: &RoomVersionRules,
         maps: &[StateMap<OwnedEventId>],
+        shared: Option<&dyn Shared>,
         pinned: &[Pdu],
     ) -> Result<(StateMap<OwnedEventId>, Option<LookedAt>)> {
         if state::needs_state_res_v1(rules) {
@@ -2781,6 +2878,7 @@ impl Federation {
             room_id,
             rules,
             maps,
+            shared,
             &crate::state_res::Pinned {
                 pinned,
                 cache: &crate::state_res::Loaded::before(self.event_cache.reading()),
@@ -2803,7 +2901,7 @@ impl Federation {
             );
         } else {
             tracing::debug!(
-                %room_id, states = maps.len(), unconflicted = c.unconflicted,
+                %room_id, states = maps.len(), whole = shared.is_none(), unconflicted = c.unconflicted,
                 conflicted = c.conflicted, below_conflicted = c.below_conflicted, open = c.open,
                 walked_for = c.walked_for, walk_visited = c.walk_visited,
                 walk_scanned = c.walk_scanned, walk_read = c.walk_read,
@@ -3005,7 +3103,7 @@ impl Federation {
             Before::Group(group) if own.is_none() => Some(*group),
             _ => None,
         };
-        let mut others = if new_ext.len() == 1 {
+        let mut others: Vec<StoredEvent> = if new_ext.len() == 1 {
             Vec::new()
         } else {
             store.get_events(&new_ext).await?
@@ -3041,8 +3139,28 @@ impl Federation {
             return Ok(Some(NextState {
                 delta,
                 tips: new_ext,
-                settles: Some(Settles { group: met, as_of }),
+                settles: Some(Settles {
+                    group: met,
+                    but: Vec::new(),
+                    as_of,
+                }),
             }));
+        }
+        let event = Taken {
+            pdu,
+            own: own.as_ref(),
+            tips: &new_ext,
+            others: &others,
+            as_of,
+        };
+        let mut quick = None;
+        if !one_state {
+            quick = self
+                .next_by_differences(room_id, rules, before, event)
+                .await?;
+            if !cfg!(debug_assertions) && quick.is_some() {
+                return Ok(quick);
+            }
         }
 
         // State after this event along its own branch.
@@ -3053,11 +3171,16 @@ impl Federation {
         let place = (self.services).state_place_for_branches(room_id, branches.len());
         let place = place.await?;
         let mut after = self.whole_state(&place, room_id, before).await?;
-        if let Some((place, id)) = own {
-            after.insert(place, id);
+        if let Some((place, id)) = &own {
+            after.insert(place.clone(), id.clone());
         }
-        let (new_state, settles) = if one_state {
-            (after, Some(Settles { group: met, as_of }))
+        let (new_state, tips, settles) = if one_state {
+            let settles = Settles {
+                group: met,
+                but: Vec::new(),
+                as_of,
+            };
+            (after, new_ext.clone(), Some(settles))
         } else {
             // Resolve across all extremities' states. The one after this event goes last: in rooms
             // of version 1 that is the one that counts.
@@ -3070,7 +3193,7 @@ impl Federation {
                 self.add_state(&place, &mut states, group).await?;
             }
             if !own_group.is_some_and(|group| states.has(group)) {
-                states.push(own_group, after.clone());
+                states.push(own_group, after);
             }
             // The event itself is not stored yet. A message is in none of the states.
             let (resolved, met) = if own_group.is_some() {
@@ -3082,29 +3205,36 @@ impl Federation {
                     None,
                 )
             };
-            if new_ext.len() > MAX_TIPS {
-                others.sort_by_key(|other| other.stream_ordering);
-                let old: Vec<_> = (others.iter())
-                    .map(|other| (other.event_id(), other.state_group))
-                    .collect();
-                let spare = states.spare(&resolved, &old, own_group);
-                new_ext.retain(|tip| !spare.contains(tip));
-            }
-            let group = states.group_of(&resolved);
-            if let Some(group) = group {
+            let tips = without_spare(&new_ext, &others, &states, &resolved, own_group);
+            if let Some(group) = states.group_of(&resolved) {
                 self.remember_meeting(room_id, met.as_ref(), group);
             }
-            let settles =
-                (group.is_some() || resolved == after).then_some(Settles { group, as_of });
-            (resolved, settles)
+            let settles = Settles::near(&states, &resolved, as_of);
+            (resolved, tips, settles)
         };
 
         let now = state_map(store.current_state(room_id).await?);
-        Ok(Some(NextState {
+        let next = NextState {
             delta: changes(&now, &new_state),
-            tips: new_ext,
+            tips,
             settles,
-        }))
+        };
+        // What is read below takes a place itself.
+        drop(place);
+        // Only a build with debug assertions gets here with both.
+        let same = |quick: &NextState| {
+            differing(&quick.delta, &next.delta).is_empty() && quick.tips == next.tips
+        };
+        if quick.is_some_and(|quick| !same(&quick)) {
+            // Something may have been written between the two.
+            let quick = self
+                .next_by_differences(room_id, rules, before, event)
+                .await?;
+            if quick.is_some_and(|quick| !same(&quick)) {
+                self.differences_were_wrong(room_id, &[]);
+            }
+        }
+        Ok(Some(next))
     }
 
     /// Remembers which states are known now that an event is stored, which has the state `own`, so
@@ -3118,8 +3248,9 @@ impl Federation {
     ) {
         let known = &self.known_states;
         known.stored(room_id, before, own);
-        if let Some(Settles { group, as_of }) = settles {
-            known.settle(room_id, group.unwrap_or(own), as_of);
+        if let Some(Settles { group, but, as_of }) = settles {
+            let group = group.unwrap_or(own);
+            known.settle(room_id, Settled { group, as_of, but });
         }
     }
 
@@ -3362,6 +3493,8 @@ mod beyond_gap_tests;
 mod known_state_tests;
 #[cfg(test)]
 mod meeting_tests;
+#[cfg(test)]
+mod parted_tests;
 #[cfg(test)]
 mod state_place_tests;
 #[cfg(test)]

@@ -5,7 +5,13 @@
 //! (which the cache knows) alike. And tests of the conflicted state subgraph against its
 //! definition.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use asaroton_core::{Pdu, SigningKey, auth, builder::PduBuilder, room_version, state};
 use asaroton_store::{AuthCiter, EventState, PersistEvent, PostgresStore, RoomInfo, RoomStore};
@@ -23,9 +29,10 @@ use ruma::{
 use serde_json::{Value, json};
 
 use super::{
-    AuthGraph, Link, Loaded, Pinned, WalkLimits, auth_chains, conflicted_state_subgraph, resolve,
+    AuthGraph, Link, Loaded, Pinned, Shared, WalkLimits, auth_chains, conflicted_state_subgraph,
+    resolve,
 };
-use crate::event_cache::EventCache;
+use crate::{around::Place, event_cache::EventCache};
 
 // ---------------------------------------------------------------- an auth graph in memory
 
@@ -758,6 +765,40 @@ impl Case {
         (set.into_values().flatten().collect(), subgraph)
     }
 
+    /// The maps without most of the places in which they have the same, and what has the rest.
+    fn by_differences(&self, seed: u64) -> (Vec<StateMap<OwnedEventId>>, Rest<'_>) {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0xd1ff);
+        let mut state = StateMap::new();
+        let mut left_out: HashSet<&Place> = HashSet::new();
+        let places: BTreeSet<&Place> = self.maps.iter().flat_map(|m| m.keys()).collect();
+        for place in places {
+            let first = self.maps[0].get(place);
+            let stored = |id| !self.unstored.iter().any(|p| p.event_id() == id);
+            if let Some(id) = first
+                && self.maps.iter().all(|m| m.get(place) == first)
+                && stored(id)
+                && rng.random_bool(0.9)
+            {
+                left_out.insert(place);
+                state.insert(place.clone(), id.clone());
+            } else if let Some(id) = self.maps.choose(&mut rng).unwrap().get(place) {
+                // What was there where they parted: that no longer counts.
+                state.insert(place.clone(), id.clone());
+            }
+        }
+        let part = |m: &StateMap<OwnedEventId>| {
+            let part = m.iter().filter(|(place, _)| !left_out.contains(place));
+            part.map(|(place, id)| (place.clone(), id.clone()))
+                .collect()
+        };
+        let rest = Rest {
+            case: self,
+            state: Arc::new(state),
+            all: AtomicUsize::new(0),
+        };
+        (self.maps.iter().map(part).collect(), rest)
+    }
+
     fn resolve_with(
         &self,
         chains: Vec<EventIdSet<OwnedEventId>>,
@@ -767,6 +808,42 @@ impl Case {
             Some(conflicted_state_subgraph(&fetch, c))
         })
         .map_err(|e| e.to_string())
+    }
+}
+
+/// What the maps of a case leave out, in memory.
+struct Rest<'a> {
+    case: &'a Case,
+    state: Arc<StateMap<OwnedEventId>>,
+    /// How often all of it was asked for.
+    all: AtomicUsize,
+}
+
+#[async_trait]
+impl Shared for Rest<'_> {
+    async fn at(&self, places: &[Place]) -> crate::Result<StateMap<OwnedEventId>> {
+        let there = (places.iter()).filter_map(|p| Some((p.clone(), self.state.get(p)?.clone())));
+        Ok(there.collect())
+    }
+    async fn places_of(&self, ids: &[OwnedEventId]) -> crate::Result<Vec<(OwnedEventId, Place)>> {
+        let place = |id: &OwnedEventId| {
+            let (ty, key) = self.case.known.get(id)?.state_tuple()?;
+            Some((id.clone(), (ty, key.to_owned())))
+        };
+        Ok(ids.iter().filter_map(place).collect())
+    }
+    async fn last(&self) -> crate::Result<StateMap<OwnedEventId>> {
+        let some = self
+            .state
+            .iter()
+            .filter(|(_, id)| id.as_bytes()[1] % 8 == 0);
+        Ok(some
+            .map(|(place, id)| (place.clone(), id.clone()))
+            .collect())
+    }
+    async fn all(&self) -> crate::Result<Arc<StateMap<OwnedEventId>>> {
+        self.all.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::clone(&self.state))
     }
 }
 
@@ -834,6 +911,8 @@ struct Coverage {
     loaded: usize,
     stored: usize,
     states_differing_from_a_map: usize,
+    /// Of the runs with what differs only, those that needed the rest as well.
+    all_needed: usize,
 }
 
 /// Check one case against `graph` (the in-memory one, or the store holding the same events).
@@ -849,6 +928,7 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
         cov.state_unlike_before_v12 += usize::from(case.version == RoomVersionId::V12);
     }
 
+    let (differences, rest) = case.by_differences(seed);
     let small = WalkLimits {
         scanned: 6,
         visited: 100,
@@ -898,7 +978,7 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
             cache
         };
         let cache = fill();
-        let chains = auth_chains(graph, &case.maps, &cache, limits, false)
+        let chains = auth_chains(graph, &case.maps, None, &cache, limits, false)
             .await
             .unwrap();
         let per_map: Vec<HashSet<OwnedEventId>> = chains.per_map.iter().map(to_set).collect();
@@ -953,7 +1033,7 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
         // conflicted set, and with it the state, is the same.
         if case.version == RoomVersionId::V12 {
             let cache = fill();
-            let chains = auth_chains(graph, &case.maps, &cache, limits, true)
+            let chains = auth_chains(graph, &case.maps, None, &cache, limits, true)
                 .await
                 .unwrap();
             let (conflicted, reference) = case.conflicted_and_subgraph();
@@ -996,6 +1076,7 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
             &case.room_id,
             &case.rules,
             &case.maps,
+            None,
             &cache,
             limits,
         )
@@ -1009,6 +1090,32 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
             (Err(_), Err(_)) => {}
             _ => panic!("seed {seed}: resolve gave {resolved:?}, expected {expected_state:?}"),
         }
+        // The same from what differs, and of the same events: those are what a remembered answer
+        // rests on.
+        let cache = fill();
+        let (room_id, rules) = (&case.room_id, &case.rules);
+        let shared: Option<&dyn Shared> = Some(&rest);
+        let found = resolve(graph, room_id, rules, &differences, shared, &cache, limits).await;
+        match (found, &expected_state) {
+            (Ok((found, by_differences)), Ok(expected)) => {
+                let mut state = (*rest.state).clone();
+                for place in differences.iter().flat_map(|map| map.keys()) {
+                    state.remove(place);
+                }
+                state.extend(found);
+                let case = format!("seed {seed} ({}), {limits:?}, warm {warm}", case.version);
+                assert_eq!(&state, expected, "{case}: from the differences");
+                let whole = stats.as_ref().unwrap();
+                assert_eq!(by_differences.looked_at, whole.looked_at, "{case}");
+                assert_eq!(by_differences.unavailable, whole.unavailable, "{case}");
+                if limits.steps == WalkLimits::default().steps && limits.scanned > small.scanned {
+                    cov.all_needed += rest.all.load(Ordering::Relaxed);
+                }
+            }
+            (Err(_), Err(_)) => {}
+            (found, _) => panic!("seed {seed}: from the differences: {found:?}"),
+        }
+        rest.all.store(0, Ordering::Relaxed);
         if let Some(stats) = &stats {
             cov.reruns += stats.reruns;
             cov.loaded += stats.loaded;
@@ -1088,7 +1195,7 @@ async fn what_was_written_meanwhile_is_loaded_all_the_same() {
         let (graph, limits) = (case.graph(), WalkLimits::default());
         let (room, rules, maps) = (&case.room_id, &case.rules, &case.maps);
         let cold = case.cold_cache();
-        let expected = resolve(&graph, room, rules, maps, &cold, limits).await;
+        let expected = resolve(&graph, room, rules, maps, None, &cold, limits).await;
 
         let events = EventCache::default();
         let loaded = Loaded::before(events.reading());
@@ -1099,7 +1206,7 @@ async fn what_was_written_meanwhile_is_loaded_all_the_same() {
             pinned: &case.unstored,
             cache: &loaded,
         };
-        let resolved = resolve(&graph, room, rules, maps, &cache, limits).await;
+        let resolved = resolve(&graph, room, rules, maps, None, &cache, limits).await;
         let state = |result: crate::Result<_>| {
             let state = result.map(|(state, _)| state);
             state.map_err(|e: crate::Error| e.to_string())
@@ -1136,7 +1243,7 @@ async fn a_cache_that_is_emptied_meanwhile_gives_the_same_in_as_many_runs() {
             };
             let limits = WalkLimits::default();
             let (room, rules, maps) = (&case.room_id, &case.rules, &case.maps);
-            let resolved = resolve(&graph, room, rules, maps, &cache, limits).await;
+            let resolved = resolve(&graph, room, rules, maps, None, &cache, limits).await;
             let resolved = resolved.map(|(state, stats)| (state, stats.reruns));
             outcomes.push(resolved.map_err(|e| e.to_string()));
             emptied += usize::from(!there.is_empty() && !there.iter().any(|id| events.holds(id)));
@@ -1162,6 +1269,7 @@ async fn pinned_events_resolve_as_if_cached() {
             &case.room_id,
             &case.rules,
             &case.maps,
+            None,
             &cached,
             limits,
         )
@@ -1178,6 +1286,7 @@ async fn pinned_events_resolve_as_if_cached() {
             &case.room_id,
             &case.rules,
             &case.maps,
+            None,
             &pinned,
             limits,
         )
@@ -1197,6 +1306,7 @@ async fn pinned_events_resolve_as_if_cached() {
                 &case.room_id,
                 &case.rules,
                 &case.maps,
+                None,
                 &bare,
                 limits,
             )
@@ -1616,7 +1726,7 @@ async fn problem_b_of_msc4297_keeps_the_newest_power_levels() {
                 cache.insert(id.clone(), p.clone());
             }
         }
-        let reduced = auth_chains(&graph, &maps, &cache, WalkLimits::default(), false)
+        let reduced = auth_chains(&graph, &maps, None, &cache, WalkLimits::default(), false)
             .await
             .unwrap();
         let per_map: Vec<HashSet<OwnedEventId>> = reduced.per_map.iter().map(to_set).collect();
@@ -1630,6 +1740,7 @@ async fn problem_b_of_msc4297_keeps_the_newest_power_levels() {
             h.room_id.as_deref().unwrap(),
             &h.rules,
             &maps,
+            None,
             &cache,
             WalkLimits::default(),
         )
@@ -1687,7 +1798,7 @@ async fn hand_case(
             for p in if warm { stored } else { &[] }.iter().chain(unstored) {
                 cache.insert(p.event_id().to_owned(), (*p).clone());
             }
-            let chains = auth_chains(&graph, maps, &cache, limits, false)
+            let chains = auth_chains(&graph, maps, None, &cache, limits, false)
                 .await
                 .unwrap();
             let per_map: Vec<HashSet<OwnedEventId>> = chains.per_map.iter().map(to_set).collect();
@@ -2205,7 +2316,7 @@ async fn measure_a_large_room(pool: sqlx::PgPool) {
 
             let cache = fill();
             let started = std::time::Instant::now();
-            let chains = auth_chains(&store, &maps, &cache, WalkLimits::default(), false)
+            let chains = auth_chains(&store, &maps, None, &cache, WalkLimits::default(), false)
                 .await
                 .unwrap();
             new_part.push(started.elapsed());
@@ -2216,6 +2327,7 @@ async fn measure_a_large_room(pool: sqlx::PgPool) {
                 &room_id,
                 &h.rules,
                 &maps,
+                None,
                 &cache,
                 WalkLimits::default(),
             )

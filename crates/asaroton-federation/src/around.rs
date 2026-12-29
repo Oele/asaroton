@@ -50,6 +50,15 @@ pub(crate) enum Before {
     Whole(StateMap),
 }
 
+impl Before {
+    pub(crate) fn group(&self) -> Option<StateGroupId> {
+        match self {
+            Self::Group(group) => Some(*group),
+            Self::Whole(_) => None,
+        }
+    }
+}
+
 /// A place whose event was looked up in the state before an event and in the current one.
 #[derive(Debug)]
 pub(crate) struct Compared {
@@ -66,17 +75,38 @@ pub(crate) struct Known {
     /// it is a failure (`None`).
     #[cfg(test)]
     pub(crate) wrong: std::sync::Mutex<Option<usize>>,
+    /// How often branches were resolved by what differs between them, and how often that told what
+    /// becomes of the current state.
+    #[cfg(test)]
+    pub(crate) by_differences: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) next_by_differences: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Debug, Default)]
 struct KnownRoom {
     /// Groups of which every event is stored, and is of this room. The newest are last.
     whole: VecDeque<StateGroupId>,
-    /// The group whose state was the current one, for who read it as of this position.
-    settled: Option<(StateGroupId, i64)>,
+    settled: Option<Settled>,
+}
+
+/// The group whose state was the current one, for who read it as of a position.
+#[derive(Clone, Debug)]
+pub(crate) struct Settled {
+    pub group: StateGroupId,
+    pub as_of: i64,
+    /// But for these places.
+    pub but: Vec<Place>,
 }
 
 impl Known {
+    #[cfg(test)]
+    pub(crate) fn was_wrong(&self) {
+        let mut wrong = self.wrong.lock().unwrap();
+        let times = (wrong.as_mut()).expect("what was known of the room's state does not hold");
+        *times += 1;
+    }
+
     fn change(&self, room_id: &RoomId, change: impl FnOnce(&mut KnownRoom)) {
         if self.rooms.len() >= MAX_ROOMS && !self.rooms.contains_key(room_id) {
             self.rooms.clear();
@@ -107,18 +137,17 @@ impl Known {
         self.rooms.remove(room_id);
     }
 
-    /// Since when the current state is that of `group`, but for what was written after that.
-    fn settled(&self, room_id: &RoomId, group: StateGroupId) -> Option<i64> {
-        let (settled, as_of) = self.rooms.get(room_id)?.settled?;
-        (settled == group).then_some(as_of)
+    /// Which state the current one is, but for what was written after that.
+    pub(crate) fn settled(&self, room_id: &RoomId) -> Option<Settled> {
+        self.rooms.get(room_id)?.settled.clone()
     }
 
-    /// The current state is that of `group`, for who read it as of `as_of`: a position that was
+    /// The current state is that of the group, for who read it as of `as_of`: a position that was
     /// handed out before the current state was read. What was written while an event was taken in is
     /// above it, the event's own state too, and is looked at again.
-    pub(crate) fn settle(&self, room_id: &RoomId, group: StateGroupId, as_of: i64) {
-        if self.is_whole(room_id, group) {
-            self.change(room_id, |room| room.settled = Some((group, as_of)));
+    pub(crate) fn settle(&self, room_id: &RoomId, settled: Settled) {
+        if self.is_whole(room_id, settled.group) {
+            self.change(room_id, |room| room.settled = Some(settled));
         }
     }
 
@@ -291,7 +320,7 @@ pub(crate) fn changes(now: &StateMap, next: &StateMap) -> CurrentStateDelta {
 }
 
 /// The places with another outcome in the one than in the other.
-fn differing(one: &CurrentStateDelta, other: &CurrentStateDelta) -> Vec<Place> {
+pub(crate) fn differing(one: &CurrentStateDelta, other: &CurrentStateDelta) -> Vec<Place> {
     let outcomes = |delta: &CurrentStateDelta| -> HashSet<(Place, Option<OwnedEventId>)> {
         let new = (delta.upsert.iter()).map(|(place, id)| (place.clone(), Some(id.clone())));
         let gone = delta.remove.iter().map(|place| (place.clone(), None));
@@ -410,22 +439,13 @@ impl Federation {
     /// `places` were written since the state of the room was known, and nothing told of it. The labs
     /// look for this line (`scripts/fedlab.py`).
     fn known_was_wrong(&self, room_id: &RoomId, before: &Before, places: &[Place]) {
-        let as_of = match before {
-            Before::Group(group) => self.known_states.settled(room_id, *group),
-            Before::Whole(_) => None,
-        };
+        let settled = self.known_states.settled(room_id);
         tracing::error!(
-            %room_id, ?before, ?as_of, ?places,
+            %room_id, ?before, ?settled, ?places,
             "what was known of the room's state does not hold"
         );
         #[cfg(test)]
-        {
-            let mut wrong = (self.known_states.wrong.lock()).unwrap();
-            let times = wrong
-                .as_mut()
-                .expect("what was known of the room's state does not hold");
-            *times += 1;
-        }
+        self.known_states.was_wrong();
     }
 
     /// The same as [`Self::quick_changes`] by what the store tells of, and nothing else.
@@ -485,14 +505,27 @@ impl Federation {
             return Ok(None);
         };
         let store = &self.services.store;
-        let since = self.known_states.settled(room_id, *group);
-        let Some(places) = since.and_then(|since| store.state_changed_since(room_id, since)) else {
+        let settled = self.known_states.settled(room_id);
+        let Some(settled) = settled.filter(|settled| settled.group == *group) else {
             return Ok(None);
         };
+        let Some(mut places) = store.state_changed_since(room_id, settled.as_of) else {
+            return Ok(None);
+        };
+        places.retain(|place| !settled.but.contains(place));
+        let few = settled.but.is_empty();
+        places.extend(settled.but);
         if places.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let mut then = state_map(store.state_at_group_filtered(*group, &places).await?);
+        let then = if few {
+            store.state_at_group_filtered(*group, &places).await?
+        } else if let Some(then) = store.state_near(*group, &places).await? {
+            then
+        } else {
+            return Ok(None);
+        };
+        let mut then = state_map(then);
         let now = store.current_state_pdus_for(room_id, &places).await?;
         let mut now = state_map_from_pdus(now.iter().map(|event| &event.pdu));
         let compared = places.into_iter().map(|place| Compared {

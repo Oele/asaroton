@@ -57,8 +57,21 @@
 //! their auth checks look up. Should the resolution still ask for an event that is not
 //! loaded, that is loaded and the resolution run again, so its answer never depends on what
 //! happened to be in the cache.
+//!
+//! The maps can also be given without the places in which all of them have the same event, with
+//! something that tells what is there ([`Shared`]): in a large room nearly everything is. Of `U`
+//! the above asks two things: whether some event is in it (one that cites an open event), and the
+//! events in some places. The places are those that an event of the full conflicted set needs for
+//! its auth checks, and its own: what is in `U` there replaces it in the end. With these in the
+//! maps the resolution asks for the same events as with whole ones, and gives the same in every
+//! place. All of `U` is needed only where the walk gives up, or meets an event that very many
+//! cite.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use asaroton_core::{Pdu, state};
 use asaroton_store::{AuthCiter, EventStore};
@@ -71,7 +84,7 @@ use ruma::{
     state_res::{StateMap, utils::event_id_set::EventIdSet},
 };
 
-use crate::{Result, event_cache::Reading};
+use crate::{Result, around::Place, event_cache::Reading};
 
 type Link = (OwnedEventId, OwnedEventId);
 
@@ -119,6 +132,60 @@ impl<S: EventStore + ?Sized> AuthGraph for S {
             .into_iter()
             .map(|e| e.pdu)
             .collect())
+    }
+}
+
+/// What the states to resolve have in common, when their maps have no more than the places in which
+/// they differ. What it says of such a place counts for nothing.
+#[async_trait]
+pub(crate) trait Shared: Send + Sync {
+    /// What is in these places.
+    async fn at(&self, places: &[Place]) -> Result<StateMap<OwnedEventId>>;
+    /// The state events among these, each with its place.
+    async fn places_of(&self, ids: &[OwnedEventId]) -> Result<Vec<(OwnedEventId, Place)>>;
+    /// Some of it: what was set last, before the states parted.
+    async fn last(&self) -> Result<StateMap<OwnedEventId>>;
+    /// All of it.
+    async fn all(&self) -> Result<Arc<StateMap<OwnedEventId>>>;
+}
+
+/// [`Shared`] beside the maps that it belongs to.
+#[derive(Clone, Copy)]
+struct Rest<'a> {
+    shared: &'a dyn Shared,
+    maps: &'a [StateMap<OwnedEventId>],
+}
+
+impl Rest<'_> {
+    fn has_place(&self, place: &Place) -> bool {
+        !self.maps.iter().any(|map| map.contains_key(place))
+    }
+
+    /// Those of these events that are in it.
+    async fn holds(&self, ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        let mut events = self.shared.places_of(ids).await?;
+        events.retain(|(_, place)| self.has_place(place));
+        let places: HashSet<&Place> = events.iter().map(|(_, place)| place).collect();
+        let places: Vec<Place> = places.into_iter().cloned().collect();
+        if places.is_empty() {
+            return Ok(Vec::new());
+        }
+        let there = self.shared.at(&places).await?;
+        events.retain(|(id, place)| there.get(place) == Some(id));
+        Ok(events.into_iter().map(|(id, _)| id).collect())
+    }
+
+    async fn last(&self) -> Result<Vec<OwnedEventId>> {
+        Ok(self.events(&self.shared.last().await?))
+    }
+
+    async fn all(&self) -> Result<Vec<OwnedEventId>> {
+        Ok(self.events(&*self.shared.all().await?))
+    }
+
+    fn events(&self, state: &StateMap<OwnedEventId>) -> Vec<OwnedEventId> {
+        let here = state.iter().filter(|(place, _)| self.has_place(place));
+        here.map(|(_, id)| id.clone()).collect()
     }
 }
 
@@ -328,9 +395,11 @@ impl Links {
 /// The auth chains state resolution needs for `maps` (see the module documentation).
 /// With `subgraph` (state resolution v2.1, room version 12), the conflicted state subgraph is
 /// worked out too, and the open events in it or in the conflicted state set are not walked for.
+/// With `shared` the maps have only the places in which they differ.
 pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
     graph: &G,
     maps: &[StateMap<OwnedEventId>],
+    shared: Option<&dyn Shared>,
     cache: &dyn EventCache,
     limits: WalkLimits,
     subgraph: bool,
@@ -447,9 +516,11 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
                 }
             }
         }
+        let rest = shared.map(|shared| Rest { shared, maps });
         let walk = Walk {
             undecided: &walked,
             unconflicted: &unconflicted,
+            rest,
             uncached: &uncached,
             direct: &direct,
             cached_citers: &cached_citers,
@@ -461,7 +532,12 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
             found
         } else {
             stats.full_chain = true;
-            let full = chain_of(graph, &unconflicted, &cached).await?;
+            let rest = match rest {
+                Some(rest) => rest.all().await?,
+                None => Vec::new(),
+            };
+            let all = unconflicted.into_iter().chain(&rest).collect();
+            let full = chain_of(graph, &all, &cached).await?;
             walked.into_iter().filter(|id| full.contains(id)).collect()
         };
         stats.walk_time = walk_started.elapsed();
@@ -542,6 +618,8 @@ struct Walk<'a> {
     undecided: &'a [OwnedEventId],
     /// `U`.
     unconflicted: &'a HashSet<&'a OwnedEventId>,
+    /// The part of `U` that the maps leave out.
+    rest: Option<Rest<'a>>,
     /// The events of `U` the cache does not hold, whose stored links are read only when
     /// needed.
     uncached: &'a [OwnedEventId],
@@ -595,7 +673,12 @@ impl Walk<'_> {
         }
         // A_U as read from the store, once it is.
         let mut stored_cited: HashSet<OwnedEventId> = HashSet::new();
-        let mut all_cited_read = self.uncached.is_empty();
+        let mut all_cited_read = self.uncached.is_empty() && self.rest.is_none();
+        // The events that were set last before the states parted cite what everything cites.
+        let mut last_unread = self.rest;
+        // Citers that are in the part of `U` left out, of those that were looked up.
+        let mut in_rest: HashSet<OwnedEventId> = HashSet::new();
+        let mut looked_up: HashSet<OwnedEventId> = HashSet::new();
         let mut frontier: Vec<OwnedEventId> = self.undecided.to_vec();
         let mut scanned = 0usize;
         let mut steps = 0usize;
@@ -614,6 +697,12 @@ impl Walk<'_> {
             if frontier.is_empty() {
                 break;
             }
+            if let Some(rest) = last_unread.take() {
+                let mut last = rest.last().await?;
+                last.extend_from_slice(self.uncached);
+                stored_cited.extend(graph.cited_by(&last).await?);
+                continue;
+            }
             steps += 1;
             if above.len() > self.limits.visited || steps > self.limits.steps {
                 stats.walk_visited = above.len();
@@ -630,17 +719,29 @@ impl Walk<'_> {
                     stats.walk_scanned = scanned + answer.len();
                     return Ok(None);
                 }
-                stored_cited.extend(graph.cited_by(self.uncached).await?);
+                let cited = match &self.rest {
+                    Some(rest) => graph.cited_by(&rest.all().await?).await?,
+                    None => graph.cited_by(self.uncached).await?,
+                };
+                stored_cited.extend(cited);
                 all_cited_read = true;
                 stats.read_unconflicted_links = true;
                 continue;
             }
             scanned += answer.len();
+            if let Some(rest) = &self.rest {
+                let new = answer.iter().map(|c| &c.citer);
+                let new = new.filter(|id| {
+                    !self.unconflicted.contains(id) && looked_up.insert((*id).clone())
+                });
+                let new: Vec<OwnedEventId> = new.cloned().collect();
+                in_rest.extend(rest.holds(&new).await?);
+            }
             // Only an event cited itself (over a stored link or a cached one) can lie inside
             // a path.
             let mut up: Vec<Link> = Vec::new();
             for c in answer {
-                if self.unconflicted.contains(&&c.citer) {
+                if self.unconflicted.contains(&&c.citer) || in_rest.contains(&c.citer) {
                     // A stored link from U: the cited event is in A_U.
                     if let Some(bits) = above.get(&c.cited) {
                         self.settle(bits, &index, &mut found);
@@ -837,12 +938,14 @@ pub(crate) struct ResolveStats {
     pub(crate) resolve_time: std::time::Duration,
 }
 
-/// Resolve `maps`, room version 2 and later.
+/// Resolve `maps`, room version 2 and later. With `shared` they have only the places in which they
+/// differ, and so has the result: beside those only what comes in a place where none has anything.
 pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
     graph: &G,
     room_id: &RoomId,
     rules: &RoomVersionRules,
     maps: &[StateMap<OwnedEventId>],
+    shared: Option<&dyn Shared>,
     cache: &dyn EventCache,
     limits: WalkLimits,
 ) -> Result<(StateMap<OwnedEventId>, ResolveStats)> {
@@ -851,7 +954,7 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
         ruma::room_version_rules::StateResolutionVersion::V2(v2)
             if v2.consider_conflicted_state_subgraph
     );
-    let chains = auth_chains(graph, maps, cache, limits, subgraph).await?;
+    let chains = auth_chains(graph, maps, shared, cache, limits, subgraph).await?;
     let mut stats = ResolveStats {
         chains: chains.stats,
         ..ResolveStats::default()
@@ -874,6 +977,11 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
     }
     let load_started = std::time::Instant::now();
     stats.loaded += load(graph, cache, wanted).await?;
+    let mut maps = Cow::Borrowed(maps);
+    let mut filled = StateMap::new();
+    if let Some(shared) = shared {
+        fill(shared, &chains, rules, cache, &mut maps, &mut filled).await?;
+    }
 
     // The iterative auth checks look up the state events each event of the full conflicted
     // set needs in the state built so far, which before room version 12 starts out as the
@@ -882,15 +990,8 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
     let power_levels = (StateEventType::RoomPowerLevels, String::new());
     for id in chains.conflicted.iter().chain(&chains.auth_difference) {
         let Some(p) = cache.cached(id) else { continue };
-        let keys = ruma::state_res::auth_types_for_event(
-            p.event_type(),
-            p.sender(),
-            p.state_key(),
-            p.content(),
-            &rules.authorization,
-        )
-        .unwrap_or_default();
-        for m in maps {
+        let keys = needed_by(&p, rules);
+        for m in &*maps {
             looked_up.extend(keys.iter().filter_map(|k| m.get(k)).cloned());
         }
     }
@@ -918,21 +1019,22 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
                 }
                 p
             };
-            let result = state::resolve(rules, maps, chains.per_map.clone(), fetch, |conflicted| {
-                // The subgraph the open events were left unwalked by, worked out from the
-                // same conflicted events.
-                debug_assert!(
-                    conflicted.values().flatten().collect::<HashSet<_>>()
-                        == chains.conflicted.iter().collect::<HashSet<_>>(),
-                    "the resolution's conflicted state set differs from the chains'"
-                );
-                Some(
-                    chains
-                        .subgraph
-                        .clone()
-                        .unwrap_or_else(|| conflicted_state_subgraph(&fetch, conflicted)),
-                )
-            });
+            let result =
+                state::resolve(rules, &maps, chains.per_map.clone(), fetch, |conflicted| {
+                    // The subgraph the open events were left unwalked by, worked out from the
+                    // same conflicted events.
+                    debug_assert!(
+                        conflicted.values().flatten().collect::<HashSet<_>>()
+                            == chains.conflicted.iter().collect::<HashSet<_>>(),
+                        "the resolution's conflicted state set differs from the chains'"
+                    );
+                    Some(
+                        chains
+                            .subgraph
+                            .clone()
+                            .unwrap_or_else(|| conflicted_state_subgraph(&fetch, conflicted)),
+                    )
+                });
             (result, missed.into_inner())
         };
         stats.resolve_time += resolve_started.elapsed();
@@ -941,8 +1043,12 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
             .into_iter()
             .filter(|id| !absent.contains(id))
             .collect();
+        let differing = |mut state: StateMap<OwnedEventId>| {
+            state.retain(|place, _| !filled.contains_key(place));
+            state
+        };
         if missed.is_empty() {
-            return Ok((result?, stats));
+            return Ok((differing(result?), stats));
         }
         let load_started = std::time::Instant::now();
         stats.loaded += load(graph, cache, missed.iter().cloned()).await?;
@@ -951,7 +1057,10 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
             missed.into_iter().partition(|id| cache.holds(id));
         absent.extend(not_stored);
         if now_held.is_empty() {
-            return Ok((result?, stats));
+            return Ok((differing(result?), stats));
+        }
+        if let Some(shared) = shared {
+            fill(shared, &chains, rules, cache, &mut maps, &mut filled).await?;
         }
         tracing::debug!(
             count = now_held.len(),
@@ -959,6 +1068,49 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
         );
         stats.reruns += 1;
     }
+}
+
+/// Adds to each of the maps what they share in the places that the resolution asks for: those that
+/// the events of the full conflicted set need for their auth checks, those of these events
+/// themselves, and the power levels.
+async fn fill(
+    shared: &dyn Shared,
+    chains: &Chains,
+    rules: &RoomVersionRules,
+    cache: &dyn EventCache,
+    maps: &mut Cow<'_, [StateMap<OwnedEventId>]>,
+    filled: &mut StateMap<OwnedEventId>,
+) -> Result<()> {
+    let mut places = HashSet::from([(StateEventType::RoomPowerLevels, String::new())]);
+    let events = chains.conflicted.iter().chain(&chains.auth_difference);
+    for id in events.chain(chains.subgraph.iter().flat_map(EventIdSet::iter)) {
+        let Some(p) = cache.cached(id) else { continue };
+        places.extend(p.state_tuple().map(|(ty, key)| (ty, key.to_owned())));
+        places.extend(needed_by(&p, rules));
+    }
+    places.retain(|place| !maps.iter().any(|map| map.contains_key(place)));
+    let places: Vec<Place> = places.into_iter().collect();
+    if places.is_empty() {
+        return Ok(());
+    }
+    let there = shared.at(&places).await?;
+    for map in maps.to_mut() {
+        map.extend(there.clone());
+    }
+    filled.extend(there);
+    Ok(())
+}
+
+/// The places that the auth checks of an event look at.
+fn needed_by(event: &Pdu, rules: &RoomVersionRules) -> Vec<Place> {
+    ruma::state_res::auth_types_for_event(
+        event.event_type(),
+        event.sender(),
+        event.state_key(),
+        event.content(),
+        &rules.authorization,
+    )
+    .unwrap_or_default()
 }
 
 /// Load the events among `ids` the cache does not hold; how many were found.

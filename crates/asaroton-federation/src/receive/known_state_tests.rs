@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     Error,
-    around::Before,
+    around::{Before, Settled},
     hooks::Hooks,
     join::resident_tests::{create_room, register},
 };
@@ -152,7 +152,12 @@ async fn what_something_else_wrote_is_compared(pool: sqlx::PgPool) {
     room.invited_elsewhere(new, a).await;
     let last = room.joins(b).await;
     let known = &room.fed.known_states;
-    known.settle(&room.id, room.group_of(&last).await, as_of);
+    let settled = Settled {
+        group: room.group_of(&last).await,
+        as_of,
+        but: Vec::new(),
+    };
+    known.settle(&room.id, settled);
     let compared = room.compared_after(&last).await.unwrap();
     assert!(compared.iter().any(|key| key == new.as_str()));
 }

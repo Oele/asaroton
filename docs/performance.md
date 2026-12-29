@@ -104,7 +104,8 @@ rules, the membership of the sender. Asaroton reads those, and finds what an eve
 state group before it, so that neither depends on how many members the room has. The servers in a
 room come from an index. Only where the state is not known from the event before does it still read
 all of it: for the first event of another server after a start or after our own users changed the
-state, after a gap that another server fills, or where branches meet for the first time.
+state, after a gap that another server fills, or where branches meet that parted long ago (see
+"Rooms with branches").
 
 Measured in a generated room with 130,000 members on 2,000 servers, release builds, on a machine that
 was busy with other work (load average 15-61 on 16 cores). Before is the version from before any of
@@ -120,6 +121,30 @@ this for the first row (e04fd3b), and the one that had only the first row's part
 One message of our own took 1.4 s on PostgreSQL, of which 0.02 s on the processor: it was waiting.
 Forty received messages left the process at 0.2 GiB, and it stayed under 0.6 GiB with branches. MySQL
 was not measured.
+
+## Rooms with branches (2026-12-28)
+
+Servers that write at the same time make branches: events that do not know of each other. What the
+room's state is after that comes out of the state of each branch. Asaroton asks the store where the
+branches parted, and what each has changed since then, and resolves those places. Of what they share
+it looks up the few places that matter for that. For branches that parted a little while ago this
+depends on how much they changed, and no longer on how many members the room has.
+
+Measured with events of another server, sent one after another, with release builds on a machine that
+was busy with other work (load average 30-87 on 16 cores). Before is the version before this change.
+The numbers are the lowest and the highest median of three rounds:
+
+| A message or a setting on one of two branches | before | after |
+|---|---|---|
+| PostgreSQL, 5,000 members | 131-175 ms | 41-65 ms |
+| PostgreSQL, 100,000 members | 2.3-4.6 s | 28-68 ms |
+| SQLite, 5,000 members | 105-137 ms | 8-20 ms |
+| SQLite, 100,000 members | 3.1-4.9 s | 9-18 ms |
+| MySQL, 5,000 members | 173-252 ms | 24-35 ms |
+| MySQL, 100,000 members | 2.3-4.7 s | 48-105 ms |
+
+JIT compilation was off on PostgreSQL in both. With 5,000 members the statements for such an event gave
+some 15,000 rows before, and 50-80 after, on each of the three.
 
 ## User directory (2026-12-27)
 
