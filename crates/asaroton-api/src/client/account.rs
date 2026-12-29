@@ -36,6 +36,7 @@ use ruma::{
     },
 };
 
+use super::admin_support::PAGE_STYLE;
 use crate::{AppState, Error, Result, Ruma, RumaResponse};
 
 /// Run UIA for an endpoint that authenticates the *current* user (password change, device
@@ -696,17 +697,40 @@ pub async fn unbind_3pid(
     ))
 }
 
-/// The code from the mail, given back by the client (`submit_url`, POST with `sid`,
-/// `client_secret` and `token`) or by opening the link in the mail (GET with the same as query
-/// parameters, answered with a page, or a redirect to the client's `next_link`).
+/// What the button on the page of [`email_token_page`] sends.
+const CONFIRMED_ON_PAGE: &[u8] = b"confirm=yes";
+
+/// The link in the mail, with `sid`, `client_secret` and `token` in the query. Mail programs and
+/// link previews fetch it too, so it only shows a page: the button on it gives the code back.
+pub async fn email_token_page(
+    axum::extract::State(services): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    let server = html_escape::encode_text(services.server_name().as_str());
+    email_page(
+        http::StatusCode::OK,
+        "Confirm your email address",
+        &format!(
+            "<p>Press the button to confirm that this email address is yours, for an account on \
+             {server}.</p>\
+             <form method=\"post\"><button name=\"confirm\" value=\"yes\">Confirm</button></form>\
+             <p>If you did not ask for this, close this page. Nothing changes then.</p>"
+        ),
+    )
+}
+
+/// The code from the mail, given back by the client (`submit_url`, with `sid`, `client_secret` and
+/// `token` as JSON) or by the page of the link (the same in the query), which is answered with a
+/// page, or a redirect to the client's `next_link`.
 pub async fn submit_3pid_email_token(
     axum::extract::State(services): axum::extract::State<AppState>,
-    method: http::Method,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let params: std::collections::HashMap<String, String> = if method == http::Method::POST {
+    let on_page = body == CONFIRMED_ON_PAGE;
+    let params: std::collections::HashMap<String, String> = if on_page {
+        query
+    } else {
         match serde_json::from_slice::<serde_json::Value>(&body) {
             Ok(v) => ["sid", "client_secret", "token"]
                 .iter()
@@ -722,41 +746,51 @@ pub async fn submit_3pid_email_token(
                 .collect(),
             Err(e) => return Error::bad_json(e.to_string()).into_response(),
         }
-    } else {
-        query
     };
     let get = |k: &str| params.get(k).map(String::as_str).unwrap_or_default();
     let outcome = services
         .submit_email_token(get("sid"), get("client_secret"), get("token"))
         .await;
-    if method == http::Method::POST {
+    if !on_page {
         return match outcome {
             Ok(_) => axum::Json(serde_json::json!({ "success": true })).into_response(),
             Err(e) => Error::from(e).into_response(),
         };
     }
-    let (status, text) = match &outcome {
+    match outcome {
         Ok(Some(next)) if next.starts_with("https://") => {
-            return axum::response::Redirect::to(next).into_response();
+            axum::response::Redirect::to(&next).into_response()
         }
-        Ok(_) => (
+        Ok(_) => email_page(
             http::StatusCode::OK,
-            "Your email address is confirmed. You can go back to the app.".to_owned(),
+            "Your email address is confirmed",
+            "<p>You can go back to the app.</p>",
         ),
-        Err(e) => (http::StatusCode::BAD_REQUEST, e.to_string()),
-    };
+        Err(e) => email_page(
+            http::StatusCode::BAD_REQUEST,
+            "Your email address is not confirmed",
+            &format!("<p>{}</p>", html_escape::encode_text(&e.to_string())),
+        ),
+    }
+}
+
+fn email_page(status: http::StatusCode, title: &str, content: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Email address</title></head><body><p>{}</p></body></html>",
-        html_escape::encode_text(&text)
+         <title>{title}</title><style>{PAGE_STYLE}button{{font:inherit;padding:.5rem 1.25rem}}</style>\
+         </head><body><main><h1>{title}</h1>{content}</main></body></html>"
     );
-    let mut resp = (status, axum::response::Html(page)).into_response();
-    resp.headers_mut().insert(
-        http::header::REFERRER_POLICY,
-        http::HeaderValue::from_static("no-referrer"),
-    );
-    resp
+    // The button can lead on to the `next_link` of a client, which is elsewhere.
+    let policy = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; \
+                  frame-ancestors 'none'; base-uri 'none'";
+    let headers = [
+        (http::header::CACHE_CONTROL, "no-store"),
+        (http::header::REFERRER_POLICY, "no-referrer"),
+        (http::header::CONTENT_SECURITY_POLICY, policy),
+    ];
+    (status, headers, axum::response::Html(page)).into_response()
 }
 
 pub async fn change_password(

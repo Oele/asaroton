@@ -14,6 +14,12 @@ use axum::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// How the pages of the server look.
+pub(super) const PAGE_STYLE: &str = "body{margin:3rem auto;padding:0 1.25rem;max-width:38rem;\
+    font:1rem/1.6 system-ui,sans-serif;color:CanvasText;background:Canvas}\
+    h1{font-size:1.75rem;line-height:1.25}\
+    @media(prefers-color-scheme:dark){:root{color-scheme:dark}}";
+
 const MAX_LIFETIME_MS: i64 = 300_000;
 const SCOPE: [&str; 3] = [
     "account_id_and_display_name",
@@ -75,7 +81,7 @@ async fn review_page(h: HeaderMap) -> Response {
     let page = format!(
         r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
-<style>body{{margin:3rem auto;padding:0 1.25rem;max-width:38rem;font:1rem/1.6 system-ui,sans-serif;color:CanvasText;background:Canvas}}h1{{font-size:1.75rem;line-height:1.25}}@media(prefers-color-scheme:dark){{:root{{color-scheme:dark}}}}</style>
+<style>{PAGE_STYLE}</style>
 </head><body><main><h1>{title}</h1><p>{lead}</p><p>{action}</p><p>{access}</p></main></body></html>"#
     );
     ([

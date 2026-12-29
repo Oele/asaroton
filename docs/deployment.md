@@ -1006,8 +1006,8 @@ email is available on the embedded OAuth server when both `[oauth]` and `[email]
 A mailbox gets one verification mail a minute, whoever asks for it; one client address can ask for
 five of them, and then five an hour, so that others can still ask. Who has to wait is told how
 long. A code takes five wrong tries. After twenty in a day for one mailbox a code takes one, so
-its owner should open the link in the mail, or type the code right. These numbers are kept in
-memory and start again with the server; the mails of the OAuth pages are counted there.
+its owner should open the link in the mail and confirm there, or type the code right. These
+numbers are kept in memory and start again with the server; the mails of the OAuth pages are counted there.
 
 Whether an address is on an account here is told to nobody but its owner. A request for a code for
 such an address is answered like any other, where the specification has `M_THREEPID_IN_USE`, and the

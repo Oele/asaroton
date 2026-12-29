@@ -580,8 +580,7 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         // The code from a verification mail: given back by the client, or by the link.
         .route(
             asaroton_service::threepid::SUBMIT_PATH,
-            axum::routing::get(account::submit_3pid_email_token)
-                .post(account::submit_3pid_email_token),
+            axum::routing::get(account::email_token_page).post(account::submit_3pid_email_token),
         )
         // Matrix Authentication Service: discovery for clients, management API for MAS.
         .route(

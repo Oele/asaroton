@@ -196,9 +196,7 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         }
         // A verification mail goes out per request: as scarce as registrations.
         Method::POST if rest.ends_with("/requestToken") => Some(Class::Register),
-        Method::GET | Method::POST if rest == "add_threepid/email/submit_token" => {
-            Some(Class::Code)
-        }
+        Method::POST if rest == "add_threepid/email/submit_token" => Some(Class::Code),
         Method::PUT
             if rest.starts_with("rooms/")
                 && (rest.contains("/send/")
@@ -623,10 +621,11 @@ mod tests {
             classify(&Method::POST, "/_matrix/client/r0/register"),
             Some(Class::Register)
         );
-        for method in [Method::GET, Method::POST] {
+        // Opening the link in the mail only shows a page.
+        for (method, class) in [(Method::GET, None), (Method::POST, Some(Class::Code))] {
             assert_eq!(
                 classify(&method, asaroton_service::threepid::SUBMIT_PATH),
-                Some(Class::Code)
+                class
             );
         }
         assert_eq!(

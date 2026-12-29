@@ -132,14 +132,33 @@ def run(hs, peers):
     st, r = add(b_token, r["sid"], "secret-b1")
     check(st == 400 and r.get("errcode") == "M_THREEPID_AUTH_FAILED", f"and it cannot be added ({st}, {r.get('errcode')})")
 
-    # The link in the mail confirms it as well.
+    # The link in the mail leads to a page that confirms it as well, once its button is pressed.
     st, r = request(b_token, "bob@example.org", "secret-b2", 1)
     bob_mail = [m for m in mails() if m["to"] == "bob@example.org"][-1]
     parts = urllib.parse.urlsplit(bob_mail["link"])
-    with urllib.request.urlopen(hs.url + parts.path + "?" + parts.query, timeout=30) as resp:
-        page = resp.read().decode()
-    check("confirmed" in page, "opening the link in the mail confirms the address")
-    st, r = add(b_token, r.get("sid"), "secret-b2")
+
+    class Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_):
+            return None
+
+    def page(query, pressed=None):
+        """A browser opens the link, or sends the form on its page: the status, the page and where it leads."""
+        try:
+            resp = urllib.request.build_opener(Stay).open(hs.url + parts.path + "?" + query, pressed, timeout=30)
+        except urllib.error.HTTPError as e:
+            resp = e
+        return resp.status, resp.read().decode(), resp.headers.get("location")
+
+    sid2 = r.get("sid")
+    opened = [page(parts.query) for _ in range(2)]
+    st, r = add(b_token, sid2, "secret-b2")
+    check(all(st == 200 and re.search(r'<form method="post"><button name="confirm" value="yes">', text) and "<script" not in text for st, text, _ in opened)
+          and (st, r.get("errcode")) == (400, "M_THREEPID_AUTH_FAILED"), f"opening the link shows a page with a button and confirms nothing yet ({st}, {r}; {opened[0][1][-300:]})")
+    st, text, _ = page(re.sub(r"token=\d+", "token=none", parts.query), b"confirm=yes")
+    check(st == 400 and "not confirmed" in text, f"the button with a wrong code says so ({st}, {text[-120:]})")
+    st, text, _ = page(parts.query, b"confirm=yes")
+    check(st == 200 and "is confirmed" in text, f"the button confirms the address ({st}, {text[-120:]})")
+    st, r = add(b_token, sid2, "secret-b2")
     check(st == 200, f"and Bob adds it ({st})")
 
     # Both have the same address, each in another case, as could be before.
@@ -230,8 +249,11 @@ def run(hs, peers):
     st, r = with_link("secret-n1", long_link)
     check(st == 400 and r.get("errcode") == "M_INVALID_PARAM" and len(mails()) == before,
           f"a next_link of 2049 bytes is refused, without a mail ({st}, {r.get('errcode')})")
-    st, r = with_link("secret-n2", long_link[:2048])
+    next_link = long_link[:2048]
+    st, r = with_link("secret-n2", next_link)
     check(st == 200 and len(mails()) == before + 1, f"one of 2048 bytes is taken ({st}, {r.get('errcode')})")
+    st, _, to = page(urllib.parse.urlsplit(mails()[-1]["link"]).query, b"confirm=yes")
+    check((st, to) == (303, next_link), f"and the button leads on to it ({st}, {str(to)[:60]})")
 
     restart(rate_limits="enabled = true\n[rate_limiting.logins]\nper_second = 0.01\nburst = 3\n"
                         "[rate_limiting.registrations]\nper_second = 0.01\nburst = 2")

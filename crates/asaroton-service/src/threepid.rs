@@ -285,7 +285,7 @@ impl Services {
         let body = format!(
             "Someone, hopefully you, asked to {purpose_text} on {server}.\n\n\
              The code is: {token}\n\n\
-             Or open this link to confirm it:\n{link}\n\n\
+             Or open this link and confirm it there:\n{link}\n\n\
              The code works for an hour. If you did not ask for this, you can ignore this mail; \
              nothing changes unless the code is used.\n"
         );
