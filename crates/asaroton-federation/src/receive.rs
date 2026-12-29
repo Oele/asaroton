@@ -3279,18 +3279,15 @@ impl Federation {
             };
             (after, new_ext.clone(), Some(settles))
         } else {
-            // Resolve across all extremities' states. The one after this event goes last: in rooms
-            // of version 1 that is the one that counts.
+            // Resolve across all extremities' states.
             let mut states = States::default();
+            states.push(own_group, after);
             let groups: HashMap<&ruma::EventId, Option<StateGroupId>> = others
                 .iter()
                 .map(|other| (other.event_id(), other.state_group))
                 .collect();
             for group in new_ext.iter().filter_map(|id| *groups.get(&**id)?) {
                 self.add_state(&place, &mut states, group).await?;
-            }
-            if !own_group.is_some_and(|group| states.has(group)) {
-                states.push(own_group, after);
             }
             // The event itself is not stored yet. A message is in none of the states.
             let (resolved, met) = if own_group.is_some() {
