@@ -26,7 +26,7 @@ fn remote_from_row(r: &sqlx::postgres::PgRow) -> Result<RemoteVerifyKey> {
 #[async_trait]
 impl KeyStore for PostgresStore {
     async fn local_signing_keys(&self) -> Result<Vec<LocalSigningKey>> {
-        let rows = sqlx::query("SELECT key_id, seed_b64, created_ts, expired_ts FROM server_signing_keys ORDER BY created_ts")
+        let rows = sqlx::query("SELECT key_id, seed_b64, created_ts, expired_ts FROM server_signing_keys ORDER BY created_ts, key_id COLLATE \"C\"")
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()

@@ -199,7 +199,9 @@ client traffic, federation and outbound push traffic isolated during the rehears
    finish its background updates. Take a consistent copy of the Synapse PostgreSQL database,
    its signing key file and its `media_store_path`. Stop all Synapse writers while taking
    the final copy. Record the server name and the current key ID and public key from
-   `verify_keys` in Synapse's `/_matrix/key/v2/server` response. Choose an existing
+   `verify_keys` in Synapse's `/_matrix/key/v2/server` response. Of several keys there, Synapse
+   signs with the first one in its signing key file. That one signs here too, and the others are
+   published as earlier keys. Choose an existing
    session, a room message and a local upload that you can check after the import.
 2. **Prepare a fresh destination.** Set `server_name` in `asaroton.toml` to Synapse's
    original Matrix server name. Set `database_url` to a separate, empty PostgreSQL

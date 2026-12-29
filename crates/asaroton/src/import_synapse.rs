@@ -62,7 +62,8 @@ pub struct ImportArgs {
     /// Synapse's PostgreSQL URL (read only), e.g. `postgres:///synapse?host=/var/run/postgresql`.
     #[arg(long)]
     pub from: String,
-    /// Synapse's `signing.key` file; its key becomes this server's signing key.
+    /// Synapse's `signing.key` file. The first key in it, with which Synapse signs, becomes this
+    /// server's signing key; others are published as earlier ones.
     #[arg(long)]
     pub signing_key: Option<PathBuf>,
     /// Synapse's `media_store_path`; local uploads are hard-linked (or copied) into `data_dir`.
@@ -1750,17 +1751,19 @@ impl Importer {
             }
             // Synapse writes the seed as unpadded base64, as Asaroton does.
             let key_id = format!("ed25519:{}", parts[1]);
-            sqlx::query("INSERT INTO server_signing_keys (key_id, seed_b64, created_ts, expired_ts) VALUES ($1, $2, $3, NULL) ON CONFLICT (key_id) DO UPDATE SET seed_b64 = EXCLUDED.seed_b64, expired_ts = NULL")
-                .bind(&key_id).bind(parts[2]).bind(self.now).execute(&self.dst).await?;
+            // Since when Synapse has it the file does not say: an event of any time can be from it.
+            sqlx::query("INSERT INTO server_signing_keys (key_id, seed_b64, created_ts) VALUES ($1, $2, 0) ON CONFLICT (key_id) DO UPDATE SET seed_b64 = EXCLUDED.seed_b64")
+                .bind(&key_id).bind(parts[2]).execute(&self.dst).await?;
             ids.push(key_id);
         }
-        if ids.is_empty() {
+        let Some(signs) = ids.first() else {
             anyhow::bail!("no ed25519 key found in {}", path.display());
-        }
-        // A server that was started before the import made one of its own.
-        sqlx::query("UPDATE server_signing_keys SET expired_ts = $1 WHERE expired_ts IS NULL AND key_id <> ALL($2)")
-            .bind(self.now).bind(&ids).execute(&self.dst).await?;
-        println!("signing keys: {}", ids.len());
+        };
+        // Synapse signs with the first one. The others are earlier ones, and so is the one that a
+        // server made which was started before the import.
+        sqlx::query("UPDATE server_signing_keys SET expired_ts = CASE WHEN key_id <> $1 THEN COALESCE(expired_ts, $2) END")
+            .bind(signs).bind(self.now).execute(&self.dst).await?;
+        println!("signing keys: {}, of which {signs} signs", ids.len());
         Ok(())
     }
 
@@ -1842,7 +1845,7 @@ fn _room_id_check(s: &str) -> Option<OwnedRoomId> {
 mod tests {
     use std::collections::HashMap;
 
-    use asaroton_store::{MediaStore as _, PostgresStore};
+    use asaroton_store::{KeyStore as _, MediaStore as _, PostgresStore};
     use sqlx::postgres::PgPoolOptions;
 
     use super::{Importer, check_version, key_in_document, to_jsonb};
@@ -1900,6 +1903,48 @@ mod tests {
         importer.freeze_of_unauthenticated_media(Some(600)).await?;
         assert_eq!(store.legacy_media_frozen_since(9000).await?, 500);
         importer.src.close().await;
+        Ok(())
+    }
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn the_first_key_in_the_file_signs(pool: sqlx::PgPool) -> anyhow::Result<()> {
+        let mut importer = Importer {
+            src: pool.clone(),
+            dst: pool.clone(),
+            server_name: "test".into(),
+            media_dir: std::path::PathBuf::new(),
+            now: 1000,
+            active_users: Vec::new(),
+            rooms: Vec::new(),
+            unknown_rooms: Vec::new(),
+            rules: HashMap::new(),
+        };
+        let store = PostgresStore::from_pool(pool);
+        let made_here: ruma::OwnedServerSigningKeyId = "ed25519:made_here".try_into()?;
+        store
+            .try_initialize_local_signing_key(&made_here, "seed", 500)
+            .await?;
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("signing.key");
+        std::fs::write(&file, "ed25519 b_new seed1\ned25519 a_old seed2\n")?;
+        // The same copy once more changes nothing.
+        for now in [1000, 2000] {
+            importer.now = now;
+            importer.signing_key(&file).await?;
+            let keys = store.local_signing_keys().await?;
+            let keys: Vec<_> = keys
+                .iter()
+                .map(|k| (k.key_id.as_str(), k.created_ts, k.expired_ts))
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    ("ed25519:a_old", 0, Some(1000)),
+                    ("ed25519:b_new", 0, None),
+                    ("ed25519:made_here", 500, Some(1000)),
+                ]
+            );
+        }
         Ok(())
     }
 

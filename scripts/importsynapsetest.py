@@ -39,6 +39,8 @@ And what is easily forgotten:
   * a room of a version that this server does not know is left out, and named (tracker #756);
   * on PostgreSQL the server was started once before the import: it has Synapse's signing key then,
     and not the one that it made (tracker #772);
+  * of two signing keys the one signs with which Synapse signed, and the other is published as an
+    earlier one (tracker #796);
   * the import says how much it left behind;
   * the database of a Synapse that is too old is refused before anything is written (tracker #758).
 
@@ -734,8 +736,11 @@ def verify(hs, left, key, where):
                     "identifier": {"type": "m.id.user", "user": "alice"}})
     say(login["user_id"] == left["alice"], "the password logs in")
     with urllib.request.urlopen(hs.fed + "/_matrix/key/v2/server", timeout=10) as answer:
-        keys = json.load(answer)["verify_keys"]
-    say(keys == {key[0]: {"key": key[1]}}, "Synapse's signing key")
+        keys = json.load(answer)
+    say(keys["verify_keys"] == {key[0]: {"key": key[1]}} and left["signed with"] == [key[0]],
+        f"the signing key is the one with which Synapse signed ({[*keys['verify_keys']]}, {left['signed with']})")
+    earlier = {key_id: old["key"] for key_id, old in keys["old_verify_keys"].items()}
+    say(left["other key"].items() <= earlier.items(), f"and its other one is published as an earlier one ({[*earlier]})")
 
 
 def run_import(source, data, kind, work, storages, name, services="", tried=None):
@@ -883,9 +888,9 @@ def main():
     (data / "homeserver.yaml").write_text(CONFIG)
     for service in ("bridge", "forgotten"):
         (data / f"{service}.yaml").write_text(registration(service))
-    seed = SigningKey.generate()
-    key = ("ed25519:a_lab", fedlab.b64(seed.verify_key.encode()))
-    (data / "signing.key").write_text(f"ed25519 a_lab {fedlab.b64(seed.encode())}\n")
+    seed, other = SigningKey.generate(), SigningKey.generate()
+    key = ("ed25519:b_new", fedlab.b64(seed.verify_key.encode()))
+    (data / "signing.key").write_text(f"ed25519 b_new {fedlab.b64(seed.encode())}\ned25519 a_old {fedlab.b64(other.encode())}\n")
     there = fedlab.Peer("there")
     there.destination = NAME
     resident = Resident(None, there)
@@ -904,6 +909,9 @@ def main():
             places(source, left)
             docker("stop", source.container)
             stopped()
+            left["other key"] = {"ed25519:a_old": fedlab.b64(other.verify_key.encode())}
+            left["signed with"] = subprocess.check_output(["psql", "-qXAt", source.database, "-c", f"""SELECT
+                jsonb_object_keys(json::jsonb->'signatures'->'{NAME}') FROM event_json WHERE event_id = '{left["first"]}'"""], text=True).split()
             work = root / "too old"
             work.mkdir()
             too_old(source, data, str(work), storages)

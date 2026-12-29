@@ -33,13 +33,16 @@ async fn check_initial_signing_key(store: &dyn asaroton_store::KeyStore) {
         [retired.clone(), winner.clone()]
     );
 
-    let imported = LocalSigningKey {
+    // Of the same time, in the order of the bytes of their IDs.
+    let [second, first] = ["ed25519:imported", "ed25519:Imported"].map(|id| LocalSigningKey {
         created_ts: 5,
-        ..candidate("ed25519:imported")
-    };
-    store.add_local_signing_key(imported.clone()).await.unwrap();
+        ..candidate(id)
+    });
+    for key in [&second, &first] {
+        store.add_local_signing_key(key.clone()).await.unwrap();
+    }
     assert_eq!(
         store.local_signing_keys().await.unwrap(),
-        [retired, winner, imported]
+        [retired, winner, first, second]
     );
 }
