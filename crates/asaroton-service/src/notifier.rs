@@ -3,7 +3,11 @@
 //! A single broadcast channel carries small notifications; waiters filter for the rooms and
 //! users they care about. This is simple and correct; sharding per user can come later.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::Arc,
+    time::Duration,
+};
 
 use ruma::{OwnedRoomId, OwnedUserId, UserId};
 use tokio::{
@@ -14,7 +18,8 @@ use tokio::{
 use crate::{Error, Result, Services};
 
 /// Who shares a room with a user is listed when the database has fewer rows of them than this.
-/// The list stays in memory as long as somebody has yet to see the notification.
+/// The list stays in memory as long as somebody has yet to see the notification, and the channel
+/// has room for thousands of those.
 const MOST_NEAR: usize = 5000;
 
 /// Something happened that a sync loop may care about.
@@ -46,7 +51,11 @@ pub struct UserNews {
     users: Vec<OwnedUserId>,
     /// This server's users in the rooms of those users, or `None` when they are too many to list.
     /// The first sync that has to know asks the database, for all that wait.
-    near: OnceCell<Option<HashSet<OwnedUserId>>>,
+    ///
+    /// It is a hash of each, sorted: a tenth of the memory of the IDs. Two users can have the same
+    /// one. Then a sync wakes for nothing, and what it tells it reads for itself; nobody who is in
+    /// the list can be missed.
+    near: OnceCell<Option<Box<[u64]>>>,
 }
 
 impl From<Vec<OwnedUserId>> for UserNews {
@@ -66,6 +75,8 @@ impl From<OwnedUserId> for UserNews {
 #[derive(Clone, Debug)]
 pub struct Notifier {
     tx: broadcast::Sender<Arc<Notification>>,
+    /// For [`UserNews::near`].
+    hasher: RandomState,
 }
 
 impl Default for Notifier {
@@ -84,7 +95,8 @@ impl Notifier {
             .filter(|&n| n > 0)
             .unwrap_or(4096);
         let (tx, _rx) = broadcast::channel(capacity);
-        Self { tx }
+        let hasher = RandomState::new();
+        Self { tx, hasher }
     }
 
     /// Publish; dropped silently when nobody listens.
@@ -159,15 +171,21 @@ impl Services {
         if news.users.iter().any(|about| about == user) {
             return Ok(true);
         }
+        let hash = |user: &UserId| self.notifier.hasher.hash_one(user.as_str());
         let ask = || async {
             let (store, here) = (&self.store, &self.config.server_name);
             let most = i64::try_from(MOST_NEAR).unwrap_or(i64::MAX);
             let near = store.sharing_rooms_with_on(&news.users, here, most);
             let near = near.await?;
-            Ok::<_, Error>((near.len() < MOST_NEAR).then(|| near.into_iter().collect()))
+            Ok::<_, Error>((near.len() < MOST_NEAR).then(|| {
+                let mut near: Vec<u64> = near.iter().map(|user| hash(user)).collect();
+                near.sort_unstable();
+                near.dedup();
+                near.into_boxed_slice()
+            }))
         };
         if let Some(near) = news.near.get_or_try_init(ask).await? {
-            return Ok(near.contains(user));
+            return Ok(near.binary_search(&hash(user)).is_ok());
         }
         let rooms = self.store.rooms_for_user(user, "join").await?;
         let sharing = self.store.joined_to_any(&news.users, &rooms).await?;
