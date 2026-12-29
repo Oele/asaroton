@@ -126,7 +126,8 @@ impl Limiter {
     }
 }
 
-/// Which bucket a request draws from, if any.
+/// Which bucket a request draws from, if any. A `HEAD` goes to the handler of the `GET`, so it
+/// counts as one.
 fn classify(method: &Method, path: &str) -> Option<Class> {
     let rest = path.strip_prefix("/_matrix/client/")?;
     // Skip the version segment (`v3`, `r0`, `unstable`, `v1`), and after `unstable` the
@@ -139,6 +140,10 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
             tail
         }
         _ => rest,
+    };
+    let method = match *method {
+        Method::HEAD => &Method::GET,
+        _ => method,
     };
     match *method {
         Method::GET
@@ -653,6 +658,52 @@ mod tests {
         ] {
             let class = classify(&Method::GET, directory);
             assert_eq!(class, Some(Class::Directory), "{directory}");
+        }
+    }
+
+    #[test]
+    fn a_head_counts_as_the_get() {
+        // A path of every class that goes by the path.
+        let rest = "v3/publicRooms v1/room_summary/!a:b unstable/im.nheko.summary/rooms/!a:b/summary \
+                    v1/rooms/!a:b/timestamp_to_event v3/login v3/register \
+                    v1/register/m.login.registration_token/validity \
+                    v3/register/email/requestToken v3/add_threepid/email/submit_token \
+                    v3/rooms/!a:b/send/m.room.message/1 v3/rooms/!a:b/redact/$e/1 \
+                    v3/pushers/set v3/presence/@a:b/status v3/profile/@a:b/displayname \
+                    v3/keys/signatures/upload unstable/org.matrix.msc2278/media/a.example/b \
+                    v3/join/!a:b v3/rooms/!a:b/invite v3/sync";
+        let mut classes = HashSet::new();
+        for rest in rest.split(' ') {
+            let path = format!("/_matrix/client/{rest}");
+            let get = classify(&Method::GET, &path);
+            assert_eq!(classify(&Method::HEAD, &path), get, "{path}");
+            let writes = [Method::POST, Method::PUT, Method::DELETE];
+            classes.extend(writes.iter().filter_map(|method| classify(method, &path)));
+            classes.extend(get);
+        }
+        // All but those that the handler counts.
+        for class in [
+            Class::Login,
+            Class::Register,
+            Class::Code,
+            Class::Message,
+            Class::Join,
+            Class::Invite,
+            Class::Signature,
+            Class::Pusher,
+            Class::Presence,
+            Class::Profile,
+            Class::Moment,
+            Class::Directory,
+        ] {
+            assert!(classes.contains(&class), "{class:?}");
+        }
+        for path in [
+            "/_matrix/client/v3/publicRooms",
+            "/_matrix/client/v1/rooms/!a:b/timestamp_to_event",
+            "/_matrix/client/v1/register/m.login.registration_token/validity",
+        ] {
+            assert!(classify(&Method::HEAD, path).is_some(), "{path}");
         }
     }
 

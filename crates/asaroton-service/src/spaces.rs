@@ -25,6 +25,8 @@ const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 /// How long other servers may take together to say something of one room.
 const ROOM_TIME: Duration = Duration::from_secs(10);
+/// How many other servers are asked about one room at most, whoever names them.
+const MOST_ASKED: usize = 10;
 
 /// How long a page of `/hierarchy` may take before it is given as far as it is. At least one more
 /// room is known by then.
@@ -246,15 +248,14 @@ fn summary_of_stripped(room_id: &RoomId, stripped: &[Value]) -> Value {
 impl Services {
     /// The servers that can tell `user` about a room that this server is not in, the likeliest
     /// first: those in `via`, the inviter's, the one in the room's ID, those that the
-    /// invitation names, and those that were in it when the last of our users left.
+    /// invitation names, and those that were in it when the last of our users left. The first
+    /// [`MOST_ASKED`] of them.
     async fn servers_to_ask(
         &self,
         user: Option<&UserId>,
         room_id: &RoomId,
         via: &[OwnedServerName],
     ) -> Result<Vec<OwnedServerName>> {
-        /// Those that the caller names are no fewer for it.
-        const MOST: usize = 10;
         let mut servers = via.to_vec();
         if let Some(user) = user
             && let Some(membership) = self.store.get_membership(room_id, user).await?
@@ -274,10 +275,7 @@ impl Services {
         }
         servers.extend(room_id.server_name().map(ToOwned::to_owned));
         servers.extend(self.store.servers_in_room(room_id).await?);
-        let mut seen = BTreeSet::from([self.config.server_name.clone()]);
-        servers.retain(|server| seen.insert(server.clone()));
-        servers.truncate(via.len().max(MOST));
-        Ok(servers)
+        Ok(first_to_ask(servers, &self.config.server_name))
     }
 
     /// What `user` may see of a room that this server is not in, and its children: what other
@@ -771,6 +769,34 @@ pub fn acl_permits(acl: &Value, server: &ServerName) -> bool {
         patterns.any(|p| acl_glob(p, host))
     };
     !names("deny") && names("allow")
+}
+
+/// The first of these servers, each once and `ours` not among them.
+fn first_to_ask(mut servers: Vec<OwnedServerName>, ours: &ServerName) -> Vec<OwnedServerName> {
+    let mut seen = BTreeSet::from([ours.to_owned()]);
+    servers.retain(|server| seen.insert(server.clone()));
+    servers.truncate(MOST_ASKED);
+    servers
+}
+
+#[cfg(test)]
+mod asking_tests {
+    use ruma::{OwnedServerName, server_name};
+
+    use super::{MOST_ASKED, first_to_ask};
+
+    #[test]
+    fn the_first_servers_are_asked_each_once() {
+        let named = |n: usize| OwnedServerName::try_from(format!("s{n}.example")).unwrap();
+        let ours = server_name!("ours.example");
+        let few = vec![named(2), ours.to_owned(), named(1), named(2)];
+        assert_eq!(first_to_ask(few, ours), [named(2), named(1)]);
+        // The same ones, and ours, take no place away.
+        let mut many = vec![ours.to_owned(), named(0), named(0)];
+        many.extend((0..100).map(named));
+        let asked = first_to_ask(many, ours);
+        assert_eq!(asked, (0..MOST_ASKED).map(named).collect::<Vec<_>>());
+    }
 }
 
 #[cfg(test)]
