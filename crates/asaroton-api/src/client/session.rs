@@ -91,7 +91,7 @@ pub async fn login(
                 Some(UserIdentifier::Matrix(m)) => m.user.clone(),
                 _ => return Err(Error::bad_json("Missing user identifier.")),
             };
-            let user_id = services.resolve_user_identifier(&ident).await?;
+            let user_id = services.appservice_user_identifier(&ident).await?;
             let account = services
                 .ensure_appservice_user(&appservice, &user_id)
                 .await?;

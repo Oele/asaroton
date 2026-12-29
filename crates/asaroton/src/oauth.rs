@@ -1003,6 +1003,11 @@ mod tests {
             ("tWin", "two"),
             ("BOB", "old"),
             ("bob", "new"),
+            ("Dora", "old"),
+            ("dora", "new"),
+            ("Ann", "new"),
+            ("ann", "old"),
+            ("Eve", "old"),
         ] {
             let user = asaroton_store::NewUser {
                 user_id: ruma::OwnedUserId::try_from(format!("@{name}:example.org"))?,
@@ -1013,6 +1018,10 @@ mod tests {
                 appservice_id: None,
             };
             services.store.create_user(user).await?;
+        }
+        for closed in ["Dora", "ann", "Eve"] {
+            let closed = ruma::OwnedUserId::try_from(format!("@{closed}:example.org"))?;
+            services.deactivate(&closed, false).await?;
         }
         let host = AsarotonHost {
             services,
@@ -1035,6 +1044,13 @@ mod tests {
             ("bob", "new", Some("@bob:example.org")),
             ("BOB", "old", Some("@BOB:example.org")),
             ("BOB", "new", None),
+            // One that is deactivated is in nobody's way, unless its whole ID is typed.
+            ("Dora", "new", Some("@dora:example.org")),
+            ("DORA", "new", Some("@dora:example.org")),
+            ("@Dora:example.org", "new", None),
+            ("ann", "new", Some("@Ann:example.org")),
+            ("@ANN:example.org", "new", Some("@Ann:example.org")),
+            ("eve", "old", None),
         ] {
             let found = host.check_password(typed, password).await?;
             assert_eq!(found.map(|user| user.user_id).as_deref(), who, "{typed}");

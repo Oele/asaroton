@@ -551,13 +551,26 @@ impl Services {
     /// Resolve a login identifier (`@user:server` or bare localpart) to a local user ID: that of
     /// the account with exactly this name, or else of the only one with this name in another
     /// case, or of the one in lower case if there are several. When there is none, a bare name is
-    /// taken in lower case.
+    /// taken in lower case. An account that is deactivated counts only where no other has the name,
+    /// or where its whole ID is typed.
     pub async fn resolve_user_identifier(&self, ident: &str) -> Result<OwnedUserId> {
         let bare = !ident.starts_with('@');
         let typed = self.typed_user_identifier(ident)?;
         let mut accounts = self.store.users_in_any_case(&typed).await?;
         if accounts.is_empty() && bare {
             return self.typed_user_identifier(&ident.to_lowercase());
+        }
+        if accounts.len() > 1 && (bare || !accounts.contains(&typed)) {
+            let mut active = Vec::new();
+            for id in &accounts {
+                let account = self.store.get_user(id).await?;
+                if account.is_some_and(|account| !account.is_deactivated) {
+                    active.push(id.clone());
+                }
+            }
+            if !active.is_empty() {
+                accounts = active;
+            }
         }
         if accounts.contains(&typed) {
             return Ok(typed);
@@ -566,6 +579,17 @@ impl Services {
             accounts.retain(|id| !id.localpart().contains(|c: char| c.is_ascii_uppercase()));
         }
         Ok(accounts.pop().unwrap_or(typed))
+    }
+
+    /// The user that an application service names. The case may tell its users apart, so a whole ID
+    /// is that user and no other. A bare name is that of the account with exactly this name, or
+    /// else it is taken in lower case, as when the service registers it.
+    pub async fn appservice_user_identifier(&self, ident: &str) -> Result<OwnedUserId> {
+        let typed = self.typed_user_identifier(ident)?;
+        if ident.starts_with('@') || self.store.user_exists(&typed).await? {
+            return Ok(typed);
+        }
+        self.typed_user_identifier(&ident.to_lowercase())
     }
 
     fn typed_user_identifier(&self, ident: &str) -> Result<OwnedUserId> {

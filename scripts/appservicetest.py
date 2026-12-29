@@ -194,7 +194,7 @@ def user_namespaces(hs, token):
 
     def login(name, who):
         st, r = hs.req("POST", f"{API}/login", {"type": "m.login.application_service", "identifier": {"type": "m.id.user", "user": name}}, who)
-        return st, r.get("errcode")
+        return st, r.get("errcode") or r.get("user_id")
 
     for do, how, status in [(register, "register", 400), (act, "act as", 403), (login, "log in as", 403)]:
         name = f"bridged_to_{do.__name__}"
@@ -205,7 +205,13 @@ def user_namespaces(hs, token):
     got = act("bridgebot", LOGGER)
     check(got == (403, "M_EXCLUSIVE"), f"nor does it make the other's own user {got}")
     got = [act("bridgebot", BRIDGE), act("bridgebot", LOGGER), act("bridged_to_act", LOGGER), login("bridged_to_login", LOGGER)]
-    check(got == [(200, None)] * 4, f"once they are there it can act as those, being in its namespaces too {got}")
+    check(got == [(200, None)] * 3 + [(200, user("bridged_to_login"))], f"once they are there it can act as those, being in its namespaces too {got}")
+    # A name of a network can have capitals, and there the case may matter.
+    assert register("bridged_nick", BRIDGE) == (200, None)
+    names = "bridged_Nick", user("bridged_Nick"), "bridged_Nick", "bridged_nick", user("bridged_NICK")
+    got = [login(name, BRIDGE) for name in names]
+    expected = [(200, user(name)) for name in ("bridged_nick", "bridged_Nick", "bridged_Nick", "bridged_nick", "bridged_NICK")]
+    check(got == expected, f"a service logs in as the user whose ID it gives, and not as one in another case {got}")
     got = [register("guest_of_both", LOGGER), register("logged_a", LOGGER), act("guest_of_both", BRIDGE), act("logged_a", BRIDGE)]
     check(got == [(200, None)] * 3 + [(403, "M_EXCLUSIVE")], f"a shared namespace is for both, and nobody's else for its own {got}")
 

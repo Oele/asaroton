@@ -283,8 +283,9 @@ along; one whose time has passed is sent when Asaroton starts. An email address 
 `asaroton.toml` has an `[email]` section. An account from the time when names could have
 capitals signs in with its name in any case, and nobody else can register that name. Where two
 accounts have names that differ only in that, each signs in with exactly its own, and a name typed
-in another way is that of the one in lower case, if there is one. Uploads come
-along whoever made them, since a picture stays in its room when the account that sent it is
+in another way is that of the one in lower case, if there is one. A deactivated account does not
+count there when the other is active. Uploads come along
+whoever made them, since a picture stays in its room when the account that sent it is
 deactivated. Clients can finish a pending upload at its original MXC URI within Asaroton's
 24-hour window, measured from the time the client reserved the ID on Synapse.
 The comparison script checks each user's counts of pending and completed uploads. Uploads that
