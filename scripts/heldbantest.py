@@ -167,7 +167,8 @@ def run(hs, peers):
     it.there.push(it.there.member(it.bob, "ban", it.mal, auth=there))
     invited = it.does(it.carl, "invite", it.mal, prevs=[left])
     check(it.in_state() == invited, "somebody who does not know of the ban invites them")
-    it.does(it.mal, "join", by=it.server)
+    # With nothing after it: what others write on top of it would bring it into the state.
+    it.there.push(it.there.member(it.mal, "join", by=it.server))
     check(it.in_state() == invited, "who was banned does not come in by that")
     check(not it.hears(it.mal, "invited") and it.hears(it.pal, "somebody else"), "nor are they heard")
 
