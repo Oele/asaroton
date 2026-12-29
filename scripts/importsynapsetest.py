@@ -16,6 +16,7 @@ And what is easily forgotten:
     that was forgotten and joined again is there;
   * the email address signs in, and the link to a sign-in provider that the configuration names is
     there; the picture that a deactivated account put in a room is too;
+  * a password signs in also when Synapse hashed another form of it than was typed (tracker #757);
   * what a ban hid in a room stays hidden;
   * an account that waits for approval is locked, and an administrator can let it in;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
@@ -135,6 +136,7 @@ client_id = "matrix"
 """
 LATER = "$" + "L" * 43
 STRANGE = "org.matrix.msc3757.11"
+SPELLED = "cafe\u0301 5 \u00b5m\u00b2"
 DEHYDRATED = "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device"
 
 
@@ -360,13 +362,14 @@ def accounts(server, there, left):
         answer = json.loads(raw(server, "POST", "/_matrix/media/v3/upload?filename=picture.png", token, data))
         return answer["content_uri"].removeprefix("mxc://")
 
-    names = ("carol", "dora", "lena", "sven", "shady", "robot", "wendy")
+    names = ("carol", "dora", "lena", "sven", "shady", "robot", "wendy", "nora")
     left.update({name: server.register(name) for name in names})
     account = lambda name: q(left[name][0])
     admin("PUT", f"/v2/users/{account('carol')}", {
         "threepids": [{"medium": "email", "address": "carol@example.org"}, {"medium": "msisdn", "address": "31600000000"}],
         "external_ids": [{"auth_provider": "oidc-work", "external_id": "carol-1"},
                          {"auth_provider": "saml", "external_id": "carol-2"}]})
+    admin("PUT", f"/v2/users/{account('nora')}", {"password": SPELLED})
     admin("PUT", f"/v2/users/{account('lena')}", {"locked": True})
     admin("PUT", f"/v1/suspend/{account('sven')}", {"suspend": True})
     sql(server, f"UPDATE users SET approved = false WHERE name = '{left['wendy'][0]}'")
@@ -588,6 +591,9 @@ def verify_accounts(hs, left, say):
     status, answer = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": "pwpwpwpw", "identifier": {
         "type": "m.id.thirdparty", "medium": "email", "address": "carol@example.org"}})
     say(status == 200 and answer["user_id"] == left["carol"][0], f"the email address logs in ({status} {answer.get('error')})")
+    got = [hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": password, "identifier": {
+        "type": "m.id.user", "user": "nora"}})[0] for password in ("cafe 5 um2", SPELLED, SPELLED)]
+    say(got == [403, 200, 200], f"a password with letters that can be written in several ways logs in, again and again ({got})")
     links = about("carol")["external_ids"]
     say(links == [{"auth_provider": ISSUER, "external_id": "carol-1"}], f"the link to the sign-in provider ({links})")
     refused = {name: hs.req("POST", "/_matrix/client/v3/createRoom", {}, left[name][1])[1].get("errcode") for name in ("lena", "sven")}

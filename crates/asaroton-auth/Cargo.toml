@@ -28,6 +28,7 @@ dashmap.workspace = true
 parking_lot.workspace = true
 sha2.workspace = true
 reqwest.workspace = true
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 # Tests against a real store: `#[sqlx::test]` databases from `DATABASE_URL`.
