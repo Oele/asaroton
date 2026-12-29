@@ -10,6 +10,8 @@ and its sender has the power for it. On a throwaway server with mock servers:
     of that server say is shown, and the state stays as it is;
   * so it is after a restart, and who was banned does not come in through this server;
   * a ban that a client brought by reading back, and that is not held, is held from the next gap on;
+    one that was pushed from the next time on that the server looks at it by itself;
+  * an invitation by somebody who does not know of the ban does not end this;
   * after a kick or an unban they are shown again once they come back, also through this server;
   * a ban by somebody without the power for it does not count;
   * once the member event can be checked, the ban is in the state;
@@ -120,8 +122,12 @@ def run(hs, peers):
     check(wait_for(lambda: gap.there.said() and stored(), 15), "a client that reads back brings the ban")
     hs.stop()
     changed("DELETE FROM held_bans")
+    due = changed(f"UPDATE events_awaiting_auth SET next_try_ts = 0 WHERE event_id = '{ban}'")
     hs.start()
-    check(gap.hears(gap.mal, "not held"), "who was banned is heard while nothing is held")
+    check(due == 1 and gap.hears(gap.mal, "not held"), "who was banned is heard while nothing is held")
+    held = lambda: hs.query(f"SELECT event_id FROM held_bans WHERE event_id = '{ban}'")
+    check(wait_for(held, 25 * RETRY_SECS), "a ban that was pushed is held once it is looked at again")
+    check(not it.hears(it.mal, "looked at again") and it.hears(it.pal, "hello again"), "and who was banned is not heard any more")
     gap.there.say(gap.bob, "in the next gap")
     gap.there.after_gap(gap.bob)
     check(wait_for(lambda: "pushed" in gap.there.said()[-1:], 4 * PATIENCE), "the room goes on after another gap")
@@ -152,6 +158,19 @@ def run(hs, peers):
     it.server.join(hs.fed, it.there.room_id, "mal")
     check(it.hears(it.mal, "back again"), "but is after a join through this server")
 
+    print("-- an invitation after a ban")
+    it = case()
+    # Here they left, on another server they changed their name and were banned.
+    left = it.there.member(it.mal, "leave", prevs=[it.old], by=it.server)
+    it.there.push(left)
+    there = {**it.state, (MEMBER, it.mal): it.renamed}
+    it.there.push(it.there.member(it.bob, "ban", it.mal, auth=there))
+    invited = it.does(it.carl, "invite", it.mal, prevs=[left])
+    check(it.in_state() == invited, "somebody who does not know of the ban invites them")
+    it.does(it.mal, "join", by=it.server)
+    check(it.in_state() == invited, "who was banned does not come in by that")
+    check(not it.hears(it.mal, "invited") and it.hears(it.pal, "somebody else"), "nor are they heard")
+
     print("-- what does not count")
     it = case()
     it.does(it.carl, "ban", it.mal)
@@ -179,7 +198,7 @@ def with_new_key(server):
     return keys
 
 
-NAMES = [f"s{n}" for n in range(7)]
+NAMES = [f"s{n}" for n in range(8)]
 
 if __name__ == "__main__":
     run_lab(["far", *NAMES], run, f"unchecked_event_retry_secs = {RETRY_SECS}")

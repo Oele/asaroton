@@ -1216,10 +1216,12 @@ impl Federation {
         if let Some(event) = member_event {
             match &outcome {
                 Ok(Outcome::Accepted) => self.was_accepted(&event).await,
-                Ok(Outcome::Rejected(_)) | Err(Error::Rejected(_) | Error::Waits(_)) => {
+                // A join after a kick that is held is soft-failed itself.
+                Ok(Outcome::Rejected(_) | Outcome::SoftFailed)
+                | Err(Error::Rejected(_) | Error::Waits(_)) => {
                     self.weigh_member_event(&event, rules).await;
                 }
-                Ok(Outcome::SoftFailed | Outcome::AlreadyKnown) | Err(_) => {}
+                Ok(Outcome::AlreadyKnown) | Err(_) => {}
             }
         }
         outcome

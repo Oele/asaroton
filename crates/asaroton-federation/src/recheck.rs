@@ -270,6 +270,9 @@ impl Federation {
             if !tried {
                 return self.leave_for_next_round(row).await;
             }
+            // A ban can be on the list from before it was held, or the database failed then.
+            self.weigh_member_events(room_id, vec![pdu.clone()], &rules)
+                .await;
             if self.wait_or_give_up(row).await? {
                 tracing::warn!(
                     event_id = %row.event_id, %room_id, sender = %pdu.sender(), error = %last_error,
@@ -288,6 +291,10 @@ impl Federation {
             .states_and_auth_events(via, &pdu, &rules, allowance)
             .await;
         round.note(via, since, &states);
+        if states.is_err() {
+            self.weigh_member_events(room_id, vec![pdu.clone()], &rules)
+                .await;
+        }
         let states = states?;
         let arrival = Arrival::Fetched {
             states: &states,

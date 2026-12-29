@@ -1,6 +1,6 @@
 //! A ban that cannot come into the state of the room yet counts for what its user says.
 
-use asaroton_core::{Pdu, state::StateMap};
+use asaroton_core::{Pdu, policy::KEY_ID, state::StateMap};
 use ruma::{
     EventId, OwnedEventId, UInt, UserId, api::client::room::create_room::v3::RoomPreset,
     events::StateEventType, user_id,
@@ -278,4 +278,137 @@ async fn what_cites_a_ban_comes_after_it(pool: sqlx::PgPool) {
     room.is_set_aside(&back, &state).await;
     assert_eq!(room.held().await, None);
     assert!(room.hears(mal(), &state).await);
+}
+
+/// Where a ban is known nobody can invite its user. Here somebody can who does not know of it.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn an_invitation_ends_a_kick_and_no_ban(pool: sqlx::PgPool) {
+    let (mut room, state) = room(pool).await;
+    (room.does(mal(), MEMBER, mal().as_str(), &is("leave"))).await;
+    let left = room.state().await;
+    let (_, there) = renamed(&mut room, &state);
+    let ban = room.makes(bob(), mal(), &is("ban"), &there);
+    let banned = having(&state, mal(), ban.event_id());
+    let unban = room.makes(bob(), mal(), &is("leave"), &banned);
+    room.is_set_aside(&ban, &left).await;
+    (room.does(pal(), MEMBER, mal().as_str(), &is("invite"))).await;
+    let invited = room.state().await;
+    let join = room.makes(mal(), mal(), &is("join"), &invited);
+    let outcome = room.after_gap(&join, &invited).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
+    assert_eq!(room.state().await, invited);
+    // So it is for one that is looked at only now.
+    let store = &room.fed.services.store;
+    let held = store.held_ban(&room.id, mal()).await.unwrap().unwrap();
+    store.let_go_of_ban(&held).await.unwrap();
+    assert_eq!(room.held().await, None);
+    room.is_set_aside(&ban, &left).await;
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
+    // The unban is older than the invitation.
+    room.is_set_aside(&unban, &left).await;
+    assert_eq!(room.held().await, None);
+    let join = room.makes(mal(), mal(), &is("join"), &invited);
+    let outcome = room.after_gap(&join, &invited).await;
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+}
+
+/// The other servers took it while its sender had the power for it.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn one_that_only_the_state_now_does_not_allow_goes_on(pool: sqlx::PgPool) {
+    let (mut room, state) = room(pool).await;
+    let (member, there) = renamed(&mut room, &state);
+    let ban = room.makes(bob(), mal(), &is("ban"), &there);
+    room.is_set_aside(&ban, &state).await;
+    let levels = json!({ "users": { room.alice.as_str(): 100, pal().as_str(): 50 } });
+    room.alice_sets(LEVELS, levels).await;
+    room.in_gap(member, &mut state.clone()).await;
+    let outcome = room.after_gap(&ban, &there).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
+    // What the user does does not end it.
+    let named = json!({ "membership": "join", "displayname": "mal" });
+    let other = room.makes(mal(), mal(), &named, &state);
+    let mut branch = state.clone();
+    room.in_gap(other.clone(), &mut branch).await;
+    assert!(room.hears(pal(), &branch).await);
+    let now = room.holds(MEMBER, mal().as_str()).await;
+    assert_eq!(now.as_deref(), Some(other.event_id()));
+    assert!(!room.hears(mal(), &branch).await);
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
+    // Somebody with the power for it does.
+    (room.does(pal(), MEMBER, mal().as_str(), &is("leave"))).await;
+    let left = room.state().await;
+    let join = room.makes(mal(), mal(), &is("join"), &left);
+    let outcome = room.after_gap(&join, &left).await;
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+    assert_eq!(room.held().await, None);
+}
+
+/// After a kick that was judged too late the user comes back as after another one.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn who_comes_back_after_such_a_kick_is_heard(pool: sqlx::PgPool) {
+    let (mut room, state) = room(pool).await;
+    let (member, there) = renamed(&mut room, &state);
+    let kick = room.makes(bob(), mal(), &is("leave"), &there);
+    room.is_set_aside(&kick, &state).await;
+    let levels = json!({ "users": { room.alice.as_str(): 100 } });
+    room.alice_sets(LEVELS, levels).await;
+    room.in_gap(member, &mut state.clone()).await;
+    let outcome = room.after_gap(&kick, &there).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert!(!room.hears(mal(), &there).await);
+    let kicked = having(&state, mal(), kick.event_id());
+    let join = room.makes(mal(), mal(), &is("join"), &kicked);
+    let outcome = room.after_gap(&join, &kicked).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert_eq!(room.held().await, None);
+    assert!(
+        room.hears(mal(), &having(&state, mal(), join.event_id()))
+            .await
+    );
+}
+
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn who_is_held_bans_nobody(pool: sqlx::PgPool) {
+    let (mut room, _) = room(pool).await;
+    let users = json!({ room.alice.as_str(): 100, bob().as_str(): 50, pal().as_str(): 75 });
+    room.alice_sets(LEVELS, json!({ "users": users })).await;
+    let state = room.state().await;
+    let theirs = having(&state, bob(), gap());
+    let kick = room.makes(pal(), bob(), &is("leave"), &theirs);
+    room.is_set_aside(&kick, &state).await;
+    let (_, there) = renamed(&mut room, &state);
+    let ban = room.makes(bob(), mal(), &is("ban"), &there);
+    room.is_set_aside(&ban, &state).await;
+    assert!(room.held().await.is_none() && room.hears(mal(), &state).await);
+    assert!(!room.hears(bob(), &state).await);
+    // They come back, and the ban is looked at again.
+    let kicked = having(&state, bob(), kick.event_id());
+    let join = room.makes(bob(), bob(), &is("join"), &kicked);
+    room.is_set_aside(&join, &state).await;
+    room.is_set_aside(&ban, &state).await;
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
+    assert!(!room.hears(mal(), &state).await && room.hears(bob(), &state).await);
+}
+
+/// The policy server of the room is asked when the ban is judged.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn a_policy_server_has_to_have_signed_it(pool: sqlx::PgPool) {
+    let (mut room, _) = room(pool).await;
+    let name = room.remote.name.clone();
+    let key = json!({ "ed25519": room.remote.key.public_key_base64() });
+    let policy = json!({ "via": name, "public_keys": key });
+    room.alice_sets("m.room.policy", policy).await;
+    let state = room.state().await;
+    let (_, there) = renamed(&mut room, &state);
+    let ban = room.makes(bob(), mal(), &is("ban"), &there);
+    room.is_set_aside(&ban, &state).await;
+    assert_eq!(room.held().await, None);
+    // It signs the same as the server of the sender, here with the same key.
+    let object = serde_json::to_value(ban.raw()).unwrap();
+    let signature = object["signatures"][name.as_str()][room.remote.key.key_id().as_str()].as_str();
+    let ban = ban.with_signature(name.as_str(), KEY_ID, signature.unwrap().to_owned());
+    room.is_set_aside(&ban, &state).await;
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
 }

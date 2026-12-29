@@ -2,13 +2,18 @@
 //!
 //! A ban or a kick cites the member event that its user had by then. While that one is missing here,
 //! or nobody gives the key to check it with, the ban cannot come into the state of the room. Its own
-//! signature is good all the same, and its sender has the power for it. So it is held: the state
-//! stays as it is, and what that user sends is soft-failed from then on.
+//! signature is good all the same, and its sender has the power for it and is heard here. So it is
+//! held: the state stays as it is, and what that user sends is soft-failed from then on. In a room
+//! with a policy server it needs the signature of that one, which is not asked for here.
 //!
 //! This is over when somebody else gives the user another membership in the state here, when the ban
 //! is accepted, or when it is refused with all that it needs. An unban that waits after a ban takes
 //! its place as a kick does: its user is out, and free to come back. After a kick a later invitation
-//! ends this, as does a join that cites the kick, or a join through this server.
+//! ends this, as does a join that cites the kick, or a join through this server. After a ban an
+//! invitation does not: where the ban is known nobody can give one.
+//!
+//! Its sender can have lost the power for it by the time that it can be checked. Then it is
+//! soft-failed, and goes on being held: the other servers took it while they had that power.
 //!
 //! What the state says of a user of this server is known here: for them it decides alone.
 
@@ -17,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use asaroton_core::{Pdu, auth, canonical};
+use asaroton_core::{Pdu, auth, canonical, policy::needs_signature};
 use asaroton_service::rooms::power::StatePdus;
 use asaroton_store::{HeldBan, StoredEvent};
 use dashmap::DashMap;
@@ -52,6 +57,13 @@ fn member_place(user: &str) -> Place {
 fn membership_in(event: &Pdu) -> Option<String> {
     let content = event.content_as::<Value>().ok()?;
     Some(content["membership"].as_str()?.to_owned())
+}
+
+/// Whether somebody else gave the user this membership, for whom a ban or a kick is held. What the
+/// user does counts for nothing: it can come into the state by a branch. Nor does an invitation of
+/// somebody who is banned.
+fn is_by_another(member: &Pdu, user: &UserId, is_ban: bool) -> bool {
+    member.sender() != user && !(is_ban && membership_in(member).as_deref() == Some("invite"))
 }
 
 /// What a state has in the place of the user if this ban is in it.
@@ -141,8 +153,7 @@ impl Federation {
         };
         let member = now.get(member_place(user.as_str())).await?;
         let changed = member.map(Pdu::event_id) != ban.member_event.as_deref();
-        // What the user does counts for nothing: it can come into the state by a branch.
-        let by_another = member.is_some_and(|member| member.sender() != user);
+        let by_another = member.is_some_and(|member| is_by_another(member, user, ban.is_ban));
         let why = if changed && by_another {
             "the state has a newer membership"
         } else {
@@ -154,7 +165,9 @@ impl Federation {
                     "it was refused"
                 }
                 // The room was left and joined again, for one.
-                Some(_) if changed => "it was accepted, and the state is another one since",
+                Some(event) if changed && !event.soft_failed => {
+                    "it was accepted, and the state is another one since"
+                }
                 _ => return Ok(true),
             }
         };
@@ -250,7 +263,22 @@ impl Federation {
         if !links.await?.is_empty() {
             return Ok(());
         }
-        let mut depth = i64::try_from(u64::from(event.depth())).unwrap_or(i64::MAX);
+        let mut now = Places::now(self, room_id);
+        // What somebody sends who is held themselves is not heard, but it can be their own way back.
+        if event.sender() != user
+            && (self.has_held_ban(room_id, event.sender(), rules, &mut now)).await?
+        {
+            return Ok(());
+        }
+        // The policy server is asked when this is judged. Until then nothing says that it signs it.
+        if (now.policy().await?).is_some_and(|policy| {
+            needs_signature(event.event_type(), event.state_key())
+                && !policy.signed(event.raw(), rules)
+        }) {
+            return Ok(());
+        }
+        let depth_of = |event: &Pdu| i64::try_from(u64::from(event.depth())).unwrap_or(i64::MAX);
+        let mut depth = depth_of(event);
         let after = (held.as_ref()).filter(|ban| event.auth_events().contains(&ban.event_id));
         if let Some(ban) = after {
             // It comes later, whatever depth they were given.
@@ -264,7 +292,6 @@ impl Federation {
             Some(ban) => state_with(ban, rules)?,
             None => StatePdus::new(),
         };
-        let mut now = Places::now(self, room_id);
         if now.allow_with(&changes, event, rules).await?.is_err() {
             return Ok(());
         }
@@ -274,20 +301,23 @@ impl Federation {
                 None => Ok(()),
             };
         }
+        let is_ban = membership == "ban";
         let member = now.get(member_place(user.as_str())).await?;
         if member.is_some_and(|member| {
-            member.sender() != user
-                && (member.depth() > event.depth()
-                    || membership_in(member).as_deref() == Some("ban"))
+            is_by_another(member, &user, is_ban)
+                && (depth_of(member) > depth || membership_in(member).as_deref() == Some("ban"))
         }) {
-            // The state goes further than this.
-            return Ok(());
+            // The state goes further than this, and so than what is held before it.
+            return match held {
+                Some(ban) => (self.let_go_of(&ban, "the state has a newer membership")).await,
+                None => Ok(()),
+            };
         }
         let ban = HeldBan {
             room_id: room_id.to_owned(),
             user_id: user,
             event_id: id.to_owned(),
-            is_ban: membership == "ban",
+            is_ban,
             depth,
             member_event: member.map(|member| member.event_id().to_owned()),
         };

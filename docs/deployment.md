@@ -671,8 +671,10 @@ administration API shows none and finds nobody by them: look them up in MAS.
   cannot be checked, counts all the same for what that user sends: Asaroton does not show it. The
   log says so ("a ban or kick cannot come into the state of the room for now"). The user stays in
   the member list, and their server goes on getting what is sent in the room. This is over when the
-  ban is in the state or is refused, when somebody here gives the user another membership, and after
-  a kick or an unban when the user comes back. For users of this server the state alone decides.
+  ban is in the state or is refused, when somebody else than that user gives them another membership
+  (after a ban an invitation does not count), and after a kick or an unban when the user comes back.
+  In a room with a policy server only a ban or a kick that carries its signature counts like this.
+  For users of this server the state alone decides.
 - Once, from ten minutes after the first start of the version that brings it, Asaroton compares
   the state of each room that it shares with other servers with what one of them has: the state
   before an event which that server sent itself. It asks about one room at a time, with ten
