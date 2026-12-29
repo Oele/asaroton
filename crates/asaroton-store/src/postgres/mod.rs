@@ -95,6 +95,7 @@ mod oauth;
 mod room_turns;
 mod rooms;
 mod rtc;
+mod search;
 mod state;
 mod streams;
 mod thread_subscriptions;

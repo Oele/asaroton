@@ -306,23 +306,32 @@ impl Services {
             counted: false,
             ..page.clone()
         };
-        let mut seen = Vec::new();
+        let mut seen: Vec<StreamOrdering> = Vec::new();
         // What comes after as many as this is not on the page, whatever the other rooms have. It
         // goes up in steps, so that all pages of a search with few of them have the same count.
         let enough = page.offset.saturating_add(page.limit).min(MOST_MATCHES);
         let enough = enough.next_multiple_of(AT_ONCE);
         while query.offset < MOST_MATCHES && seen.len() < enough {
-            let (matches, _) = self.store.search_events(closed, &query).await?;
-            let last = matches.len() < AT_ONCE;
-            query.offset += matches.len();
-            for hit in matches {
-                if self.in_sight(&hit.event, user, sight).await? {
-                    seen.push(hit.event.stream_ordering);
+            let matches = self.store.search_event_ids(closed, &query).await?;
+            for ids in matches.chunks(AT_ONCE) {
+                if seen.len() >= enough {
+                    break;
+                }
+                let mut events = self.store.get_events(ids).await?;
+                let place = |event: &StoredEvent| ids.iter().position(|id| id == event.event_id());
+                events.sort_by_cached_key(place);
+                for event in events {
+                    if self.in_sight(&event, user, sight).await? {
+                        seen.push(event.stream_ordering);
+                    }
                 }
             }
-            if last {
+            if matches.len() < query.limit {
                 break;
             }
+            // Then the others at once: every search goes through all that match.
+            query.offset += query.limit;
+            query.limit = MOST_MATCHES - query.offset;
         }
         // How many more there are depends on what is between them that `user` may not see.
         seen.truncate(enough);

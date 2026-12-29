@@ -1,12 +1,12 @@
 //! Filtered search over positional word postings and opt-in substring text.
 
-use ruma::OwnedRoomId;
-use sqlx::{FromRow, MySql, QueryBuilder, Row, types::Json};
+use ruma::{OwnedEventId, OwnedRoomId};
+use sqlx::{FromRow, MySql, QueryBuilder, Row, mysql::MySqlRow, types::Json};
 
 use super::{MySqlStore, events::EVENT_COLUMNS, search_words};
 use crate::{
     Result, SearchFilter, SearchHit, SearchMode, SearchQuery, account_rows::SENT_BEFORE_ERASURE,
-    postgres::EventRow, types::substring_terms,
+    parse_ids, postgres::EventRow, types::substring_terms,
 };
 
 #[cfg(test)]
@@ -21,8 +21,44 @@ impl MySqlStore {
         room_ids: &[OwnedRoomId],
         query: &SearchQuery<'_>,
     ) -> Result<(Vec<SearchHit>, usize)> {
+        let rows = self.search_rows(room_ids, query, EVENT_COLUMNS).await?;
+        let mut hits = Vec::new();
+        let mut total = 0;
+        for row in rows {
+            total = row.try_get::<i64, _>("n")?;
+            if let Some(rank) = row.try_get::<Option<f64>, _>("score")? {
+                hits.push(SearchHit {
+                    event: EventRow::from_row(&row)?.try_into()?,
+                    rank,
+                });
+            }
+        }
+        Ok((hits, usize::try_from(total).unwrap_or(usize::MAX)))
+    }
+
+    /// The IDs of the events on the page that `search_events` gives, in its order.
+    pub async fn search_event_ids(
+        &self,
+        room_ids: &[OwnedRoomId],
+        query: &SearchQuery<'_>,
+    ) -> Result<Vec<OwnedEventId>> {
+        let column = "CONVERT(e.event_id USING utf8mb4) AS event_id";
+        let rows = self.search_rows(room_ids, query, column).await?;
+        let ids = rows.iter().map(|row| row.try_get("event_id"));
+        let ids: Vec<Option<String>> = ids.collect::<Result<_, sqlx::Error>>()?;
+        Ok(parse_ids(ids.into_iter().flatten().collect()))
+    }
+
+    /// The page with these columns of the events, their rank and how many there are in all: one
+    /// row without an event if the page is empty.
+    async fn search_rows(
+        &self,
+        room_ids: &[OwnedRoomId],
+        query: &SearchQuery<'_>,
+        columns: &str,
+    ) -> Result<Vec<MySqlRow>> {
         if room_ids.is_empty() {
-            return Ok((vec![], 0));
+            return Ok(vec![]);
         }
         let without_words = query.term.trim().is_empty();
         let groups = if query.mode == SearchMode::Substring {
@@ -39,7 +75,7 @@ impl MySqlStore {
                 .collect()
         };
         if !without_words && groups.is_empty() && patterns.is_empty() {
-            return Ok((vec![], 0));
+            return Ok(vec![]);
         }
 
         // The index of words is the shorter way to what is rare, also in rooms with many messages.
@@ -130,7 +166,7 @@ impl MySqlStore {
             .push(" OFFSET ")
             .push_bind(u64::try_from(query.offset).unwrap_or(u64::MAX))
             .push(") SELECT ")
-            .push(EVENT_COLUMNS)
+            .push(columns)
             .push(
                 ", CAST(page.relevance AS DOUBLE) AS score,total.n
                    FROM (SELECT COUNT(*) AS n FROM matches) total LEFT JOIN page ON TRUE
@@ -138,19 +174,7 @@ impl MySqlStore {
                    ORDER BY ",
             )
             .push(order);
-        let rows = sql.build().fetch_all(&self.pool).await?;
-        let mut hits = Vec::new();
-        let mut total = 0;
-        for row in rows {
-            total = row.try_get::<i64, _>("n")?;
-            if let Some(rank) = row.try_get::<Option<f64>, _>("score")? {
-                hits.push(SearchHit {
-                    event: EventRow::from_row(&row)?.try_into()?,
-                    rank,
-                });
-            }
-        }
-        Ok((hits, usize::try_from(total).unwrap_or(usize::MAX)))
+        Ok(sql.build().fetch_all(&self.pool).await?)
     }
 }
 

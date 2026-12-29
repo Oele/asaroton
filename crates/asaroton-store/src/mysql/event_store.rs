@@ -412,6 +412,14 @@ impl EventStore for MySqlStore {
         Self::search_events(self, room_ids, query).await
     }
 
+    async fn search_event_ids(
+        &self,
+        room_ids: &[OwnedRoomId],
+        query: &SearchQuery<'_>,
+    ) -> Result<Vec<OwnedEventId>> {
+        Self::search_event_ids(self, room_ids, query).await
+    }
+
     fn set_search_plaintext(&self, enabled: bool) {
         Self::set_search_plaintext(self, enabled);
     }

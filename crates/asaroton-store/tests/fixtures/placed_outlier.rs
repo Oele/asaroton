@@ -144,4 +144,18 @@ pub(crate) async fn check(db: &dyn Store) {
     assert_eq!(count, 2);
     let hits = hits.into_iter().map(|hit| hit.event).collect();
     assert_eq!(ids(hits), newest_first);
+    let found = db.search_event_ids(&rooms, &query).await.unwrap();
+    assert_eq!(found, newest_first);
+    let (offset, limit) = (1, 1);
+    let second = SearchQuery {
+        offset,
+        limit,
+        ..query
+    };
+    let found = db.search_event_ids(&rooms, &second).await.unwrap();
+    assert_eq!(found, newest_first[1..]);
+    let offset = 2;
+    let none = SearchQuery { offset, ..second };
+    let found = db.search_event_ids(&rooms, &none).await.unwrap();
+    assert_eq!(found, newest_first[offset..]);
 }

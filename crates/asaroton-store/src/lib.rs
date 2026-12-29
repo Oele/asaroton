@@ -1051,6 +1051,12 @@ pub trait EventStore: Send + Sync {
         room_ids: &[OwnedRoomId],
         query: &SearchQuery<'_>,
     ) -> Result<(Vec<SearchHit>, usize)>;
+    /// The IDs of the events on the page that `search_events` gives, in its order.
+    async fn search_event_ids(
+        &self,
+        room_ids: &[OwnedRoomId],
+        query: &SearchQuery<'_>,
+    ) -> Result<Vec<OwnedEventId>>;
     /// Whether newly persisted events keep their plain text for substring search.
     fn set_search_plaintext(&self, enabled: bool);
     /// Fills the plain text of up to `limit` searchable events after stream position `after`
