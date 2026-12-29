@@ -475,7 +475,7 @@ async fn next_batch(
     if items.is_empty() {
         return Ok(None);
     }
-    build_batch(store, items).await.map(Some)
+    Ok(Some(build_batch(items)))
 }
 
 /// How many levels an event or EDU may have: a request of more than 127 cannot be signed, and the
@@ -502,13 +502,20 @@ fn sendable(
     serde_json::value::to_raw_value(json).ok()
 }
 
-/// Turn queued items into a transaction.
-async fn build_batch(
-    store: &dyn asaroton_store::EventStore,
-    items: Vec<OutboxItem>,
-) -> asaroton_store::Result<Batch> {
-    use asaroton_store::Error;
+/// [`sendable`] of a queued event, from its text.
+fn sendable_event(destination: &ServerName, row: i64, text: &str) -> Option<Box<RawValue>> {
+    match canonical::value_from_stored(text) {
+        Ok(event) => sendable(destination, row, "event", &event),
+        Err(error) => {
+            tracing::error!(%destination, row, %error, "decoding a queued event");
+            None
+        }
+    }
+}
 
+/// Turn queued items into a transaction. An item that cannot be sent holds up nothing: its row
+/// goes with the rest.
+fn build_batch(items: Vec<OutboxItem>) -> Batch {
     let mut pdus = Vec::new();
     let mut positions = Vec::new();
     let mut edus = Vec::new();
@@ -519,26 +526,13 @@ async fn build_batch(
         match item.kind {
             OutboxKind::Pdu(event_id) => {
                 urgent = true;
-                match store.get_event(&event_id).await {
-                    Ok(Some(ev)) => {
-                        let json = canonical::to_json_value(ev.pdu.to_federation_json());
-                        if let Some(raw) = sendable(&item.destination, item.id, "event", &json) {
-                            positions.push((
-                                event_id,
-                                ev.pdu.room_id().to_owned(),
-                                ev.stream_ordering,
-                            ));
-                            pdus.push(raw);
-                        }
+                if let Some(event) = item.event {
+                    if let Some(raw) = sendable_event(&item.destination, item.id, &event.json) {
+                        positions.push((event_id, event.room_id, event.stream_ordering));
+                        pdus.push(raw);
                     }
-                    Ok(None) => tracing::warn!(%event_id, "queued event vanished"),
-                    // A broken event must not hold up the whole destination. A failed
-                    // query, though, tells us nothing about the event. Retry the whole
-                    // read before assigning a transaction ID or settling any row.
-                    Err(e @ (Error::Corrupt(_) | Error::Core(_) | Error::Json(_))) => {
-                        tracing::error!(%event_id, error = %e, "decoding queued event");
-                    }
-                    Err(e) => return Err(e),
+                } else {
+                    tracing::warn!(%event_id, "queued event vanished");
                 }
             }
             OutboxKind::Edu(json) if json["edu_type"] == KEPT_PDU => {
@@ -548,12 +542,7 @@ async fn build_batch(
                 }
                 urgent = true;
                 let pdu = json["content"]["pdu"].as_str().unwrap_or_default();
-                match canonical::value_from_stored(pdu) {
-                    Ok(event) => pdus.extend(sendable(&item.destination, item.id, "event", &event)),
-                    Err(error) => {
-                        tracing::error!(row = item.id, %error, "decoding a queued event of a deleted room");
-                    }
-                }
+                pdus.extend(sendable_event(&item.destination, item.id, pdu));
             }
             OutboxKind::Edu(json) => {
                 let edu_type = json.get("edu_type").and_then(|t| t.as_str());
@@ -573,7 +562,7 @@ async fn build_batch(
         }
         rows.push((item.id, item.created_ts));
     }
-    Ok(Batch {
+    Batch {
         txn_id: transaction_id(&rows),
         origin_server_ts: MilliSecondsSinceUnixEpoch::now(),
         ids: rows.into_iter().map(|(id, _)| id).collect(),
@@ -583,7 +572,7 @@ async fn build_batch(
         edu_types,
         urgent,
         built: Instant::now(),
-    })
+    }
 }
 
 /// What to do with a batch once the destination has answered.
@@ -1170,7 +1159,11 @@ pub fn servers_except_self(
 
 #[cfg(test)]
 mod tests {
+    use asaroton_store::{EventStore, FederationStore, RoomStore};
+    use ruma::api::client::room::create_room::v3::RoomPreset;
+
     use super::*;
+    use crate::join::resident_tests::{config, create_room, register};
 
     #[tokio::test(start_paused = true)]
     async fn servers_that_answer_and_the_others_do_not_wait_for_each_other() {
@@ -1194,48 +1187,69 @@ mod tests {
     #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
     async fn a_failed_event_read_is_not_a_vanished_event(pool: sqlx::PgPool) {
         let store = asaroton_store::PostgresStore::from_pool(pool);
-        let row = |id, kind| OutboxItem {
-            id,
-            destination: ruma::owned_server_name!("peer.example"),
-            kind,
-            created_ts: 1,
-        };
-        let pdu = row(1, OutboxKind::Pdu(ruma::owned_event_id!("$queued")));
-        let edu = row(
-            2,
-            OutboxKind::Edu(serde_json::json!({"edu_type": "m.typing", "content": {}})),
-        );
-        let single = vec![pdu.clone()];
-        let mixed = vec![pdu, edu];
+        let peer = [ruma::owned_server_name!("peer.example")];
+        let batch = async || next_batch(&store, &peer[0], MAX_ITEMS).await;
 
         // A successful lookup found no event. Its row can be cleaned up.
-        let empty = build_batch(&store, single.clone()).await.unwrap();
+        let queued = ruma::event_id!("$queued");
+        store.enqueue_pdu(&peer, queued).await.unwrap();
+        let empty = batch().await.unwrap().unwrap();
         assert!(empty.is_empty());
-        assert_eq!(empty.ids, [1]);
-        let partial = build_batch(&store, mixed.clone()).await.unwrap();
-        assert_eq!(partial.edus.len(), 1);
-        assert_eq!(partial.ids, [1, 2]);
+        assert_eq!(empty.ids.len(), 1);
+        let edu = serde_json::json!({"edu_type": "m.typing", "content": {}});
+        store.enqueue_edu(&peer, &edu).await.unwrap();
+        let partial = batch().await.unwrap().unwrap();
+        assert_eq!((partial.edus.len(), partial.ids.len()), (1, 2));
 
-        // If the pool closes after selecting the rows, neither deleting an
-        // empty batch nor sending just the EDU is safe.
+        // A failed one says nothing of the event: neither its row nor the EDU alone may go.
         store.pool().close().await;
-        for items in [single, mixed] {
-            assert!(matches!(
-                build_batch(&store, items).await,
-                Err(asaroton_store::Error::Database(sqlx::Error::PoolClosed))
-            ));
-        }
+        assert!(matches!(
+            batch().await,
+            Err(asaroton_store::Error::Database(sqlx::Error::PoolClosed))
+        ));
     }
 
+    /// Whether the queue was read before its room was deleted or after that.
     #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
-    async fn an_event_kept_from_a_deleted_room_is_sent_as_an_event(pool: sqlx::PgPool) {
-        let store = asaroton_store::PostgresStore::from_pool(pool);
+    async fn a_queued_event_is_sent_also_when_its_room_is_deleted(pool: sqlx::PgPool) {
+        let store = Arc::new(asaroton_store::PostgresStore::from_pool(pool));
+        let services = asaroton_service::Services::new(config(), store.clone());
+        let services = services.await.unwrap();
+        let alice = register(&services, "alice").await;
+        let preset = RoomPreset::PublicChat;
+        let room = create_room(&services, &alice, ruma::RoomVersionId::V11, preset).await;
+        let event = store.forward_extremities(&room).await.unwrap().remove(0);
+        let event = store.get_event(&event).await.unwrap().unwrap();
+        let peer = [ruma::owned_server_name!("peer.example")];
+        store
+            .enqueue_pdu(&peer, event.pdu.event_id())
+            .await
+            .unwrap();
+
+        let read = store.outbox_for(&peer[0], 10, 10, &[]).await.unwrap();
+        store.remove_room(&room).await.unwrap();
+        let before = build_batch(read);
+        let after = next_batch(store.as_ref(), &peer[0], MAX_ITEMS).await;
+        let after = after.unwrap().unwrap();
+        let text = canonical::to_string(&event.pdu.to_federation_json());
+        for batch in [&before, &after] {
+            let sent: Vec<_> = batch.pdus.iter().map(|pdu| pdu.get()).collect();
+            assert_eq!(sent, [&text]);
+        }
+        assert_eq!(before.ids, after.ids);
+        let place = (event.pdu.event_id().to_owned(), room, event.stream_ordering);
+        assert_eq!(before.positions, [place]);
+    }
+
+    #[test]
+    fn an_event_kept_from_a_deleted_room_is_sent_as_an_event() {
         let kept = |id: i64, pdu: String| OutboxItem {
             id,
             destination: ruma::owned_server_name!("peer.example"),
             kind: OutboxKind::Edu(
                 serde_json::json!({"edu_type": KEPT_PDU, "content": {"pdu": pdu}}),
             ),
+            event: None,
             created_ts: 1,
         };
         let text = r#"{"depth":9007199254740991,"type":"m.room.member"}"#;
@@ -1243,9 +1257,7 @@ mod tests {
             kept(2, "{".into()),
             kept(3, r#"{"depth":9007199254740992}"#.into()),
         ];
-        let one = build_batch(&store, [vec![kept(1, text.into())], bad.into()].concat())
-            .await
-            .unwrap();
+        let one = build_batch([vec![kept(1, text.into())], bad.into()].concat());
         assert_eq!(one.pdus.iter().map(|p| p.get()).collect::<Vec<_>>(), [text]);
         assert!(one.edus.is_empty() && one.urgent);
         // One that cannot be read or signed holds up nothing.
@@ -1255,7 +1267,7 @@ mod tests {
         let many = (1..=60)
             .map(|id| kept(id, format!("{{\"n\":{id}}}")))
             .collect();
-        let many = build_batch(&store, many).await.unwrap();
+        let many = build_batch(many);
         assert_eq!(many.pdus.len(), MAX_PDUS);
         assert_eq!(many.ids, (1..=50).collect::<Vec<i64>>());
     }

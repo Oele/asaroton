@@ -4,7 +4,7 @@ use sqlx::{AssertSqlSafe, MySqlConnection, types::Json};
 
 use super::{MySqlStore, lock_server};
 use crate::mysql::json_text;
-use crate::{Error, FederationStore, OutboxItem, OutboxKind, Result, Ts, now_ts};
+use crate::{Error, FederationStore, OutboxItem, OutboxKind, QueuedEvent, Result, Ts, now_ts};
 
 /// A typing update supersedes the same room and user. A single-user presence
 /// update can supersede another single-user update, but never a multi-user batch.
@@ -126,6 +126,9 @@ struct QueueRow {
     event_id: Option<String>,
     edu_json: Option<String>,
     created_ts: i64,
+    json: Option<String>,
+    room_id: Option<String>,
+    stream_ordering: Option<i64>,
 }
 
 pub(super) async fn read(
@@ -140,16 +143,21 @@ pub(super) async fn read(
         "WITH dest AS (
             SELECT id FROM federation_destinations WHERE destination_hash=UNHEX(SHA2(?,256)) AND destination=?
          ), pdus AS (
-            SELECT o.id, CONVERT(o.event_id USING utf8mb4) AS event_id, o.edu_json, o.created_ts,
+            SELECT o.id, o.event_id, o.edu_json, o.created_ts,
                    0 AS kind_order, 0 AS priority FROM federation_outbox o JOIN dest ON dest.id=o.destination_pk
             WHERE o.is_edu=0 ORDER BY o.id LIMIT ?
          ), edus AS (
-            SELECT o.id, CONVERT(o.event_id USING utf8mb4) AS event_id, o.edu_json, o.created_ts,
+            SELECT o.id, o.event_id, o.edu_json, o.created_ts,
                    1 AS kind_order, CASE WHEN JSON_CONTAINS(CONVERT(? USING utf8mb4),
                        JSON_QUOTE(CONVERT(o.edu_type USING utf8mb4))) THEN 0 ELSE 1 END AS priority
             FROM federation_outbox o JOIN dest ON dest.id=o.destination_pk
             WHERE o.is_edu=1 ORDER BY priority,o.id LIMIT ?
-         ) SELECT * FROM pdus UNION ALL SELECT * FROM edus ORDER BY kind_order,priority,id",
+         ) SELECT q.id, CONVERT(q.event_id USING utf8mb4) AS event_id, q.edu_json, q.created_ts,
+                  e.json, CONVERT(r.room_id USING utf8mb4) AS room_id, e.stream_ordering
+           FROM (SELECT * FROM pdus UNION ALL SELECT * FROM edus) q
+           LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
+           LEFT JOIN rooms r ON r.id=e.room_pk
+           ORDER BY q.kind_order,q.priority,q.id",
     )
     .bind(name_bytes)
     .bind(name_bytes)
@@ -174,6 +182,7 @@ pub(super) async fn read(
                 id: row.id,
                 destination: name.to_owned(),
                 kind,
+                event: QueuedEvent::read(row.json, row.room_id, row.stream_ordering),
                 created_ts: row.created_ts,
             })
         })

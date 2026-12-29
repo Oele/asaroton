@@ -1198,8 +1198,35 @@ pub struct OutboxItem {
     pub id: i64,
     pub destination: OwnedServerName,
     pub kind: OutboxKind,
+    /// The event of a [`OutboxKind::Pdu`], read together with the row: the room can be deleted
+    /// before the event is sent. `None` when it is not here.
+    pub event: Option<QueuedEvent>,
     /// When the item was queued.
     pub created_ts: Ts,
+}
+
+/// An event as it goes to another server, with its place here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedEvent {
+    /// The text of its federation JSON.
+    pub json: String,
+    pub room_id: OwnedRoomId,
+    pub stream_ordering: StreamOrdering,
+}
+
+impl QueuedEvent {
+    /// From the columns of a row that has an event or not.
+    pub(crate) fn read(
+        json: Option<String>,
+        room_id: Option<String>,
+        stream_ordering: Option<StreamOrdering>,
+    ) -> Option<Self> {
+        Some(Self {
+            json: json?,
+            room_id: room_id?.try_into().ok()?,
+            stream_ordering: stream_ordering?,
+        })
+    }
 }
 
 /// What an outbox row carries.

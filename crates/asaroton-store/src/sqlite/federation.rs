@@ -7,8 +7,8 @@ use sqlx::{Row, types::Json};
 
 use super::SqliteStore;
 use crate::{
-    DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, OutboxKind, Result, Ts,
-    decode_via, now_ts,
+    DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, OutboxKind, QueuedEvent,
+    Result, Ts, decode_via, now_ts,
 };
 
 /// A newer status replaces a queued update only if it covers the same subject.
@@ -77,7 +77,8 @@ impl FederationStore for SqliteStore {
         first_edu_types: &[&str],
     ) -> Result<Vec<OutboxItem>> {
         let limit = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-        // Keep both per-kind limits and take a single snapshot even during a concurrent ACK.
+        // Keep both per-kind limits and take a single snapshot even during a concurrent ACK, or
+        // while `remove_room` moves an event into its row.
         let rows = sqlx::query(
             "WITH pdus AS (
                  SELECT id, event_id, edu_json, created_ts, 0 AS kind_order, 0 AS priority
@@ -90,7 +91,10 @@ impl FederationStore for SqliteStore {
                  FROM federation_outbox WHERE destination = ?1 AND kind = 'edu'
                  ORDER BY priority, id LIMIT ?3
              )
-             SELECT * FROM pdus UNION ALL SELECT * FROM edus ORDER BY kind_order, priority, id",
+             SELECT q.*, e.json, e.room_id, e.stream_ordering
+             FROM (SELECT * FROM pdus UNION ALL SELECT * FROM edus) q
+             LEFT JOIN events e ON e.event_id = q.event_id
+             ORDER BY q.kind_order, q.priority, q.id",
         )
         .bind(destination.as_str())
         .bind(limit(max_pdus))
@@ -115,6 +119,11 @@ impl FederationStore for SqliteStore {
                     id: r.try_get("id")?,
                     destination: destination.to_owned(),
                     kind,
+                    event: QueuedEvent::read(
+                        r.try_get("json")?,
+                        r.try_get("room_id")?,
+                        r.try_get("stream_ordering")?,
+                    ),
                     created_ts: r.try_get("created_ts")?,
                 })
             })

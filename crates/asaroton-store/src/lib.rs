@@ -1832,9 +1832,10 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
         destinations: &[OwnedServerName],
         edu: &serde_json::Value,
     ) -> Result<()>;
-    /// Pending items for a destination: its oldest PDUs, followed by its oldest EDUs with
-    /// those of the `first_edu_types` ahead of the rest. PDUs and EDUs are limited
-    /// separately, so that neither kind waits behind a backlog of the other.
+    /// Pending items for a destination: its oldest PDUs, with their events, followed by its
+    /// oldest EDUs with those of the `first_edu_types` ahead of the rest. PDUs and EDUs are
+    /// limited separately, so that neither kind waits behind a backlog of the other. All of it is
+    /// as it was at one moment.
     async fn outbox_for(
         &self,
         destination: &ServerName,

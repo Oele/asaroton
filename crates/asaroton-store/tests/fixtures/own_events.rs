@@ -117,12 +117,23 @@ pub(crate) async fn check(db: &dyn Store) {
     assert!(expired.unwrap().is_empty());
 
     // The room goes: what is queued of it is kept in its row, whole. An event of another room is
-    // still looked up when it is sent. (Rows that carry something come after those that do not.)
+    // still read from its own place. (Rows that carry something come after those that do not.) Who
+    // read the queue before that has the event too.
     let (elsewhere, _) = store("@ann:here.test", "elsewhere", false).await;
     let to = [there.to_owned()];
     db.enqueue_pdu(&to, last.event_id()).await.unwrap();
     db.enqueue_pdu(&to, elsewhere.event_id()).await.unwrap();
-    let before = db.outbox_for(there, 10, 10, &[]).await.unwrap();
+    let missing = message(other, "@ann:here.test", "never stored", now);
+    db.enqueue_pdu(&to, missing.event_id()).await.unwrap();
+    db.enqueue_edu(&to, &json!({})).await.unwrap();
+    let mut before = db.outbox_for(there, 10, 10, &[]).await.unwrap();
+    let with: Vec<_> = before.iter().map(|item| item.event.is_some()).collect();
+    assert_eq!(with, [true, true, false, false]);
+    let ids: Vec<_> = before.drain(2..).map(|item| item.id).collect();
+    db.delete_outbox_items(&ids).await.unwrap();
+    let read = before[0].event.clone().unwrap();
+    assert_eq!(read.json, canonical::to_string(&last.to_federation_json()));
+    assert_eq!((&*read.room_id, read.stream_ordering), (room, at));
     db.purge_room(room).await.unwrap();
     db.purge_room(room).await.unwrap();
     let queued = db.outbox_for(there, 10, 10, &[]).await.unwrap();

@@ -4,8 +4,8 @@ use sqlx::Row;
 
 use super::{PostgresStore, strings};
 use crate::{
-    DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, OutboxKind, Result, Ts,
-    decode_via, now_ts,
+    DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, OutboxKind, QueuedEvent,
+    Result, Ts, decode_via, now_ts,
 };
 
 #[async_trait]
@@ -107,26 +107,30 @@ impl FederationStore for PostgresStore {
         first_edu_types: &[&str],
     ) -> Result<Vec<OutboxItem>> {
         let limit = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-        let mut rows = sqlx::query(
-            "SELECT id, kind, event_id, edu_json, created_ts FROM federation_outbox
-             WHERE destination = $1 AND kind = 'pdu' ORDER BY id LIMIT $2",
+        // One statement: `remove_room` moves an event into its row, and that is seen whole.
+        let rows = sqlx::query(
+            "WITH pdus AS (
+                 SELECT id, kind, event_id, edu_json, created_ts, FALSE AS later
+                 FROM federation_outbox WHERE destination = $1 AND kind = 'pdu'
+                 ORDER BY id LIMIT $2
+             ), edus AS (
+                 SELECT id, kind, event_id, edu_json, created_ts,
+                        (edu_json->>'edu_type' = ANY($4)) IS NOT TRUE AS later
+                 FROM federation_outbox WHERE destination = $1 AND kind = 'edu'
+                 ORDER BY later, id LIMIT $3
+             )
+             SELECT q.id, q.kind, q.event_id, q.edu_json, q.created_ts,
+                    e.json, e.room_id, e.stream_ordering
+             FROM (SELECT * FROM pdus UNION ALL SELECT * FROM edus) q
+             LEFT JOIN events e ON e.event_id = q.event_id
+             ORDER BY q.kind = 'edu', q.later, q.id",
         )
         .bind(destination.as_str())
         .bind(limit(max_pdus))
+        .bind(limit(max_edus))
+        .bind(first_edu_types)
         .fetch_all(&self.pool)
         .await?;
-        rows.extend(
-            sqlx::query(
-                "SELECT id, kind, event_id, edu_json, created_ts FROM federation_outbox
-                 WHERE destination = $1 AND kind = 'edu'
-                 ORDER BY (edu_json->>'edu_type' = ANY($3)) IS NOT TRUE, id LIMIT $2",
-            )
-            .bind(destination.as_str())
-            .bind(limit(max_edus))
-            .bind(first_edu_types)
-            .fetch_all(&self.pool)
-            .await?,
-        );
         rows.into_iter()
             .map(|r| {
                 let kind: String = r.get("kind");
@@ -143,6 +147,11 @@ impl FederationStore for PostgresStore {
                     id: r.get("id"),
                     destination: destination.to_owned(),
                     kind,
+                    event: QueuedEvent::read(
+                        r.get("json"),
+                        r.get("room_id"),
+                        r.get("stream_ordering"),
+                    ),
                     created_ts: r.get("created_ts"),
                 })
             })
