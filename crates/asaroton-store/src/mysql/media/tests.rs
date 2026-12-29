@@ -358,6 +358,8 @@ async fn media_metadata_survives_reopen() -> Result<()> {
 mod deleted_in_quarantine;
 #[path = "../../../tests/fixtures/media_copies.rs"]
 mod media_copies;
+#[path = "../../../tests/fixtures/quarantine_of_room.rs"]
+mod quarantine_of_room;
 
 #[tokio::test]
 #[ignore = "requires an empty, private MySQL 8.4 database named asaroton_media_copies_test"]
@@ -374,5 +376,14 @@ async fn a_file_deleted_in_quarantine_leaves_its_content_there() {
     let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
     let db = MySqlStore::connect(&url, 4).await.unwrap();
     deleted_in_quarantine::check(&db).await;
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_media_room_test"]
+async fn the_quarantine_of_a_room_is_lifted_from_what_it_put_there() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    quarantine_of_room::check(&db).await;
     db.close().await;
 }

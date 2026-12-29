@@ -200,3 +200,12 @@ async fn a_file_deleted_in_quarantine_leaves_its_content_there() {
     let (_dir, url) = database();
     deleted_in_quarantine::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }
+
+#[path = "fixtures/quarantine_of_room.rs"]
+mod quarantine_of_room;
+
+#[tokio::test]
+async fn the_quarantine_of_a_room_is_lifted_from_what_it_put_there() {
+    let (_dir, url) = database();
+    quarantine_of_room::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

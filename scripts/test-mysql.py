@@ -45,6 +45,7 @@ STORE_TESTS = {
     "mysql::media::tests::a_file_deleted_in_quarantine_leaves_its_content_there": ("media_deleted", False),
     "mysql::media::tests::an_upload_is_never_among_the_copies_to_remove": ("media_copies", False),
     "mysql::media::tests::media_metadata_survives_reopen": ("media", True),
+    "mysql::media::tests::the_quarantine_of_a_room_is_lifted_from_what_it_put_there": ("media_room", False),
     "mysql::memberships::tests::memberships_and_changes_survive_reopen": ("memberships", True),
     "mysql::memberships::tests::who_is_put_out_of_a_room_has_left_it": ("departures", False),
     "mysql::oauth::tests::oauth_entries_survive_reopen": ("oauth_kv", True),

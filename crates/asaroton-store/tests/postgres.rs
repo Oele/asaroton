@@ -6697,6 +6697,14 @@ async fn a_file_deleted_in_quarantine_leaves_its_content_there(pool: PgPool) {
     deleted_in_quarantine::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/quarantine_of_room.rs"]
+mod quarantine_of_room;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_quarantine_of_a_room_is_lifted_from_what_it_put_there(pool: PgPool) {
+    quarantine_of_room::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/placed_outlier.rs"]
 mod placed_outlier;
 

@@ -1294,6 +1294,7 @@ pub(super) static TABLES: &[Table] = &[
             flag("quarantined"),
             flag("protected_media"),
             text("quarantine_actor"),
+            text("quarantine_room"),
             int("last_access_ts"),
         ],
     ),

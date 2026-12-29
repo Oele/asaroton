@@ -120,6 +120,24 @@ pub trait AdminMediaStore: Send + Sync {
     /// done when the named one is. Of a file that is not here any more, the record goes with the
     /// quarantine. How many were changed.
     async fn quarantine_media(&self, origin: &str, id: &str, actor: Option<&str>) -> Result<u64>;
+    /// Puts a file in quarantine as [`Self::quarantine_media`] does, for `room`. What is there for
+    /// something else too is noted as that from then on.
+    async fn quarantine_media_for_room(
+        &self,
+        origin: &str,
+        id: &str,
+        actor: &str,
+        room: &str,
+    ) -> Result<u64>;
+    /// Takes a file out of quarantine, with every other file here with the same content, if they
+    /// are there for `room` and for nothing else. How many were changed, and whether the file
+    /// stays there.
+    async fn lift_quarantine_for_room(
+        &self,
+        origin: &str,
+        id: &str,
+        room: &str,
+    ) -> Result<(u64, bool)>;
     /// Puts a file that is new here in quarantine if one with the same content (its SHA-256) is.
     /// Whether that was so.
     async fn hold_known_content(&self, origin: &str, id: &str, content: &str) -> Result<bool>;
@@ -154,6 +172,16 @@ pub(crate) const WITHOUT_ITS_FILE: &str =
     "UPDATE media SET size=NULL,user_id=NULL,content_type=NULL,upload_name=NULL
      WHERE size IS NOT NULL AND ";
 
+/// A file, as far as its quarantine goes.
+pub(crate) struct Held {
+    /// Its server and its ID.
+    pub file: (String, String),
+    pub quarantined: bool,
+    pub protected: bool,
+    /// The room that it is in quarantine for, and for nothing else.
+    pub room: Option<String>,
+}
+
 macro_rules! impl_admin_media {
     ($store:ident, $db:ident, $read:ident, $write:ident, $origin:literal, $media_id:literal, $cast:literal, $own:literal, $unflushed:expr,
      // How a file is looked for: its server and its ID, each before the value, and what follows it.
@@ -167,6 +195,7 @@ macro_rules! impl_admin_media {
                 files: &[(String, String)],
                 value: bool,
                 actor: Option<&str>,
+                room: Option<&str>,
             ) -> crate::Result<u64> {
                 let mut changed = 0;
                 for (origin, id) in files {
@@ -192,7 +221,9 @@ macro_rules! impl_admin_media {
                             sqlx::QueryBuilder::<sqlx::$db>::new("UPDATE media SET quarantined=");
                         q.push_bind(value)
                             .push(", quarantine_actor=")
-                            .push_bind(actor);
+                            .push_bind(actor)
+                            .push(", quarantine_room=")
+                            .push_bind(room);
                         named(&mut q);
                         if value {
                             q.push(" AND NOT protected_media");
@@ -218,6 +249,120 @@ macro_rules! impl_admin_media {
                     q.build().execute(&mut **tx).await?;
                 }
                 Ok(changed)
+            }
+
+            /// This file, and after it the others with the same content.
+            async fn files_like(
+                tx: &mut sqlx::Transaction<'_, sqlx::$db>,
+                origin: &str,
+                id: &str,
+            ) -> crate::Result<Vec<crate::admin_media::Held>> {
+                use sqlx::Row as _;
+                const COLUMNS: &str = concat!(
+                    "SELECT sha256,quarantined,protected_media,quarantine_room,",
+                    $origin,
+                    " AS origin_value,",
+                    $media_id,
+                    " AS id_value FROM media WHERE "
+                );
+                let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(COLUMNS);
+                q.push($server_is)
+                    .push_bind(origin)
+                    .push(concat!($end, " AND ", $id_is))
+                    .push_bind(id)
+                    .push($end);
+                let Some(named) = q.build().fetch_optional(&mut **tx).await? else {
+                    return Ok(Vec::new());
+                };
+                let mut rows = Vec::new();
+                if let Some(content) = named.try_get::<Option<String>, _>("sha256")? {
+                    let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(COLUMNS);
+                    q.push("sha256=").push_bind(content);
+                    rows = q.build().fetch_all(&mut **tx).await?;
+                }
+                rows.insert(0, named);
+                let mut files: Vec<crate::admin_media::Held> = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let file = (r.try_get("origin_value")?, r.try_get("id_value")?);
+                    if files.first().is_none_or(|named| named.file != file) {
+                        files.push(crate::admin_media::Held {
+                            file,
+                            quarantined: r.try_get("quarantined")?,
+                            protected: r.try_get("protected_media")?,
+                            room: r.try_get("quarantine_room")?,
+                        });
+                    }
+                }
+                Ok(files)
+            }
+
+            async fn put_in_quarantine(
+                &self,
+                origin: &str,
+                id: &str,
+                actor: &str,
+                room: Option<&str>,
+            ) -> crate::Result<u64> {
+                let mut changed = 0;
+                loop {
+                    let mut tx = self.$write.begin().await?;
+                    crate::admin_media::lock_changes!(tx);
+                    let files = Self::files_like(&mut tx, origin, id).await?;
+                    if files.first().is_none_or(|named| named.protected) {
+                        return Ok(changed);
+                    }
+                    let (held, free): (Vec<_>, Vec<_>) =
+                        files.into_iter().partition(|file| file.quarantined);
+                    let only_for = |room: &&str| {
+                        held.iter().all(|file| file.room.as_deref() == Some(*room))
+                    };
+                    let room = room.filter(only_for);
+                    if room.is_none() {
+                        for held in held.iter().filter(|file| file.room.is_some()) {
+                            let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(concat!(
+                                "UPDATE media SET quarantine_room=NULL WHERE ",
+                                $server_is
+                            ));
+                            q.push_bind(&held.file.0)
+                                .push(concat!($end, " AND ", $id_is))
+                                .push_bind(&held.file.1)
+                                .push($end);
+                            q.build().execute(&mut *tx).await?;
+                        }
+                    }
+                    let free: Vec<_> = free.into_iter().map(|free| free.file).collect();
+                    let n = Self::set_quarantine(&mut tx, &free, true, Some(actor), room).await?;
+                    tx.commit().await?;
+                    changed += n;
+                    // One that came in just now was recorded before this could be seen.
+                    if n == 0 {
+                        return Ok(changed);
+                    }
+                }
+            }
+
+            /// With a `room` only what is in quarantine for that. How many were changed, and
+            /// whether the file stays there.
+            async fn take_out_of_quarantine(
+                &self,
+                origin: &str,
+                id: &str,
+                room: Option<&str>,
+            ) -> crate::Result<(u64, bool)> {
+                let mut tx = self.$write.begin().await?;
+                crate::admin_media::lock_changes!(tx);
+                let files = Self::files_like(&mut tx, origin, id).await?;
+                let stays = files.first().is_some_and(|named| named.quarantined);
+                let held: Vec<_> = files.into_iter().filter(|file| file.quarantined).collect();
+                if room.is_some_and(|room| {
+                    held.iter().any(|file| file.room.as_deref() != Some(room))
+                }) {
+                    return Ok((0, stays));
+                }
+                let held: Vec<_> = held.into_iter().map(|held| held.file).collect();
+                let changed = Self::set_quarantine(&mut tx, &held, false, None, None).await?;
+                tx.commit().await?;
+                Ok((changed, false))
             }
         }
 
@@ -491,53 +636,27 @@ macro_rules! impl_admin_media {
                 id: &str,
                 actor: Option<&str>,
             ) -> crate::Result<u64> {
-                use sqlx::Row as _;
-                let value = actor.is_some();
-                let mut changed = 0;
-                loop {
-                    let mut tx = self.$write.begin().await?;
-                    crate::admin_media::lock_changes!(tx);
-                    let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(concat!(
-                        "SELECT sha256,protected_media FROM media WHERE ",
-                        $server_is
-                    ));
-                    q.push_bind(origin)
-                        .push(concat!($end, " AND ", $id_is))
-                        .push_bind(id)
-                        .push($end);
-                    let Some(named) = q.build().fetch_optional(&mut *tx).await? else {
-                        return Ok(changed);
-                    };
-                    if value && named.try_get::<bool, _>("protected_media")? {
-                        return Ok(changed);
-                    }
-                    let mut files = vec![(origin.to_owned(), id.to_owned())];
-                    if let Some(content) = named.try_get::<Option<String>, _>("sha256")? {
-                        let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(concat!(
-                            "SELECT ",
-                            $origin,
-                            " AS origin_value,",
-                            $media_id,
-                            " AS id_value FROM media WHERE sha256="
-                        ));
-                        q.push_bind(content)
-                            .push(" AND quarantined<>")
-                            .push_bind(value);
-                        for r in q.build().fetch_all(&mut *tx).await? {
-                            let file = (r.try_get("origin_value")?, r.try_get("id_value")?);
-                            if file != files[0] {
-                                files.push(file);
-                            }
-                        }
-                    }
-                    let n = Self::set_quarantine(&mut tx, &files, value, actor).await?;
-                    tx.commit().await?;
-                    changed += n;
-                    // One that came in just now was recorded before this could be seen.
-                    if n == 0 || !value {
-                        return Ok(changed);
-                    }
+                match actor {
+                    Some(actor) => self.put_in_quarantine(origin, id, actor, None).await,
+                    None => Ok(self.take_out_of_quarantine(origin, id, None).await?.0),
                 }
+            }
+            async fn quarantine_media_for_room(
+                &self,
+                origin: &str,
+                id: &str,
+                actor: &str,
+                room: &str,
+            ) -> crate::Result<u64> {
+                self.put_in_quarantine(origin, id, actor, Some(room)).await
+            }
+            async fn lift_quarantine_for_room(
+                &self,
+                origin: &str,
+                id: &str,
+                room: &str,
+            ) -> crate::Result<(u64, bool)> {
+                self.take_out_of_quarantine(origin, id, Some(room)).await
             }
             async fn hold_known_content(
                 &self,
@@ -551,17 +670,18 @@ macro_rules! impl_admin_media {
                 let mut tx = self.$write.begin().await?;
                 crate::admin_media::lock_changes!(tx);
                 let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(
-                    "SELECT quarantine_actor FROM media WHERE quarantined AND sha256=",
+                    "SELECT quarantine_actor,quarantine_room FROM media WHERE quarantined AND sha256=",
                 );
                 q.push_bind(content)
-                    .push(" ORDER BY quarantine_actor IS NULL LIMIT 1");
-                let held: Option<Option<String>> =
-                    q.build_query_scalar().fetch_optional(&mut *tx).await?;
-                let Some(actor) = held else {
+                    .push(" ORDER BY quarantine_room IS NOT NULL,quarantine_actor IS NULL LIMIT 1");
+                let held: Option<(Option<String>, Option<String>)> =
+                    q.build_query_as().fetch_optional(&mut *tx).await?;
+                let Some((actor, room)) = held else {
                     return Ok(false);
                 };
                 let file = [(origin.to_owned(), id.to_owned())];
-                Self::set_quarantine(&mut tx, &file, true, actor.as_deref()).await?;
+                Self::set_quarantine(&mut tx, &file, true, actor.as_deref(), room.as_deref())
+                    .await?;
                 tx.commit().await?;
                 Ok(true)
             }

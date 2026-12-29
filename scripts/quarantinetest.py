@@ -10,7 +10,9 @@ An administrator quarantines the media of a room: every file that an event of it
 an edit or in the text of a formatted message, and also files of another server that nobody here has
 asked for yet. Those are not fetched afterwards. Without the quarantine they are, and look as they
 should. The profile pictures of the members are left out unless they are asked for, and the
-quarantine of a room can be lifted (tracker #753).
+quarantine of a room can be lifted (tracker #753). That takes out what it put in, with the copies
+that came later. What an administrator put there by itself, or for another room as well, stays and
+is counted, until `?all=true`.
 
 Files with the same content are in quarantine together, also one that is uploaded or fetched later,
 and come out of it together. One that is protected stays as it is (tracker #754).
@@ -126,9 +128,9 @@ def run(hs, peers):
     check(st == 403 and download(here["shown"])[0] == 404, f"somebody else cannot lift the quarantine ({st})")
     done = request(hs, "POST", lift, {}, operator)
     answers = [download(here[name])[0] for name in ("shown", "edited", "inline")] + [download(face)[0]]
-    check(done == {"num_unquarantined": 5} and answers == [200] * 3 + [404], f"the quarantine of the room is lifted ({done}, {answers})")
+    check(done == {"num_unquarantined": 5, "num_kept": 0} and answers == [200] * 3 + [404], f"the quarantine of the room is lifted ({done}, {answers})")
     done = request(hs, "POST", lift + "?member_avatars=true", {}, operator), download(face)[0]
-    check(done == ({"num_unquarantined": 1}, 200), f"and that of the profile pictures ({done})")
+    check(done == ({"num_unquarantined": 1, "num_kept": 0}, 200), f"and that of the profile pictures ({done})")
     st, body = fetched("smile")
     check(st == 200 and body == SMALL, f"and a file of another server is there again ({st})")
     request(hs, "POST", f"/_synapse/admin/v1/media/quarantine/{far}/small", {}, operator)
@@ -141,12 +143,27 @@ def run(hs, peers):
     kind = query("SELECT content_type FROM media WHERE media_id = 'unseen'")
     check(st == 200 and body == SMALL and kind == [["image/png"]], f"and has its type ({st}, {kind})")
 
+    # ---- what the quarantine of a room is lifted from
+    act = lambda what, mid, server=SERVER_NAME: request(hs, "POST", f"/_synapse/admin/v1/media/{what}/{server}/{mid}", {}, operator)
+    states = lambda: [download(here[name])[0] for name in ("shown", "edited", "inline")] + [fetched(mid)[0] for mid in ("small", "smile")]
+    other = request(hs, "POST", api + "/createRoom", {"preset": "private_chat"}, token)["room_id"]
+    request(hs, "PUT", f"{api}/rooms/{quote(other, safe='')}/send/m.room.message/again", {"msgtype": "m.image", "body": "again", "url": uri("edited")}, token)
+    act("quarantine", here["shown"])
+    done = [request(hs, "POST", f"/_synapse/admin/v1/room/{quote(which, safe='')}/media/quarantine", {}, operator)["num_quarantined"] for which in (room, other)]
+    # "unseen" has the content of the small ones, and goes along.
+    more = upload(png(64, 48, 5))
+    check(done == [5, 0] and states() == [404] * 5 and download(more)[0] == 404, f"a room is quarantined, of which one file was already and another room shows one too ({done})")
+    done = request(hs, "POST", lift, {}, operator), states(), download(more)[0]
+    check(done == ({"num_unquarantined": 5, "num_kept": 2}, [404, 404, 200, 200, 200], 200), f"lifting that leaves those two, and takes a later copy out ({done})")
+    done = request(hs, "POST", f"/_asaroton/admin/v1/room/{quote(other, safe='')}/media/unquarantine", {}, operator)
+    check(done == {"num_unquarantined": 0, "num_kept": 1}, f"as the other room does ({done})")
+    done = request(hs, "POST", lift + "?all=true", {}, operator), states()
+    check(done == ({"num_unquarantined": 2, "num_kept": 0}, [200] * 5), f"unless all are asked for ({done})")
 
     # ---- the same content under other names
     picture = png(64, 48, 11)
     first, copy, kept = (upload(picture) for _ in range(3))
     different = upload(png(64, 48, 12))
-    act = lambda what, mid, server=SERVER_NAME: request(hs, "POST", f"/_synapse/admin/v1/media/{what}/{server}/{mid}", {}, operator)
     request(hs, "POST", f"/_synapse/admin/v1/media/protect/{kept}", {}, operator)
     seen = lambda *mids: [download(mid)[0] for mid in mids]
     changes = lambda after: request(hs, "GET", f"/_synapse/admin/v1/media/quarantine_changes?from={after}", None, operator)

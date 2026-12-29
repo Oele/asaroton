@@ -508,6 +508,9 @@ struct RoomFiles {
     /// Also the profile pictures that the membership events name. Those show everywhere.
     #[serde(default)]
     member_avatars: bool,
+    /// Lifts the quarantine of a file of the room whatever it is there for.
+    #[serde(default)]
+    all: bool,
 }
 
 async fn room_files(
@@ -567,14 +570,15 @@ async fn quarantine_room(
     Query(which): Query<RoomFiles>,
 ) -> JsonResult {
     let a = require_admin(&s, &h).await?;
-    let links = room_files(&s, &parse_room(&id)?, which.member_avatars).await?;
+    let room = parse_room(&id)?;
+    let links = room_files(&s, &room, which.member_avatars).await?;
     let mut n = 0;
     for mxc in links {
         if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts() {
             s.note_remote_media(o, m).await?;
             n += s
                 .store
-                .quarantine_media(o.as_str(), m, Some(a.user_id.as_str()))
+                .quarantine_media_for_room(o.as_str(), m, a.user_id.as_str(), room.as_str())
                 .await?;
         }
     }
@@ -587,13 +591,27 @@ async fn unquarantine_room(
     Query(which): Query<RoomFiles>,
 ) -> JsonResult {
     require_admin(&s, &h).await?;
-    let mut n = 0;
-    for mxc in room_files(&s, &parse_room(&id)?, which.member_avatars).await? {
-        if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts() {
-            n += s.store.quarantine_media(o.as_str(), m, None).await?;
+    let room = parse_room(&id)?;
+    let (mut lifted, mut kept) = (0, 0);
+    for mxc in room_files(&s, &room, which.member_avatars).await? {
+        let Ok((server, media)) = <&ruma::MxcUri>::from(mxc.as_str()).parts() else {
+            continue;
+        };
+        if which.all {
+            lifted += s
+                .store
+                .quarantine_media(server.as_str(), media, None)
+                .await?;
+        } else {
+            let one = s
+                .store
+                .lift_quarantine_for_room(server.as_str(), media, room.as_str());
+            let (changed, stays) = one.await?;
+            lifted += changed;
+            kept += u64::from(stays);
         }
     }
-    Ok(Json(json!({"num_unquarantined":n})))
+    Ok(Json(json!({"num_unquarantined":lifted,"num_kept":kept})))
 }
 
 #[derive(Deserialize)]
