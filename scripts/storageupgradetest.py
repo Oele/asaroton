@@ -2,18 +2,23 @@
 """Exercise a stopped homeserver's pre-upgrade database and media backup over HTTP.
 
 The candidate opens the original database in place. Each binary then opens a fresh
-restore of the same pre-upgrade backup. Supply separately built homeserver binaries
-with the selected backend enabled. The MySQL fixture starts a disposable container.
+restore of the same pre-upgrade backup. With the base binary, devices that had messages
+from the candidate get the next ones after the statement of "Going back to an earlier
+version" in docs/deployment.md. A base that numbers them from the backup on must miss
+them without it. Supply separately built homeserver binaries with the selected backend
+enabled. The MySQL fixture starts a disposable container.
 """
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -165,6 +170,60 @@ def verify_recovery(server, session, identity, room, cursor, expected, absent=No
             raise AssertionError("restored media did not return M_NOT_FOUND for the later upload")
 
 
+# The device that asks each of them for its messages.
+DEVICE_SYNCS = {"/v3/sync": "STORAGE_V3", "/v4/sync": "STORAGE_V4"}
+
+
+def log_in_device(server, user, device):
+    login = request(server, "POST", "/login", None, {
+        "type": "m.login.password", "identifier": {"type": "m.id.user", "user": user},
+        "password": "pwpwpwpw", "device_id": device})
+    return login["access_token"]
+
+
+def send_to_devices(server, session, devices, mark):
+    messages = {session["user_id"]: {DEVICE_SYNCS[way]: {"mark": mark} for way in devices}}
+    request(server, "PUT", f"/sendToDevice/m.test.mark/{mark}", session["access_token"], {"messages": messages})
+
+
+def device_messages(server, way, token, since=None):
+    """The marks that a sync of a device brings and its next position, or the error and None."""
+    if way == "/v3/sync":
+        query = {"timeout": 0, **({"since": since} if since else {})}
+        status, body = server.req("GET", API + "/sync?" + urllib.parse.urlencode(query), token=token)
+        events, after = body.get("to_device", {}).get("events", []), body.get("next_batch")
+    else:
+        section = {"enabled": True, **({"since": since} if since else {})}
+        status, body = server.req("POST", "/_matrix/client/v4/sync",
+                                  {"conn_id": uuid.uuid4().hex, "extensions": {"to_device": section}}, token)
+        section = body.get("extensions", {}).get("to_device", {})
+        events, after = section.get("messages", []), section.get("next_batch")
+    if status != 200:
+        return f"{status} {body.get('errcode')}", None
+    return [event["content"]["mark"] for event in events], after
+
+
+def expect_mark(server, devices, positions, mark, when):
+    """Each device gets this message and nothing else. Returns the positions after it."""
+    after = {}
+    for way, token in devices.items():
+        got, after[way] = device_messages(server, way, token, positions.get(way))
+        if got != [mark]:
+            raise AssertionError(f"{way} {when}: {got} instead of the message {mark!r}")
+    return after
+
+
+def going_back(backend):
+    """The statement for the restored database, as docs/deployment.md has it."""
+    text = Path(__file__).resolve().parents[1].joinpath("docs/deployment.md").read_text()
+    section = text.partition("\n### Going back to an earlier version\n")[2].partition("\n### ")[0]
+    name = {"postgres": "PostgreSQL", "sqlite": "SQLite", "mysql": "MySQL"}[backend]
+    statement = re.search(rf"^-- {name}\n(.+;)$", section, re.MULTILINE)
+    if statement is None:
+        raise AssertionError(f"docs/deployment.md has no statement for {name} under going back to an earlier version")
+    return statement[1]
+
+
 def check_versions(db, label, expected):
     installed = db.versions(label)
     if installed != expected:
@@ -190,6 +249,7 @@ def run(backend, old, new, old_migrations=None):
                 room = request(server, "POST", "/createRoom", token, {"preset": "private_chat"})["room_id"]
                 cursor, _ = sync(server, token, room)
                 before = send_file(server, token, room, "before.bin", bytes(range(256)) * 67)
+                devices = {way: log_in_device(server, session["user_id"], name) for way, name in DEVICE_SYNCS.items()}
 
             db_digest = db.snapshot()
             shutil.copytree(source / "data", media_backup)
@@ -201,6 +261,10 @@ def run(backend, old, new, old_migrations=None):
             with running(source, new, db.source_url) as server:
                 check_versions(db, "source", versions[new])
                 verify_recovery(server, session, identity, room, cursor, [before])
+                # How far the devices are with the candidate, before the event that no backup has:
+                # a position behind that is refused as a whole, and the device starts over.
+                send_to_devices(server, session, devices, "candidate")
+                positions = expect_mark(server, devices, {}, "candidate", "with the candidate")
                 after = send_file(server, token, room, "after.bin", b"after the backup\x00\xff" * 47)
                 if before.event_id == after.event_id or before.content["url"] == after.content["url"]:
                     raise AssertionError("second write did not create a distinct event and upload")
@@ -217,6 +281,24 @@ def run(backend, old, new, old_migrations=None):
                 with running(restored, binary, url) as server:
                     check_versions(db, label, versions[binary])
                     verify_recovery(server, session, identity, room, cursor, [before], absent=after)
+                    # A number from the clock has thirteen digits. The other kind goes on from the backup.
+                    reached = positions
+                    counts_on = int(device_messages(server, "/v4/sync", devices["/v4/sync"])[1]) < 10**12
+                    send_to_devices(server, session, devices, "first")
+                    if counts_on:
+                        got = {way: device_messages(server, way, token, positions[way])[0] for way, token in devices.items()}
+                        if got != {"/v3/sync": [], "/v4/sync": "400 M_INVALID_PARAM"}:
+                            raise AssertionError(f"without the statement the {label} binary should miss the message, got {got}")
+                    else:
+                        reached = expect_mark(server, devices, positions, "first", f"on the {label} restore")
+                if label == "old":
+                    db.change(label, going_back(backend))
+                    with running(restored, binary, url) as server:
+                        send_to_devices(server, session, devices, "second")
+                        expect_mark(server, devices, reached, "second", "after the statement for going back")
+                    print(f"Devices got their messages after the statement for going back; without it {'not' if counts_on else 'too'}.")
+                elif counts_on:
+                    raise AssertionError("the candidate goes on from the number in the backup")
                 print(f"Fresh {label} restore served the last file message once and excluded the later event and media.")
             if inventory(media_backup) != saved_files:
                 raise AssertionError("the offline data backup changed during restore")

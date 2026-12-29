@@ -4,7 +4,7 @@
 SET @column_ddl = IF(EXISTS(
     SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE()
     AND table_name='media' AND column_name='quarantine_room'),
-    'SELECT 1','ALTER TABLE media ADD COLUMN quarantine_room LONGTEXT, ALGORITHM=INSTANT');
+    'SELECT 1','ALTER TABLE media ADD COLUMN quarantine_room LONGTEXT');
 PREPARE column_ddl FROM @column_ddl;
 EXECUTE column_ddl;
 DEALLOCATE PREPARE column_ddl;

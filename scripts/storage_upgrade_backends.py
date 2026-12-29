@@ -52,6 +52,12 @@ class Fixture:
         self.databases.add(label)
         return url
 
+    def change(self, label, statement):
+        """Run a statement on a restored copy whose server is stopped."""
+        if label == "source" or label not in self.databases:
+            raise ValueError(f"expected a restored database, got {label!r}")
+        self.backend.change(label, statement)
+
     def versions(self, label):
         if label not in self.databases:
             raise ValueError(f"unknown database {label!r}")
@@ -84,6 +90,10 @@ class SQLite:
             shutil.copyfileobj(source, target)
         return self.url(label)
 
+    def change(self, label, statement):
+        with closing(sqlite3.connect(self.path(label).as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute(statement)
+
     def migrations(self, label):
         uri = self.path(label).as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -112,6 +122,9 @@ class MySQL:
         if result.returncode:
             raise RuntimeError(f"mysql restore of {name} failed with exit {result.returncode}")
         return self.db.url(name)
+
+    def change(self, label, statement):
+        self.db.sql(f"USE upgrade_{label}; {statement}")
 
     def migrations(self, label):
         result = self.db.sql(f"SELECT version, success FROM upgrade_{label}.asaroton_mysql_migrations "
@@ -154,6 +167,10 @@ class PostgreSQL:
         postgres_command("pg_restore", "pg_restore", "--single-transaction", "--no-owner", "--no-acl",
                          "--dbname", url, archive)
         return url
+
+    def change(self, label, statement):
+        postgres_command("change PostgreSQL database", "psql", "-Xq", "-v", "ON_ERROR_STOP=1",
+                         fedlab.database_url(f"{self.prefix}_{label}"), "-c", statement)
 
     def migrations(self, label):
         url = fedlab.database_url(f"{self.prefix}_{label}")

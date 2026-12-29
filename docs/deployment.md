@@ -62,6 +62,36 @@ is done. It is a matter of seconds on a small server. A large one can take minut
 with 6 million events and 630,000 memberships took just over two. To know beforehand, run
 `asaroton --config asaroton.toml migrate` against a restored copy.
 
+### Going back to an earlier version
+
+If the two versions have the same migrations, stop Asaroton, put the old binary back and start it.
+If the new version has already added migrations, the old one refuses to start on that database, and
+no command takes them back. Then the database has to go back too:
+
+1. Stop Asaroton. Keep the database of the new version until you are satisfied.
+2. [Restore](#backup-and-restore) the backup from before the upgrade into a new, empty database,
+   with the files that belong to it.
+3. Run the statement below on the restored database.
+4. Set `database_url` to that database, put the old binary back and start it.
+
+```sql
+-- PostgreSQL
+SELECT setval('to_device_seq', (extract(epoch FROM clock_timestamp()) * 1000)::bigint);
+-- SQLite
+UPDATE sync_stream_positions SET position = unixepoch() * 1000 WHERE name = 'to_device';
+-- MySQL
+UPDATE sync_stream_positions SET position = UNIX_TIMESTAMP() * 1000 WHERE name = 'to_device';
+```
+
+A version with a migration 0081 (SQLite: 0065, MySQL: 0074) numbers the messages between devices,
+which bring the keys of encrypted rooms, by the clock. An earlier one goes on from the lower number
+in the backup, and without the statement a device that has used the later version misses such messages
+or has its `/v4/sync` refused. Going back to a version that has that migration needs no statement.
+
+What came after the backup is not in it: messages, uploads, new accounts and changed passwords. So
+decide soon after an upgrade. `asaroton-deploy rollback` changes the binary only. After a migration
+the server does not start until the database is back as well.
+
 ### Moving to another database
 
 `asaroton convert-database` copies a homeserver's database to an empty one of another kind,
@@ -132,6 +162,15 @@ under an administrator-controlled parent on each host. Install Python 3 on each 
 host. The receiver uses its standard library to flush the verified dump to disk before
 publishing it, then flushes the backup directory before starting the candidate.
 The receiver logs the final path and retains earlier dumps.
+
+The server is away for as long as the dump and reading it back take, and then for its migrations.
+Of a large database that can be long, and most of it goes into the compression. With `pg_dump` 16 or
+newer, built with Zstandard as the packages of Debian, Ubuntu and PostgreSQL are, this line in
+`/etc/default/asaroton-deploy` makes it shorter:
+
+```sh
+DUMP_CMD='runuser -u postgres -- pg_dump --format=custom --compress=zstd:3 --dbname="$DB"'
+```
 
 A dump is a complete copy of the database, with everything that is deleted from it later. Set
 `BACKUP_KEEP_DAYS=30` in `/etc/default/asaroton-deploy` to have dumps of more than thirty days old
