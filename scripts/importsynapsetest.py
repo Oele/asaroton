@@ -27,6 +27,7 @@ And what is easily forgotten:
   * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
     of it comes along (tracker #644);
   * who goes on from a sync on Synapse looks at everybody's devices again, once (tracker #752);
+  * who was reading back in a room on Synapse can go on from there;
   * a room of a version that this server does not know is left out, and named (tracker #756);
   * the import says how much it left behind;
   * the database of a Synapse that is too old is refused before anything is written (tracker #758).
@@ -500,6 +501,9 @@ def waiting(server, there, left):
 def places(server, left):
     """Where the clients are when Synapse stops."""
     left["since"] = request(server, "GET", "/sync?timeout=0", left["a"])["next_batch"]
+    left["read back"] = page = f"/rooms/{q(left['room'])}/messages?dir=b&limit=3"
+    left["read to"] = end = request(server, "GET", page, left["a"])["end"]
+    left["and then"] = [e["event_id"] for e in request(server, "GET", f"{page}&from={q(end)}", left["a"])["chunk"]]
     request(server, "POST", "/login", None, {"type": "m.login.password", "password": "pwpwpwpw",
             "identifier": {"type": "m.id.user", "user": "bob"}, "initial_device_display_name": "New"})
 
@@ -515,6 +519,10 @@ def verify_places(hs, left, say):
         f"who goes on from a sync on Synapse looks at the devices of everybody again, once ({changed})")
     status, answer = hs.req("GET", f"/_matrix/client/v3/keys/changes?from={q(since)}&to={q(after)}", None, a)
     say(status == 200 and sorted(answer["changed"]) == sorted(changed[0]), f"and is told so when asking for the changes ({status} {answer})")
+    status, answer = hs.req("GET", f"/_matrix/client/v3{left['read back']}&from={q(left['read to'])}", None, a)
+    got = [e["event_id"] for e in answer.get("chunk", [])]
+    say(status == 200 and got == left["and then"] and len(got) == 3,
+        f"reading back in a room goes on where it was on Synapse, at {left['read to']} ({status} {got})")
 
 
 def verify_waiting(hs, left, there, since, say):

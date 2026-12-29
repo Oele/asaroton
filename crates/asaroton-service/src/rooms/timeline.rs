@@ -19,11 +19,39 @@ pub struct StreamToken(pub i64);
 
 impl StreamToken {
     /// Accepts both bare `s<N>` tokens and full sync tokens (`s<N>_<...>`), since clients
-    /// hand `prev_batch`/`next_batch` from `/sync` to `/messages`.
+    /// hand `prev_batch`/`next_batch` from `/sync` to `/messages`. Clients also keep tokens of
+    /// Synapse, whose events have the same numbers after a migration: `t<depth>-<N>_<...>` from
+    /// a page of a room, and `m<N>~<...>`, with all events up to `N` and some later ones, when
+    /// several processes wrote.
     pub fn parse(s: &str) -> Option<Self> {
-        let n = s.strip_prefix('s')?;
-        let n = n.split(['_', '~']).next()?;
-        n.parse().ok().map(Self)
+        let n = match s.split_at_checked(1)? {
+            ("s" | "m", n) => n,
+            ("t", n) => n.split_once('-')?.1,
+            _ => return None,
+        };
+        n.split(['_', '~']).next()?.parse().ok().map(Self)
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::StreamToken;
+
+    #[test]
+    fn positions_of_synapse_are_understood() {
+        for (token, position) in [
+            ("s26", Some(26)),
+            ("s26_3_0_1_1_1_1_2_0_1_2_1_1_1", Some(26)),
+            ("t23-24_3_0_1_1_1_1_2_0_1_2_1_1_1", Some(24)),
+            ("t23--7_3_0_1_1_1_1_2_0_1_2_1_1_1", Some(-7)),
+            ("m55~1.57_2_0_1_1_1_1_2_0_1_2_1_1_1", Some(55)),
+            ("t23", None),
+            ("x26", None),
+            ("", None),
+            ("é", None),
+        ] {
+            assert_eq!(StreamToken::parse(token).map(|t| t.0), position, "{token}");
+        }
     }
 }
 

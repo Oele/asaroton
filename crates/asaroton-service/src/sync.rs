@@ -84,19 +84,19 @@ const EVERY_DEVICE_LIST: i64 = -1;
 
 impl SyncToken {
     /// A token issued by Synapse (`s<events>_<presence>_<typing>_<receipt>_<account_data>_...`,
-    /// ten parts or more) mapped onto ours after a migration. The event position is shared
+    /// ten parts or more) mapped onto ours after a migration. One that begins with
+    /// `m<events>~` is of several writers, who all were that far. The event position is shared
     /// because the stream orderings were imported unchanged; the other streams start over so
     /// pending to-device messages, account data and receipts are delivered, while typing
     /// continues from now. Whose devices changed on Synapse since then is not known here, so
     /// that everybody's lists count as changed, once.
     #[must_use]
     pub fn from_synapse(s: &str, now: &SyncToken) -> Option<Self> {
-        let rest = s.strip_prefix('s')?;
-        let parts: Vec<&str> = rest.split('_').collect();
-        if parts.len() <= 9 {
+        let rest = s.strip_prefix(['s', 'm'])?;
+        if rest.split('_').count() <= 9 {
             return None;
         }
-        let events = parts[0].parse::<i64>().ok()?;
+        let events = rest.split(['_', '~']).next()?.parse::<i64>().ok()?;
         Some(Self {
             events: events.min(now.events),
             account_data: 0,
@@ -2166,5 +2166,8 @@ mod token_tests {
         assert_eq!((mapped.events, mapped.profile), (10, 9));
         assert_eq!(mapped.device_lists, super::EVERY_DEVICE_LIST);
         assert!(SyncToken::from_synapse("s10_2_3_4_5_6_7_8_9", &now).is_none());
+        let of_several = SyncToken::from_synapse("m8~1.10~2.9_2_3_4_5_6_7_8_9_10", &now)
+            .unwrap_or_else(|| panic!("a token of several writers"));
+        assert_eq!(of_several.events, 8);
     }
 }
