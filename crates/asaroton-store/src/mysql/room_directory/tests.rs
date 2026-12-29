@@ -47,12 +47,16 @@ async fn state_is_looked_up(url: &str) {
         sqlx::query(sql).execute(&db.pool).await.unwrap();
     }
     let rows_read = async || {
-        let (_, count): (String, String) =
-            sqlx::query_as("SHOW SESSION STATUS LIKE 'Handler_read_next'")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        count.parse::<i64>().unwrap()
+        let along_an_index: Vec<(String, String)> = sqlx::query_as(
+            "SHOW SESSION STATUS WHERE Variable_name IN ('Handler_read_next','Handler_read_prev')",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        let counts = along_an_index
+            .iter()
+            .map(|(_, n)| n.parse::<i64>().unwrap());
+        counts.sum::<i64>()
     };
     let room = [room_id!("!open:here.test").to_owned()];
     let by_name = crate::AdminRoomQuery {
@@ -65,13 +69,19 @@ async fn state_is_looked_up(url: &str) {
         offset: 0,
     };
     let mut before = rows_read().await;
-    for question in 0..6 {
+    for question in 0..8 {
         match question {
             0 => drop(db.public_rooms_text(None).await.unwrap()),
             1 => drop(db.public_rooms_text(Some(&room)).await.unwrap()),
             2 => drop(db.open_rooms(None).await.unwrap()),
             3 => drop(db.open_rooms(Some(&room)).await.unwrap()),
             4 => drop(db.list_rooms(Some("term"), 10, 0).await.unwrap()),
+            5 => drop(db.latest_stream_orderings(&room, None).await.unwrap()),
+            6 => drop(
+                db.latest_stream_orderings(&room, Some(&["m.room.member".into()]))
+                    .await
+                    .unwrap(),
+            ),
             _ => drop(
                 crate::RoomStore::admin_rooms(&db, "here.test", &by_name)
                     .await

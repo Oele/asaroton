@@ -207,21 +207,23 @@ impl MySqlStore {
         if rooms.is_empty() || types.is_some_and(<[String]>::is_empty) {
             return Ok(HashMap::new());
         }
-        let filter = if types.is_some() {
-            "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (ty LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
-              WHERE e.event_type = CAST(wanted.ty AS BINARY))"
-        } else {
-            ""
+        // The type is read in any case: without a long column in the question InnoDB reads many
+        // rows ahead, a millisecond for each room.
+        let wanted = match types {
+            Some(types) => format!("e.event_type IN ({})", vec!["?"; types.len()].join(",")),
+            None => "e.event_type >= ''".to_owned(),
         };
-        // One backwards probe of the (room_pk, stream_ordering) index per known room.
+        // From the newest event of each known room back to the first that will do. With another
+        // index, or without the room in the order, MySQL reads and sorts all events of the room.
         let mut query = sqlx::query_as::<_, (String, i64)>(AssertSqlSafe(format!(
             "SELECT CONVERT(r.room_id USING utf8mb4), newest.stream_ordering {REQUESTED_ROOMS}
-             JOIN LATERAL (SELECT e.stream_ordering FROM events e WHERE e.room_pk = r.id
-                    AND {VISIBLE} {filter} ORDER BY e.stream_ordering DESC LIMIT 1) newest ON TRUE"
+             JOIN LATERAL (SELECT e.stream_ordering FROM events e FORCE INDEX (timeline)
+                  WHERE e.room_pk = r.id AND {VISIBLE} AND {wanted}
+                  ORDER BY e.room_pk DESC, e.stream_ordering DESC LIMIT 1) newest ON TRUE"
         )))
         .bind(Json(rooms.iter().collect::<BTreeSet<_>>()));
-        if let Some(types) = types {
-            query = query.bind(Json(types));
+        for ty in types.unwrap_or_default() {
+            query = query.bind(ty.as_bytes());
         }
         query
             .fetch_all(&self.pool)
