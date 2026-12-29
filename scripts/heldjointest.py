@@ -113,9 +113,10 @@ def run(hs, peers):
     fetched.clear()
     room = with_guests(made(mute, "mute"))
     status, answer, seconds = join(room, a)
-    asked = len(fetched)
+    asked = list(fetched)
     check(status == 200 and members(room, a) == {alice, room.owner}, f"Alice is in the room with those who could be checked ({status} {answer}, {seconds:.1f} s)")
-    check(asked == 1, f"it was asked for one event, not for all that its answer lacks ({asked})")
+    # The same one is asked for once more when the connection was one that was kept.
+    check(len(set(asked)) == 1 and len(asked) <= 2, f"it was asked for one event, not for all that its answer lacks ({asked})")
     silent[0] = False
     check(wait_for(lambda: members(room, a) == {alice, room.owner, *guests}, 60), f"the others are there when it answers ({members(room, a)})")
     check(hs.proc.poll() is None, "the server is still running")
