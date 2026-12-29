@@ -11,8 +11,6 @@
 //! same call an answer for which it was looked at counts no more. If one was not here to be looked
 //! at, the answer is not remembered. The links between the events, by which the chains are found,
 //! stay what they are.
-//!
-//! In a room of version 1 the order of the branches counts too: there nothing is remembered.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},

@@ -938,7 +938,7 @@ pub(crate) struct ResolveStats {
     pub(crate) resolve_time: std::time::Duration,
 }
 
-/// Resolve `maps`, room version 2 and later. With `shared` they have only the places in which they
+/// Resolve `maps`. With `shared` they have only the places in which they
 /// differ, and so has the result: beside those only what comes in a place where none has anything.
 pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
     graph: &G,

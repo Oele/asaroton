@@ -46,7 +46,6 @@ impl Room {
 /// Users of another server do this and that, after any of the latest events.
 async fn many_branches(version: RoomVersionId, pool: sqlx::PgPool) {
     let mut rng = StdRng::seed_from_u64(3);
-    let last_counts = version == RoomVersionId::V1;
     let mut room = Room::of_version(version, pool, RoomPreset::PublicChat).await;
     let users: Vec<OwnedUserId> = (0..9)
         .map(|n| OwnedUserId::try_from(format!("@u{n}:remote.test")).unwrap())
@@ -74,13 +73,6 @@ async fn many_branches(version: RoomVersionId, pool: sqlx::PgPool) {
         let latest = &events[events.len().saturating_sub(4)..];
         let prevs: Vec<OwnedEventId> = latest.choose_multiple(&mut rng, many).cloned().collect();
         let state = room.state_after(&prevs).await;
-        if last_counts {
-            let last = prevs.last().unwrap();
-            let alone = room.state_after(std::slice::from_ref(last)).await;
-            assert_eq!(state, alone);
-            let twice = [last.clone(), latest[0].clone(), last.clone()];
-            assert_eq!(room.state_after(&twice).await, alone);
-        }
         let joined = |user: &&OwnedUserId| {
             let place = (MEMBER.into(), user.to_string());
             state.get(&place).is_some_and(|id| joins.contains(id))
@@ -142,12 +134,12 @@ async fn many_branches(version: RoomVersionId, pool: sqlx::PgPool) {
     // It says nothing when hardly any was told by differences.
     assert!(resolved >= 30 && next >= 25, "{resolved} {next}");
     let [accepted, soft_failed, rejected] = outcomes;
-    assert!(accepted >= 20 && rejected >= 20, "{outcomes:?}");
-    // Where the last branch counts, the room mostly has the state that is before the next event.
-    assert!(soft_failed >= 20 || last_counts, "{outcomes:?}");
+    assert!(
+        accepted >= 20 && soft_failed >= 20 && rejected >= 20,
+        "{outcomes:?}"
+    );
 }
 
-/// There the state of the last branch counts, and it is the event's own.
 #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
 async fn many_branches_of_version_1(pool: sqlx::PgPool) {
     many_branches(RoomVersionId::V1, pool).await;
@@ -249,8 +241,6 @@ async fn what_came_late(version: RoomVersionId, pool: sqlx::PgPool) {
         user_id!("@mal:remote.test"),
         user_id!("@new:remote.test"),
     );
-    // There nothing is replaced.
-    let replaces = version != RoomVersionId::V1;
     // There an event is judged by what it cites, also where that was replaced since.
     let of_version_12 = version == RoomVersionId::V12;
     let mut late = Late {
@@ -271,7 +261,7 @@ async fn what_came_late(version: RoomVersionId, pool: sqlx::PgPool) {
     let outcome = late.room.after_gap(&said, &state).await;
     assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
     let what = "a ban of somebody who only talked since";
-    late.gets(&[&ban], replaces, what).await;
+    late.gets(&[&ban], true, what).await;
 
     late.next_room(bob, mal).await;
     let ban = late.missed(to_mal, &is("ban")).await;
@@ -304,7 +294,7 @@ async fn what_came_late(version: RoomVersionId, pool: sqlx::PgPool) {
     let renamed = json!({ "membership": "join", "displayname": "mal" });
     late.now(own(mal), &renamed).await;
     let what = "a leave of somebody who joined once more without one";
-    late.gets(&[&kick], replaces, what).await;
+    late.gets(&[&kick], true, what).await;
 
     late.next_room(bob, mal).await;
     let kick = late.missed(to_mal, &is("leave")).await;
@@ -317,7 +307,7 @@ async fn what_came_late(version: RoomVersionId, pool: sqlx::PgPool) {
     let topic = json!({ "topic": "in the gap" });
     let topic = late.missed((bob, TOPIC, ""), &topic).await;
     let what = "a topic that is newer than the one that is there";
-    late.gets(&[&topic], replaces, what).await;
+    late.gets(&[&topic], true, what).await;
     let since = json!({ "topic": "since" });
     late.room.alice_sets(TOPIC, since).await;
     late.gets(&[&topic], false, "a topic that is older").await;
@@ -336,7 +326,7 @@ async fn what_came_late(version: RoomVersionId, pool: sqlx::PgPool) {
     late.gets(&[&join], true, "a join").await;
     late.alice_closes().await;
     let what = "a join in a room that was closed since";
-    late.gets(&[&join], !replaces || of_version_12, what).await;
+    late.gets(&[&join], of_version_12, what).await;
 
     late.next_room(bob, mal).await;
     late.now(to_mal, &is("ban")).await;
@@ -346,7 +336,6 @@ async fn what_came_late(version: RoomVersionId, pool: sqlx::PgPool) {
     late.gets(&[&ban], false, "what is there already").await;
 }
 
-/// There the last branch counts, whatever it has.
 #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
 async fn what_came_late_in_version_1(pool: sqlx::PgPool) {
     what_came_late(RoomVersionId::V1, pool).await;

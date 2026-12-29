@@ -46,11 +46,6 @@ pub fn resolve(
     )?)
 }
 
-/// Whether this room version needs the legacy (v1) state resolution algorithm.
-pub fn needs_state_res_v1(rules: &RoomVersionRules) -> bool {
-    matches!(rules.state_res, StateResolutionVersion::V1)
-}
-
 /// Convenience: build a `StateMap` from state PDUs.
 pub fn state_map_from_pdus<'a>(pdus: impl IntoIterator<Item = &'a Pdu>) -> StateMap {
     let mut map = StateMap::new();

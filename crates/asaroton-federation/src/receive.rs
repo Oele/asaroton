@@ -18,7 +18,7 @@ use std::{
     sync::LazyLock,
 };
 
-use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
+use asaroton_core::{Pdu, auth, redaction, room_version, signing};
 use asaroton_service::{
     Notification, Services,
     erasure::{Moment, gets_redacted},
@@ -2271,11 +2271,8 @@ impl Federation {
             })
             .collect();
         if let Some(mut groups) = groups {
-            // Each once. In rooms of version 1 the last one counts.
             let mut seen = HashSet::new();
-            groups.reverse();
             groups.retain(|group| seen.insert(*group));
-            groups.reverse();
             if let Some(parted) = self.parted(room_id, &groups).await? {
                 let resolved = self.resolve_parted(room_id, rules, &parted, &[]).await?;
                 let (state, looked_at) = resolved;
@@ -2338,7 +2335,7 @@ impl Federation {
         Ok((Before::Whole(state), met))
     }
 
-    /// Adds the state of a group to `states`, unless that has it: then it only moves to the end.
+    /// Adds the state of a group to `states`, unless that has it.
     async fn add_state(
         &self,
         _place: &StatePlace,
@@ -2999,21 +2996,6 @@ impl Federation {
         shared: Option<&dyn Shared>,
         pinned: &[Pdu],
     ) -> Result<(StateMap<OwnedEventId>, Option<LookedAt>)> {
-        if state::needs_state_res_v1(rules) {
-            // Room version 1: ruma does not implement its state resolution. The most recent
-            // state map is taken as an approximation, which only affects very old rooms, and
-            // there only when the states really differ. That is the moment this server can
-            // come to disagree with the others, so it is said, once for a room.
-            let differ = maps.windows(2).any(|pair| pair[0] != pair[1]);
-            if differ && self.approximated_rooms.insert(room_id.to_owned()) {
-                tracing::warn!(
-                    %room_id,
-                    states = maps.len(),
-                    "the state of a room of version 1 was resolved by approximation: the newest of the diverging states was taken (docs/spec-coverage.md)"
-                );
-            }
-            return Ok((maps.last().cloned().unwrap_or_default(), None));
-        }
         // The auth chains are worked out only as far as the result depends on them, and only
         // the events the resolution reads are loaded (see `state_res`).
         let started = std::time::Instant::now();

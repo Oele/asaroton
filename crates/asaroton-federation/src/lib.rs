@@ -159,9 +159,6 @@ pub struct Federation {
     /// `failed_txns`).
     failed_parts: failed_txns::FailedParts,
     test_write: failed_txns::TestWrite,
-    /// Rooms of version 1 whose state was resolved by approximation since the start: each
-    /// is reported once (see `resolve_states`).
-    approximated_rooms: dashmap::DashSet<ruma::OwnedRoomId>,
     /// Weak handle to ourselves, for code paths that need an `Arc<Federation>`.
     weak_self: std::sync::OnceLock<std::sync::Weak<Federation>>,
 }
@@ -230,7 +227,6 @@ impl Federation {
             asked_about: pending::AskedAbout::default(),
             policy_down: dashmap::DashMap::new(),
             device_lists: device_lists::DeviceLists::default(),
-            approximated_rooms: dashmap::DashSet::new(),
             failed_parts: failed_txns::FailedParts::default(),
             test_write: failed_txns::TestWrite::default(),
             weak_self: std::sync::OnceLock::new(),

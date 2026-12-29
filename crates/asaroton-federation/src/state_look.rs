@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use asaroton_core::{Pdu, room_version, state::needs_state_res_v1};
+use asaroton_core::{Pdu, room_version};
 use asaroton_store::{Direction, StateGroupId, StoredEvent};
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedServerName, RoomId, ServerName,
@@ -158,10 +158,6 @@ impl Federation {
             return Ok(Outcome::NotShared);
         };
         let rules = room_version::rules(&room.room_version)?;
-        // Of rooms of version 1 the state is approximated here.
-        if needs_state_res_v1(&rules) {
-            return Ok(Outcome::Skipped);
-        }
         let Some((event, group)) = self.event_to_compare_at(room_id, servers).await? else {
             return Ok(Outcome::Skipped);
         };

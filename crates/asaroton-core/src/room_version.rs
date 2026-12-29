@@ -1,6 +1,9 @@
 //! Supported room versions and their rule sets.
 
-use ruma::{RoomVersionId, room_version_rules::RoomVersionRules};
+use ruma::{
+    RoomVersionId,
+    room_version_rules::{RoomVersionRules, StateResolutionV2Rules, StateResolutionVersion},
+};
 
 use crate::{Error, Result};
 
@@ -31,13 +34,21 @@ pub fn is_supported(version: &RoomVersionId) -> bool {
 }
 
 /// The rule set for a room version, or an error if it is unsupported.
+///
+/// The library has no state resolution for version 1. Those rooms get that of version 2, which is
+/// the only thing in which the two versions differ: it holds every state against the same
+/// authorization rules, and mostly comes to the same state.
 pub fn rules(version: &RoomVersionId) -> Result<RoomVersionRules> {
     if !is_supported(version) {
         return Err(Error::UnsupportedRoomVersion(version.clone()));
     }
-    version
+    let mut rules = version
         .rules()
-        .ok_or_else(|| Error::UnsupportedRoomVersion(version.clone()))
+        .ok_or_else(|| Error::UnsupportedRoomVersion(version.clone()))?;
+    if matches!(rules.state_res, StateResolutionVersion::V1) {
+        rules.state_res = StateResolutionVersion::V2(StateResolutionV2Rules::V2_0);
+    }
+    Ok(rules)
 }
 
 #[cfg(test)]
@@ -47,7 +58,8 @@ mod tests {
     #[test]
     fn every_supported_version_has_rules() {
         for v in &SUPPORTED_ROOM_VERSIONS {
-            assert!(rules(v).is_ok(), "no rules for {v}");
+            let rules = rules(v).unwrap_or_else(|_| panic!("no rules for {v}"));
+            assert!(rules.state_res.v2_rules().is_some(), "{v}");
         }
     }
 

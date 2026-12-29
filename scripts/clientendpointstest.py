@@ -7,7 +7,7 @@
   - `GET /account/3pid` is an empty list on a server that keeps no e-mail addresses or phone
     numbers, not an unknown endpoint.
   - A room of version 1 is announced in the server's log when it comes to the server, because
-    state resolution for that version is approximated; a room of the current version is not.
+    its state is resolved as in version 2; a room of the current version is not.
   - `GET /rooms/{roomId}/messages` leaves `end` out of an empty page with nothing beyond it,
     forwards at the newest event as well as backwards at the first: a client that pages
     until `end` is missing has to come to a stop.

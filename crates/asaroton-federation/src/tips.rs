@@ -31,15 +31,9 @@ impl States {
         self.groups.push(group);
     }
 
-    /// Whether the state of `group` is here. It moves to the end, as if it had been added: in
-    /// rooms of version 1 the last one counts.
-    pub(crate) fn has(&mut self, group: StateGroupId) -> bool {
-        let Some(at) = self.index(Some(group)) else {
-            return false;
-        };
-        self.maps[at..].rotate_left(1);
-        self.groups[at..].rotate_left(1);
-        true
+    /// Whether the state of `group` is here.
+    pub(crate) fn has(&self, group: StateGroupId) -> bool {
+        self.index(Some(group)).is_some()
     }
 
     fn index(&self, group: Option<StateGroupId>) -> Option<usize> {
@@ -130,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn each_state_is_there_once_and_the_last_one_last() {
+    fn each_state_is_there_once() {
         let (one, two) = (state(&[("a", "1")]), state(&[("a", "2")]));
         let mut states = States::default();
         for (group, map) in [(1, &one), (2, &two), (1, &one)] {
@@ -138,8 +132,8 @@ mod tests {
                 states.push(Some(group), map.clone());
             }
         }
-        assert_eq!(states.groups, [Some(2), Some(1)]);
-        assert_eq!(states.maps, [two.clone(), one.clone()]);
+        assert_eq!(states.groups, [Some(1), Some(2)]);
+        assert_eq!(states.maps, [one.clone(), two.clone()]);
         assert_eq!(states.group_of(&two), Some(2));
         assert_eq!(states.group_of(&state(&[("a", "3")])), None);
     }

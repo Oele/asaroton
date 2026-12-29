@@ -14,12 +14,15 @@ template lost the hashes too. With two real servers and a mock one, for both ver
   * invitations between the two servers in both directions, each followed by a join and a message
     both ways;
   * knocking does not exist here: `make_knock` is refused;
+  * where the room has two branches, a ban on one of them holds, also when the other comes last;
+  * a member's server that gives a state of its own making with its events, with the power levels
+    that it likes or without any, changes nothing in the state of the room;
   * the room is upgraded to version 11 and 12; the other server's user finds the way from the
     tombstone to the new room, and from its create event back to the tombstone.
 
 Rooms of version 3, 6, 11 and 12 still get bare IDs, for joins, leaves and (from 7) knocks.
 
-Needs what scripts/fedlab.py needs. Takes about half a minute.
+Needs what scripts/fedlab.py needs. Takes about three quarters of a minute.
 
 Usage: scripts/oldroomstest.py [--keep]     (--keep leaves the work directories and databases)
 """
@@ -50,6 +53,21 @@ def run(hs1, hs2, mock):
         st, r = hs.req("POST", API + "/createRoom", {"preset": "public_chat", "room_version": version, "name": "Old hall", **extra}, token)
         assert st == 200, r
         return r["room_id"]
+
+    # What the mock server gives when it is asked: events, the state before one, and what is missing
+    # before one.
+    theirs, states, missing = {}, {}, {}
+
+    def give(table, answer):
+        def serve(handler, m):
+            found = table.get(urllib.parse.unquote(m[1]))
+            handler.answer(*((200, answer(found)) if found else (404, {"errcode": "M_NOT_FOUND", "error": "mock"})))
+        return serve
+
+    ids = lambda state: [ev["event_id"] for ev in state]
+    mock.routes.append((re.compile(rf"{FED}/v1/event/([^/?]+)"), give(theirs, lambda ev: {"origin": mock.name, "origin_server_ts": 0, "pdus": [ev]})))
+    mock.routes.append((re.compile(rf"{FED}/v1/state_ids/[^/?]+\?event_id=([^&]+)"), give(states, lambda state: {"pdu_ids": ids(state), "auth_chain_ids": ids(state)})))
+    mock.put_routes.append((re.compile(rf"{FED}/v1/get_missing_events/"), lambda handler, _m, body: handler.answer(200, {"events": missing.get(body["latest_events"][0], [])})))
 
     def act(hs, token, room, what, body=None, via=None):
         return hs.req("POST", f"{API}/rooms/{q(room)}/{what}" + (f"?via={q(via.name)}&server_name={q(via.name)}" if via else ""), body or {}, token)
@@ -158,6 +176,91 @@ def run(hs1, hs2, mock):
 
         st, r = template("knock", carol, "?ver=1&ver=2")
         check(st in (400, 403), f"make_knock is refused, there is no knocking in {what} ({st}, {r.get('errcode')})")
+
+        def entered(levels, *users):
+            """A new room of alice with these users of the mock server in it. Its ID, its last event,
+            and its state by then."""
+            room = make_room(hs1, a, version)
+            for user in users:
+                st, r = mock.fed(hs1.fed, "GET", f"{FED}/v1/make_join/{q(room)}/{q(user)}?ver={version}")
+                assert st == 200, r
+                event = signed(r["event"], user)
+                st, r = mock.fed(hs1.fed, "PUT", f"{FED}/v2/send_join/{q(room)}/{q(event['event_id'])}", event)
+                assert st == 200, r
+            st, r = hs1.req("PUT", f"{API}/rooms/{q(room)}/state/m.room.power_levels/", {"users": levels}, a)
+            assert st == 200, r
+            st, r = hs1.req("PUT", f"{API}/rooms/{q(room)}/send/m.room.message/last", {"msgtype": "m.text", "body": "the last"}, a)
+            last = mock.fed(hs1.fed, "GET", f"{FED}/v1/event/{q(r['event_id'])}")[1]["pdus"][0]
+            st, state = mock.fed(hs1.fed, "GET", f"{FED}/v1/state/{q(room)}?event_id={q(last['event_id'])}")
+            return room, last, {(ev["type"], ev["state_key"]): ev for ev in state["pdus"]}
+
+        def push(event):
+            """What this server says of an event."""
+            st, r = mock.fed(hs1.fed, "PUT", f"{FED}/v1/send/{uuid.uuid4().hex}", {"origin": mock.name, "origin_server_ts": event["origin_server_ts"], "pdus": [event], "edus": []})
+            return r["pdus"][event["event_id"]]
+
+        for ban_last in (True, False):
+            order = "the ban last" if ban_last else "the ban first"
+            print(f"-- {what}: two branches, {order}")
+            forked, fork, now = entered({alice: 100, dave: 100}, dave, carol)
+
+            def branch(user, kind, content, auth=(), **more):
+                """An event after the fork, which knows of no other; what this server says of it."""
+                keys = [("m.room.create", ""), ("m.room.power_levels", ""), ("m.room.member", user), *auth]
+                return push(signed({"type": kind, "room_id": forked, "content": content, "auth_events": [reference_v1(now[k]) for k in keys],
+                                    "prev_events": [reference_v1(fork)], "depth": fork["depth"] + 1, **more}, user))
+
+            both = [lambda: branch(carol, "m.room.message", {"msgtype": "m.text", "body": "one branch"}),
+                    lambda: branch(dave, "m.room.member", {"membership": "ban"}, [("m.room.member", carol)], state_key=carol)]
+            answers = [send() for send in (both if ban_last else both[::-1])]
+            check(answers == [{}, {}] and membership(hs1, a, forked, carol) == "ban", f"the ban holds in the room ({answers}, {membership(hs1, a, forked, carol)})")
+            hs1.message(a, forked, "both branches")
+            check(membership(hs1, a, forked, carol) == "ban", f"and after they came together ({membership(hs1, a, forked, carol)})")
+
+        for levels in ({"users": {carol: 100, alice: 0}}, None):
+            print(f"-- {what}: a state of its own, {'with its own' if levels else 'without'} power levels")
+            taken, last, now = entered({alice: 100}, dave, carol)
+
+            def state():
+                st, r = hs1.req("GET", f"{API}/rooms/{q(taken)}/state", None, a)
+                return {(ev["type"], ev["state_key"]): ev["event_id"] for ev in r} if st == 200 else r
+
+            before = state()
+            given = [now["m.room.create", ""], now["m.room.member", carol]]
+            nowhere = [f"$nowhere:{mock.name}", {"sha256": "A" * 43}]
+            if levels:
+                # Older than those of the room, and nearer to its beginning.
+                given.append(signed_event_v1(mock.name, mock.key, "ed25519:k1", {
+                    "type": "m.room.power_levels", "state_key": "", "room_id": taken, "sender": carol, "content": levels,
+                    "auth_events": [reference_v1(ev) for ev in given], "prev_events": [nowhere], "depth": 0,
+                    "origin_server_ts": now["m.room.create", ""]["origin_server_ts"]}))
+
+            # Its events refer to those of the room itself.
+            auth = [reference_v1(now[k]) for k in (("m.room.create", ""), ("m.room.power_levels", ""), ("m.room.member", carol))]
+
+            def after(ref, kind="m.room.message", **more):
+                depth = last["depth"] + len(theirs) + 1
+                event = signed({"type": kind, "room_id": taken, "content": {"msgtype": "m.text", "body": f"at {depth}"},
+                                "auth_events": auth, "prev_events": [ref], "depth": depth, **more}, carol)
+                theirs[event["event_id"]] = event
+                return event
+
+            theirs.update((ev["event_id"], ev) for ev in given)
+            far = after(nowhere)
+            near = after(reference_v1(far))
+            pushed = after(reference_v1(near))
+            states[far["event_id"]] = given
+            missing[pushed["event_id"]] = [near]
+            answer = push(pushed)
+            check(answer == {} and arrives(hs1, a, taken, pushed["content"]["body"]), f"an event after a gap is taken ({answer})")
+            check(state() == before, f"the state of the room stays ({len(before)} before, now {state()})")
+            hs1.message(a, taken, "both branches")
+            check(state() == before, "and after they came together")
+            answer = push(after(reference_v1(pushed), "m.room.member", state_key=alice, content={"membership": "ban"},
+                                auth_events=[*auth, reference_v1(now["m.room.member", alice])]))
+            check(state() == before, f"its user cannot ban the creator ({answer})")
+            st, r = hs1.req("PUT", f"{API}/rooms/{q(taken)}/state/m.room.topic/", {"topic": "still here"}, a)
+            check(st == 200, f"who still has the say ({st}, {r.get('error', '')})")
 
         print(f"-- {what}: two servers")
 

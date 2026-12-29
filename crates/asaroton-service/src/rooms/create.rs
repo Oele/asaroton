@@ -51,22 +51,20 @@ impl Services {
     /// room that is created, joined or knocked on, and one a user is invited to. Returns
     /// whether the room is new.
     ///
-    /// A new room of version 1 is worth a warning: state resolution for that version is
-    /// not implemented (see `Federation::resolve_states`), and whoever runs the server
-    /// should know that it is in such a room before the approximation matters.
+    /// A new room of version 1 is worth a warning: its state is resolved as in version 2 (see
+    /// `asaroton_core::room_version::rules`), and whoever runs the server should know that it is
+    /// in such a room before that makes a difference.
     pub async fn register_room(&self, room: RoomInfo) -> Result<bool> {
-        let approximated = room_version::rules(&room.room_version)
-            .is_ok_and(|rules| asaroton_core::state::needs_state_res_v1(&rules));
         let (room_id, version) = (room.room_id.clone(), room.room_version.clone());
         let is_new = match self.store.create_room(room).await {
             Err(asaroton_store::Error::RoomIsLeaving) => return Err(Error::room_is_leaving()),
             done => done?,
         };
-        if is_new && approximated {
+        if is_new && version == RoomVersionId::V1 {
             tracing::warn!(
                 %room_id,
                 room_version = %version,
-                "a room of version 1 has come to this server (created, joined, knocked on or invited to): state resolution for that version is approximated here (docs/spec-coverage.md), and the server can come to disagree with other servers about the room's state"
+                "a room of version 1 has come to this server (created, joined, knocked on or invited to): its state is resolved here as in rooms of version 2 (docs/spec-coverage.md), and where its history has branches the server can, in rare cases, come to disagree with other servers about that state"
             );
         }
         Ok(is_new)

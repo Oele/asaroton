@@ -16,7 +16,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use asaroton_core::{
     Pdu,
-    state::{StateMap, needs_state_res_v1, state_map_from_pdus},
+    state::{StateMap, state_map_from_pdus},
 };
 use asaroton_service::whole_states::StatePlace;
 use asaroton_store::{Branches, CurrentStateEntry, StateGroupId, StoredEvent};
@@ -250,8 +250,7 @@ impl Federation {
     }
 
     /// Which of these state events, which came late, belong in a state and are not there: those that
-    /// win where it meets a branch that has them. In rooms of version 1 the last branch counts,
-    /// whatever it has, so there they only fill places that are empty.
+    /// win where it meets a branch that has them.
     pub(crate) async fn late_that_hold(
         &self,
         room_id: &RoomId,
@@ -269,9 +268,7 @@ impl Federation {
             Before::Whole(all) => (all.clone(), None),
         };
         hold.retain(|place, id| there.get(place) != Some(id));
-        if needs_state_res_v1(rules) {
-            hold.retain(|place, _| !there.contains_key(place));
-        } else if !hold.is_empty() {
+        if !hold.is_empty() {
             let mut states = States::default();
             let mut with_late = there.clone();
             with_late.extend(hold.clone());
@@ -366,9 +363,8 @@ impl Federation {
         written.sort_unstable();
         written.dedup();
 
-        // The branches, each once and in the order of their whole states (`new_current_state`):
-        // in rooms of version 1 the last one counts. That of the event goes first. After a state
-        // event it is none of the others, whatever its group is.
+        // The branches, each once, that of the event first. After a state event it is none of the
+        // others, whatever its group is.
         let mut groups = vec![before];
         let apart = usize::from(event.own.is_some());
         for tip in event.tips {
@@ -376,10 +372,9 @@ impl Federation {
             let Some(group) = other.and_then(|other| other.state_group) else {
                 continue;
             };
-            if let Some(at) = groups[apart..].iter().position(|there| *there == group) {
-                groups.remove(apart + at);
+            if !groups[apart..].contains(&group) {
+                groups.push(group);
             }
-            groups.push(group);
         }
         groups.push(settled.group);
         let Some(mut parted) = self.parted(room_id, &groups).await? else {

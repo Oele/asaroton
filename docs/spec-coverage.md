@@ -62,10 +62,11 @@ Known deviations (Complement): UIA accepts an `auth` dict without a session like
 (TestRegistration's strictness subtest, skipped for Synapse too); TestIsDirectFlagFederation sends
 a room-version-12 invite without `m.room.create` in `invite_room_state`, which v1.16 (MSC4311)
 requires receivers to reject (it passes on servers that still default to room version 11).
-State resolution for room version 1 is approximated: where the room's history has diverged, the
-state of a branch that was known here before the newest event is taken instead of running the
-version 1 algorithm, which the state resolution library does not implement. Only rooms created with version 1 and never upgraded are affected;
-the server logs a warning when it comes to be in such a room and when the approximation is used.
+The state of rooms of version 1 is resolved with the algorithm of version 2 (that of room versions 2
+to 11), as the state resolution library does not implement the one of version 1. The authorization
+rules are those of version 1, and mostly the outcome is the same. Where the history of such a room
+has diverged it can, in rare cases, be another than that of servers that run the algorithm of version
+1. The server logs a warning when it comes to be in such a room.
 Room versions 1 to 5 do not hold events to canonical JSON, so theirs can have numbers with a fraction
 or beyond 2^53 - 1. Asaroton has no place for those: an event with one is taken in its redacted form
 where a redaction removes it, and left out where it does not (in `m.room.power_levels`, or outside
