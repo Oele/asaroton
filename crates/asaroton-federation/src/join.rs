@@ -2525,6 +2525,9 @@ pub(crate) mod resident_tests;
 pub(crate) mod asking_tests;
 
 #[cfg(test)]
+mod shown_state_tests;
+
+#[cfg(test)]
 mod invite_v1_tests {
     use super::{falls_back_to_v1_invite, v1_invite_room_version};
     use crate::Error;

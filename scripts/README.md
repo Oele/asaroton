@@ -49,6 +49,8 @@ connection before running the checks. The tests use the dependency versions in
 
 Each of these starts a throwaway server from `target/debug/asaroton` with a database of its
 own (through `fedlab.py`, which also plays the other homeservers, or starts two real ones).
+The homeservers that it plays check the hash and the signature of each event that shows them a
+room, with every invitation and every answer to a knock, whatever the script is about.
 Those with an optional `[URL]` run against a server that is already there (registration
 open) when given one; `rtctest.py` and `loadtest.py` always need one.
 For a local lab, build the binary with `cargo build --locked -p asaroton`, put the

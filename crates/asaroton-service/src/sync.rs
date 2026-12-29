@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use asaroton_core::canonical;
 use asaroton_store::{CurrentStateEntry, Direction, Membership, StateGroupId, StoredEvent};
 use ruma::{
     DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -1708,14 +1709,14 @@ impl Services {
         Ok(delta)
     }
 
-    /// The stripped-state subset of a room's current state as full events, for
-    /// `invite_room_state` / `knock_room_state` over federation.
+    /// The events of a room's current state whose types stripped state has, for the server of who
+    /// knocks: as they were signed, so that it can check each by its hash and signature.
     pub async fn stripped_state_full(&self, room_id: &RoomId) -> Result<Vec<Value>> {
         let state = self.store.current_state_pdus(room_id).await?;
         Ok(state
             .iter()
             .filter(|se| is_stripped_state_type(se.pdu.state_tuple().map(|(t, _)| t).as_ref()))
-            .map(|se| se.pdu.to_client_json())
+            .map(|se| canonical::to_json_value(se.pdu.to_federation_json()))
             .collect())
     }
 

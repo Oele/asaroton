@@ -1,6 +1,7 @@
 //! Membership changes initiated by local users: join, leave, invite, kick, ban, unban, forget.
 //! Remote rooms and remote users are handled by the federation crate in a later phase.
 
+use asaroton_core::canonical;
 use asaroton_store::StoredEvent;
 use ruma::{
     OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, UserId,
@@ -887,8 +888,8 @@ impl Services {
                 ))
             );
             if keep {
-                // Full events: the invitee's server can then verify the create event.
-                out.push(pdu.to_client_json());
+                // As it was signed: the invitee's server can check it by its hash and signature.
+                out.push(canonical::to_json_value(pdu.to_federation_json()));
             }
         }
         out

@@ -13,7 +13,7 @@ from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from nacl.signing import SigningKey
+from nacl.signing import SigningKey, VerifyKey
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.environ.get("ASAROTON_BIN") or os.path.join(REPO, "target", "debug", "asaroton")
@@ -229,6 +229,10 @@ class Peer:
 
             def do_PUT(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if m := re.match(r"/_matrix/federation/v([12])/invite/([^/?]+)/", self.path):
+                    body = json.loads(raw or b"{}")
+                    shown = (body if m[1] == "2" else body.get("unsigned", {})).get("invite_room_state", [])
+                    look_at_shown(f"the invitation to {peer.label}", urllib.parse.unquote(m[2]), shown)
                 for pattern, serve in peer.put_routes:
                     m = pattern.match(self.path)
                     if m:
@@ -260,6 +264,7 @@ class Peer:
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.name = f"127.0.0.1:{self.port}"
+        _homeservers.append(self)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def sign(self, obj):
@@ -372,9 +377,12 @@ class Peer:
             r.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(r, timeout=timeout) as resp:
-                return resp.status, json.loads(resp.read() or b"{}")
+                status, answer = resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
+        if m := re.match(r"/_matrix/federation/v1/send_knock/([^/?]+)/", uri):
+            look_at_shown(f"the answer to a knock of {self.label}", urllib.parse.unquote(m[1]), answer.get("knock_room_state", []))
+        return status, answer
 
     def make_join_event(self, hs_fed, room_id, localpart, version="11"):
         """Ask the homeserver for a join template (room version 10 to 12) and sign it as a user
@@ -456,6 +464,11 @@ class Homeserver:
         self.peers = peers
         self.log = os.path.join(work, "server.log")
         self.proc = None
+        _homeservers.append(self)
+
+    def server_keys(self):
+        with urllib.request.urlopen(self.fed + "/_matrix/key/v2/server", timeout=10) as answer:
+            return json.loads(answer.read())
 
     def create_restore_database(self):
         """Create a fresh PostgreSQL target owned by the same run_pair as the source."""
@@ -915,6 +928,74 @@ def redacted_v11(event):
     content = event.get("content", {})
     redacted["content"] = content if keep is None else {k: v for k, v in content.items() if k in keep}
     return redacted
+
+
+def redacted_in(version, event):
+    """What this room version keeps of an event when redacting it, without `signatures` and
+    `unsigned`: the form that is signed. Right for the state that another server is shown of a room
+    before it is in it; for other events the functions above say what they know."""
+    if int(version) >= 11:
+        return redacted_v11(event)
+    kept = redacted_v1(event)
+    if int(version) >= 8 and event["type"] == "m.room.join_rules" and "allow" in event["content"]:
+        kept["content"]["allow"] = event["content"]["allow"]
+    return kept
+
+
+# The mock and real homeservers of this process, for their keys.
+_homeservers = []
+
+
+def _keys_of(name):
+    """The keys of a server of this lab: {key ID: key}."""
+    for server in reversed(_homeservers):
+        if server.name == name:
+            told = server.server_keys()
+            return {key_id: unb64(key["key"]) for keys in ("old_verify_keys", "verify_keys") for key_id, key in told.get(keys, {}).items()}
+    return {}
+
+
+def wrong_with_shown(room_id, state):
+    """Why a server cannot check the state of a room that it is shown before it is in it
+    (`invite_room_state`, `knock_room_state`), or None if it can. Each event has to have the hash of
+    what is in it (unless it is redacted) and the signature of its sender's server, and that of the
+    creation of a room of version 12 the room's ID."""
+    create = next((event for event in state if event["type"] == "m.room.create"), None)
+    if create is None:
+        return "no m.room.create in it"
+    version, keys = create["content"].get("room_version", "1"), {}
+    for event in state:
+        kind, signed = event["type"], redacted_in(version, event)
+        whole = {k: v for k, v in event.items() if k not in ("unsigned", "signatures", "hashes")}
+        digest = b64(hashlib.sha256(canonical(whole)).digest())
+        if event.get("hashes", {}).get("sha256") != digest and {**whole, "hashes": event.get("hashes")} != signed:
+            return f"{kind} does not have its hash"
+        if int(version) >= 12 and event is create and "!" + b64(hashlib.sha256(canonical(signed)).digest(), urlsafe=True) != room_id:
+            return "m.room.create is not that of the room"
+        server = event["sender"].split(":", 1)[1]
+        if server not in keys:
+            keys[server] = _keys_of(server)
+        signatures = event.get("signatures", {}).get(server, {})
+        if not any(_is_signature(keys[server].get(key_id), signed, given) for key_id, given in signatures.items()):
+            return f"{kind} does not have a signature of {server}"
+    return None
+
+
+def _is_signature(key, signed, signature):
+    try:
+        VerifyKey(key).verify(canonical(signed), unb64(signature))
+        return True
+    except Exception:
+        return False
+
+
+def look_at_shown(what, room_id, state):
+    """Checks what a mock server was shown of a room, with the thing it came with."""
+    try:
+        wrong = wrong_with_shown(room_id, state)
+    except Exception as e:
+        wrong = f"{type(e).__name__}: {e}"
+    check(wrong is None, f"{what} shows the room in events that can be checked" + (f" ({wrong})" if wrong else ""))
 
 
 def signed_event(server, key, key_id, event):
