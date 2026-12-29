@@ -366,22 +366,21 @@ impl Federation {
         written.sort_unstable();
         written.dedup();
 
-        // The branches, each once. That of the event goes last: in rooms of version 1 that is the
-        // one that counts.
-        let mut groups = Vec::new();
+        // The branches, each once and in the order of their whole states (`new_current_state`):
+        // in rooms of version 1 the last one counts. That of the event goes first. After a state
+        // event it is none of the others, whatever its group is.
+        let mut groups = vec![before];
+        let apart = usize::from(event.own.is_some());
         for tip in event.tips {
             let other = event.others.iter().find(|other| other.event_id() == tip);
             let Some(group) = other.and_then(|other| other.state_group) else {
                 continue;
             };
-            groups.retain(|there| *there != group);
+            if let Some(at) = groups[apart..].iter().position(|there| *there == group) {
+                groups.remove(apart + at);
+            }
             groups.push(group);
         }
-        // After a state event it is none of the others, whatever its group is.
-        if event.own.is_none() {
-            groups.retain(|there| *there != before);
-        }
-        groups.push(before);
         groups.push(settled.group);
         let Some(mut parted) = self.parted(room_id, &groups).await? else {
             return Ok(None);
@@ -394,7 +393,7 @@ impl Federation {
         let mut pinned: &[Pdu] = &[];
         let States { maps, groups } = &mut parted.states;
         if let (Some((place, id)), Some(map), Some(group)) =
-            (event.own, maps.last_mut(), groups.last_mut())
+            (event.own, maps.first_mut(), groups.first_mut())
         {
             map.insert(place.clone(), id.clone());
             *group = None;
