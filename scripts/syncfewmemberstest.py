@@ -11,7 +11,7 @@ as many memberships as there are members, and the answers are right:
   * a sync names those whose devices changed, more than a hundred, and `/keys/changes` does too;
     who left the room is in `left`, unless they are in another room of hers.
 
-Needs what scripts/fedlab.py needs. Takes about half a minute.
+Needs what scripts/fedlab.py needs. Takes one or two minutes.
 
 Usage: scripts/syncfewmemberstest.py [--keep]
 """

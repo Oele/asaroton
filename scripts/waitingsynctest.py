@@ -12,7 +12,7 @@ sliding sync; five others wait who are not in it.
   * Somebody who came into the room, or left it, during the wait is heard of from then on, or
     no longer.
 
-Needs what scripts/fedlab.py needs. Takes about a minute.
+Needs what scripts/fedlab.py needs. Takes two or three minutes.
 
 Usage: scripts/waitingsynctest.py [--keep]
 """
