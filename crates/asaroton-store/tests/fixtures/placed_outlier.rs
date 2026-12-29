@@ -69,6 +69,7 @@ pub(crate) async fn check(db: &dyn Store) {
         order_recent: true,
         offset: 0,
         limit: 10,
+        counted: true,
         filter: &SearchFilter::default(),
     };
     let rooms = [room.to_owned()];

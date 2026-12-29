@@ -254,6 +254,13 @@ impl SqliteStore {
                         NOT BETWEEN x.value->>'first' AND x.value->>'last')",
                 );
         }
+        if let Some(seen) = &f.seen {
+            sql.push(" AND (s.room_id NOT IN (SELECT value FROM json_each(")
+                .push_bind(Json(&seen.rooms))
+                .push(")) OR s.stream_ordering IN (SELECT value FROM json_each(")
+                .push_bind(Json(&seen.at))
+                .push(")))");
+        }
         if let Some(after) = f.after {
             sql.push(" AND s.origin_server_ts >= ").push_bind(after);
         }

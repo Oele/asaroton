@@ -1,6 +1,8 @@
 use super::fixture::{alice, bob, id, legacy_pdu, main_room, other_room};
 use crate::mysql::MySqlStore;
-use crate::{ErasedSender, EventStore, RoomPart, SearchFilter, SearchMode, SearchQuery};
+use crate::{
+    ErasedSender, EventStore, RoomPart, SearchFilter, SearchMode, SearchQuery, SeenEvents,
+};
 use ruma::{OwnedRoomId, RoomId};
 
 pub(super) fn word<'a>(term: &'a str, filter: &'a SearchFilter) -> SearchQuery<'a> {
@@ -12,6 +14,7 @@ pub(super) fn word<'a>(term: &'a str, filter: &'a SearchFilter) -> SearchQuery<'
         order_recent: true,
         offset: 0,
         limit: 30,
+        counted: true,
     }
 }
 
@@ -156,6 +159,12 @@ async fn check_filters(events: &dyn EventStore) {
         first,
         last,
     };
+    let seen = |room: &RoomId, at| {
+        Some(SeenEvents {
+            rooms: vec![room.to_owned()],
+            at,
+        })
+    };
     let bounded = SearchFilter {
         after: Some(10),
         before: Some(17),
@@ -212,6 +221,21 @@ async fn check_filters(events: &dyn EventStore) {
                 ..bounded.clone()
             },
             vec![13, 12, 11],
+        ),
+        // Of this room only these events; what another one would have is not asked.
+        (
+            SearchFilter {
+                seen: seen(main_room(), vec![second, fourth]),
+                ..bounded.clone()
+            },
+            vec![13, 11],
+        ),
+        (
+            SearchFilter {
+                seen: seen(other_room(), vec![]),
+                ..bounded.clone()
+            },
+            vec![16, 15, 14, 13, 12, 11, 10],
         ),
         (
             SearchFilter {

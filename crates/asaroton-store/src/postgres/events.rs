@@ -1819,6 +1819,7 @@ impl EventStore for PostgresStore {
             order_recent,
             offset,
             limit,
+            counted,
             filter,
         } = *query;
         // Substring terms: whitespace-separated, quoted phrases kept whole, short ones dropped.
@@ -1917,6 +1918,14 @@ impl EventStore for PostgresStore {
                 args.texts(texts(|x| x.last.to_string())),
             ));
         }
+        if let Some(seen) = &filter.seen {
+            let at: Vec<String> = seen.at.iter().map(ToString::to_string).collect();
+            conds.push(format!(
+                "(NOT (s.room_id = ANY({})) OR s.stream_ordering = ANY({}::text[]::bigint[]))",
+                args.texts(strings(&seen.rooms)),
+                args.texts(at),
+            ));
+        }
         if let Some(types) = &filter.types {
             conds.push(format!("e.event_type = ANY({})", args.texts(types.clone())));
         }
@@ -1970,15 +1979,18 @@ impl EventStore for PostgresStore {
             conds.push(if want { has } else { format!("NOT {has}") });
         }
         let where_clause = conds.join(" AND ");
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM event_search s JOIN events e ON e.event_id = s.event_id {lateral}
-              WHERE {where_clause}"
-        );
-        let count: i64 = args
-            .bind(sqlx::query(sqlx::AssertSqlSafe(count_sql)))
-            .fetch_one(&self.pool)
-            .await?
-            .get(0);
+        let count: i64 = if counted {
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM event_search s JOIN events e ON e.event_id = s.event_id {lateral}
+                  WHERE {where_clause}"
+            );
+            args.bind(sqlx::query(sqlx::AssertSqlSafe(count_sql)))
+                .fetch_one(&self.pool)
+                .await?
+                .get(0)
+        } else {
+            0
+        };
         let order = if order_recent || without_words {
             "s.origin_server_ts DESC, s.stream_ordering DESC"
         } else {

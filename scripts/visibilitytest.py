@@ -25,7 +25,7 @@ one that shows its members who is invited:
   * a message counts as a reply, an edit or a reference only in the room of what it answers, and
     a deletion works only there.
 
-Needs what scripts/fedlab.py needs. Takes about ten seconds.
+Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
 Usage: scripts/visibilitytest.py [--keep]     (--keep leaves the work directory and database)
 """
@@ -255,11 +255,11 @@ def run(hs, peers):
     timeline = call("GET", f"{API}/sync?timeout=0&filter={quote(sync_filter)}", None, f)["rooms"]["join"][room]["timeline"]["events"]
     check(bodies(timeline) == ["open applewood", "open pearwood"], f"and his sync ({bodies(timeline)})")
 
-    def search(term, token, limit=10, order="rank", batch=None):
+    def search(term, token, limit=10, order="rank", batch=None, context=10):
         path = f"{API}/search" + (f"?next_batch={quote(batch)}" if batch else "")
         r = call("POST", path, {"search_categories": {"room_events": {
             "search_term": term, "order_by": order, "filter": {"limit": limit},
-            "event_context": {"before_limit": 10, "after_limit": 10}}}}, token)["search_categories"]["room_events"]
+            "event_context": {"before_limit": context, "after_limit": context}}}}, token)["search_categories"]["room_events"]
         around = [e for found in r["results"] for e in found["context"]["events_before"] + found["context"]["events_after"]]
         return [found["result"]["content"]["body"] for found in r["results"]], r["count"], r.get("next_batch"), bodies(around)
 
@@ -273,9 +273,28 @@ def run(hs, peers):
             found, count, further, _ = search("pearwood", f, 1, order, more)
             check(not found and not further, f"and then nothing more ({found}, {further})")
     found, count, more, _ = search("pearwood", a, 4)
-    check(len(found) == 4 and more, f"Alice finds all of it ({len(found)}, {count})")
+    check(len(found) == 4 and count == 6 and more, f"Alice finds all of it ({len(found)}, {count})")
     found, count, more, _ = search("pearwood", a, 4, batch=more)
-    check(len(found) == 2 and not more, f"over two pages ({len(found)}, {count})")
+    check(len(found) == 2 and count == 6 and not more, f"over two pages ({len(found)}, {count})")
+
+    # Of "teak" 100 more are hidden, the newest, than of "ebony".
+    for n in range(250):
+        say(here, "teak and ebony")
+    call("PUT", f"{here}/state/m.room.history_visibility/", {"history_visibility": "joined"}, a)
+    call("POST", f"{here}/leave", {}, f)
+    for n in range(100):
+        say(here, "teak")
+    member(here, "invite", frank)
+    call("POST", f"{here}/join", {}, f)
+    for order in ("rank", "recent"):
+        told = {}
+        for term in ("teak", "ebony"):
+            more, told[term] = None, []
+            while more or not told[term]:
+                found, count, more, _ = search(term, f, 100, order, more, context=0)
+                told[term].append((len(found), count))
+        check(told["teak"] == told["ebony"] and sum(n for n, _ in told["teak"]) == 250,
+              f"by {order}, no page tells how much is hidden before what he may see ({told})")
 
 
     # ---------------------------------------------------------------- relations to another room

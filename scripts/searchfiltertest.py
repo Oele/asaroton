@@ -21,15 +21,18 @@ links, edits, a topic, and two batches some time apart. Alice searches:
 - `highlights` has the words that were found, in the forms in which the results have them;
 - a room that somebody left is searched up to the leave, by the history visibility that held
   then, with the names of then; not a room that they forgot;
+- for who left a room, a search over more than 5,000 matches in other rooms goes on to the last
+  of them, with the few from that room in their places and the same count on every page (#768);
 - an empty or blank search term with a filter finds everything the filter lets through (also
   messages without the word), newest first, with the count and pages of that set; without a
   filter it is a 400 M_INVALID_PARAM.
 
-Needs what scripts/fedlab.py needs. Takes a few seconds.
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/searchfiltertest.py [--keep]
 """
 import time, urllib.parse, uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import check, run_lab
 
@@ -287,6 +290,7 @@ def run(hs, peers):
 
     highlights(hs, a)
     left_rooms(hs, a, alice)
+    many_matches(hs, a)
 
 
 def find(hs, token, term, rooms=None, **category):
@@ -369,15 +373,10 @@ def left_rooms(hs, a, alice):
     everything = {earlier, *(i for ids in there.values() for i in ids)}
     ids, page = find(hs, d, "zwaluw")
     check(set(ids) == everything, f"without a room filter: the joined room and those left ({len(ids)} of {len(everything)})")
-    got, path = [], "/_matrix/client/v3/search"
-    for _ in range(10):
-        st, r = hs.req("POST", path, {"search_categories": {"room_events": {"search_term": "zwaluw", "order_by": "recent", "filter": {"limit": 3}}}}, d)
-        page = r["search_categories"]["room_events"]
-        got += [x["result"]["event_id"] for x in page["results"]]
-        if not page.get("next_batch"):
-            break
-        path = f"/_matrix/client/v3/search?next_batch={q(page['next_batch'])}"
-    check(len(got) == len(everything) and set(got) == everything, f"in pages of three: each once ({len(got)})")
+    for order in ("recent", "rank"):
+        got, counts = in_pages(hs, d, "zwaluw", order, 3)
+        check(len(got) == len(everything) and set(got) == everything and counts == {len(everything)},
+              f"in pages of three by {order}: each once ({len(got)}, counts {counts})")
 
     ids, _ = find(hs, d, "zwaluw", None, filter={"not_rooms": [rooms["left"]], "limit": 50})
     check(set(ids) == everything - set(there["left"]), f"not_rooms holds for a room that was left ({len(ids)})")
@@ -387,6 +386,43 @@ def left_rooms(hs, a, alice):
     go("join", rooms["left"])
     ids, page = find(hs, d, "zwaluw", [rooms["left"]])
     check(len(ids) == 4, f"and all of it is again for who joins it again ({len(ids)} of 4)")
+
+
+def in_pages(hs, token, term, order, limit):
+    """The event IDs of all pages, and the counts that they gave."""
+    got, counts, path = [], set(), "/_matrix/client/v3/search"
+    for _ in range(100):
+        st, r = hs.req("POST", path, {"search_categories": {"room_events": {"search_term": term, "order_by": order, "filter": {"limit": limit}}}}, token)
+        assert st == 200, r
+        page = r["search_categories"]["room_events"]
+        got += [x["result"]["event_id"] for x in page["results"]]
+        counts.add(page["count"])
+        if not page.get("next_batch"):
+            break
+        path = f"/_matrix/client/v3/search?next_batch={q(page['next_batch'])}"
+    return got, counts
+
+
+def many_matches(hs, a):
+    """More matches than are looked at in rooms that can hide some."""
+    eve, e = hs.register("eve")
+    left, *rooms = [new_room(hs, a, "shared") for _ in range(9)]
+    for room in (left, *rooms):
+        st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(room)}", {}, e)
+        assert st == 200, r
+    fill = lambda room, n: [say(hs, a, room, f"merel {i}") for i in range(n)]
+    there = fill(left, 2)
+    with ThreadPoolExecutor(8) as pool:
+        others = [i for ids in pool.map(lambda room: fill(room, 640), rooms) for i in ids]
+    there += fill(left, 2)
+    st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(left)}/leave", {}, e)
+    assert st == 200, r
+    fill(left, 3)
+    everything = {*there, *others}
+    got, counts = in_pages(hs, e, "merel", "recent", 100)
+    check(len(got) == len(everything) and set(got) == everything and counts == {len(everything)},
+          f"of {len(everything)} matches each once ({len(got)}, counts {sorted(counts)[:3]})")
+    check(got[:2] == there[:1:-1] and got[-2:] == there[1::-1], "those of the room that Eve left are in their places, the first and the last")
 
 
 if __name__ == "__main__":

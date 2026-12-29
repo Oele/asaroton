@@ -4,7 +4,7 @@
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     ErasedSender, EventState, PersistEvent, RoomInfo, RoomPart, SearchFilter, SearchHit,
-    SearchMode, SearchQuery, sqlite::SqliteStore,
+    SearchMode, SearchQuery, SeenEvents, sqlite::SqliteStore,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, UserId, events::TimelineEventType, room_id,
@@ -140,6 +140,7 @@ async fn literal_terms_phrases_exclusions_rank_and_paging() {
         order_recent: false,
         offset: 0,
         limit: 10,
+        counted: true,
         filter: &filter,
     };
     let (hits, count) = f.search(&base).await;
@@ -256,6 +257,12 @@ async fn room_sender_content_and_closed_time_filters_precede_count_and_limit() {
         first,
         last,
     };
+    let seen = |room: &RoomId, at| {
+        Some(SeenEvents {
+            rooms: vec![room.to_owned()],
+            at,
+        })
+    };
     let filter = SearchFilter::default();
     let base = SearchQuery {
         term: "",
@@ -264,6 +271,7 @@ async fn room_sender_content_and_closed_time_filters_precede_count_and_limit() {
         order_recent: false,
         offset: 0,
         limit: 20,
+        counted: true,
         filter: &filter,
     };
     for (filter, expected) in [
@@ -306,6 +314,28 @@ async fn room_sender_content_and_closed_time_filters_precede_count_and_limit() {
                 ..Default::default()
             },
             vec![13, 12, 11],
+        ),
+        // Of this room only these events; what another one would have is not asked.
+        (
+            SearchFilter {
+                seen: seen(room, vec![2, 4]),
+                ..Default::default()
+            },
+            vec![13, 11],
+        ),
+        (
+            SearchFilter {
+                seen: seen(room, vec![]),
+                ..Default::default()
+            },
+            vec![],
+        ),
+        (
+            SearchFilter {
+                seen: seen(room_id!("!elsewhere:test"), vec![]),
+                ..Default::default()
+            },
+            vec![14, 13, 12, 11, 10],
         ),
         (
             SearchFilter {

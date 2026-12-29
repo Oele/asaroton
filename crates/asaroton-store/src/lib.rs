@@ -1031,7 +1031,7 @@ pub trait EventStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<ThreadSummary>>;
     /// Full-text search over message bodies, names and topics in the given rooms. Returns the
-    /// page plus the total hit count.
+    /// page plus the total hit count, which means nothing when the query does not ask for it.
     async fn search_events(
         &self,
         room_ids: &[OwnedRoomId],

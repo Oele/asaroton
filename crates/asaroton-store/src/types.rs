@@ -1335,6 +1335,8 @@ pub struct SearchQuery<'a> {
     pub order_recent: bool,
     pub offset: usize,
     pub limit: usize,
+    /// Whether the number of all matches is asked for; it can take as long as the page.
+    pub counted: bool,
     /// Conditions of the query itself, so the count and the pages describe the filtered set.
     pub filter: &'a SearchFilter,
 }
@@ -1390,6 +1392,13 @@ pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
 /// The types of the events that have a text to search.
 pub const SEARCHED_TYPES: [&str; 3] = ["m.room.message", "m.room.name", "m.room.topic"];
 
+/// Of these rooms the events at these stream positions, and no others.
+#[derive(Clone, Debug)]
+pub struct SeenEvents {
+    pub rooms: Vec<OwnedRoomId>,
+    pub at: Vec<StreamOrdering>,
+}
+
 /// A room that is searched from one stream position up to another, both included.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct RoomPart {
@@ -1413,6 +1422,8 @@ pub struct SearchFilter {
     pub erased: Vec<ErasedSender>,
     /// The rooms of which only a part is searched: those that the searcher left.
     pub parts: Vec<RoomPart>,
+    /// The rooms of which only some events are searched: those that the searcher was found to see.
+    pub seen: Option<SeenEvents>,
     /// `contains_url`: `true` only events whose content has a `url`, `false` only those without.
     pub contains_url: Option<bool>,
     /// Only events with `origin_server_ts >= after` (milliseconds).

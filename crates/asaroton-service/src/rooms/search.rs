@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use asaroton_store::{Direction, RoomPart, SearchFilter, SearchHit, StoredEvent, StreamOrdering};
+use asaroton_store::{
+    Direction, RoomPart, SearchFilter, SearchHit, SearchQuery, SeenEvents, StoredEvent,
+    StreamOrdering,
+};
 use ruma::{
     OwnedRoomId, OwnedUserId, UserId,
     events::{StateEventType, room::member::MembershipState},
@@ -103,13 +106,14 @@ impl Services {
         filter.ignored = ignored.iter().map(ToString::to_string).collect();
         filter.erased = self.erased_out_of_search(user, &rooms).await?;
         filter.parts = parts.into_iter().map(|(_, part)| part).collect();
-        let query = asaroton_store::SearchQuery {
+        let query = SearchQuery {
             term: &req.term,
             mode: self.config.search.mode,
             min_length: self.config.search.min_length,
             order_recent: req.order_recent,
             offset: req.offset,
             limit,
+            counted: true,
             filter: &filter,
         };
         let mut sight = Sight::default();
@@ -282,57 +286,58 @@ impl Services {
     /// `search_events` over rooms of which some (`closed`) had a history visibility that can hide
     /// events from a member, or were left by `user`. The page, its offset and the count go by
     /// what `user` may see: a match that is left out must not show in any of them, or guessing at
-    /// words would tell what was said. The count takes in all results from the other rooms, and
-    /// of the `closed` ones those on this page.
+    /// words would tell what was said. So the matches in those rooms are gone through first, the
+    /// foremost in the order asked for, and of these rooms the search then has only the ones that
+    /// `user` may see. The count takes in as many of them as this page can need.
     async fn search_in_sight(
         &self,
         user: &UserId,
         rooms: &[OwnedRoomId],
         closed: &[OwnedRoomId],
-        page: asaroton_store::SearchQuery<'_>,
+        page: SearchQuery<'_>,
         sight: &mut Sight,
     ) -> Result<(Vec<SearchHit>, usize)> {
-        /// How many matches are looked at for one page.
+        /// How many matches in the `closed` rooms are looked at for one page.
         const MOST_MATCHES: usize = 5000;
-        const AT_ONCE: usize = 100;
-        let open: Vec<OwnedRoomId> = rooms
-            .iter()
-            .filter(|room| !closed.contains(room))
-            .cloned()
-            .collect();
-        let mut query = page.clone();
-        query.offset = 0;
-        query.limit = 1;
-        let (_, in_open_rooms) = self.store.search_events(&open, &query).await?;
-        query.limit = AT_ONCE;
-        let mut to_skip = page.offset;
-        let mut hits: Vec<SearchHit> = Vec::new();
-        'matches: while query.offset < MOST_MATCHES {
-            let (matches, _) = self.store.search_events(rooms, &query).await?;
+        const AT_ONCE: usize = 200;
+        let mut query = SearchQuery {
+            offset: 0,
+            limit: AT_ONCE,
+            counted: false,
+            ..page.clone()
+        };
+        let mut seen = Vec::new();
+        // What comes after as many as this is not on the page, whatever the other rooms have. It
+        // goes up in steps, so that all pages of a search with few of them have the same count.
+        let enough = page.offset.saturating_add(page.limit).min(MOST_MATCHES);
+        let enough = enough.next_multiple_of(AT_ONCE);
+        while query.offset < MOST_MATCHES && seen.len() < enough {
+            let (matches, _) = self.store.search_events(closed, &query).await?;
             let last = matches.len() < AT_ONCE;
             query.offset += matches.len();
             for hit in matches {
-                if !self.in_sight(&hit.event, user, sight).await? {
-                    continue;
-                }
-                if to_skip > 0 {
-                    to_skip -= 1;
-                    continue;
-                }
-                hits.push(hit);
-                if hits.len() == page.limit {
-                    break 'matches;
+                if self.in_sight(&hit.event, user, sight).await? {
+                    seen.push(hit.event.stream_ordering);
                 }
             }
             if last {
                 break;
             }
         }
-        let in_closed_rooms = hits
-            .iter()
-            .filter(|hit| closed.iter().any(|room| room == hit.event.pdu.room_id()))
-            .count();
-        Ok((hits, in_open_rooms + in_closed_rooms))
+        // How many more there are depends on what is between them that `user` may not see.
+        seen.truncate(enough);
+        let filter = SearchFilter {
+            seen: Some(SeenEvents {
+                rooms: closed.to_vec(),
+                at: seen,
+            }),
+            ..page.filter.clone()
+        };
+        let page = SearchQuery {
+            filter: &filter,
+            ..page
+        };
+        Ok(self.store.search_events(rooms, &page).await?)
     }
 
     /// Display name and avatar from a user's current membership in a room.

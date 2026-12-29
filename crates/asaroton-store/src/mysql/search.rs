@@ -206,6 +206,18 @@ fn filters(sql: &mut QueryBuilder<MySql>, f: &SearchFilter) {
                    WHERE e.room_pk=part.id AND e.stream_ordering NOT BETWEEN x.since AND x.until)",
             );
     }
+    if let Some(seen) = &f.seen {
+        sql.push(" AND (e.room_pk NOT IN (SELECT known.id FROM JSON_TABLE(")
+            .push_bind(Json(&seen.rooms))
+            .push(
+                ", '$[*]' COLUMNS(name LONGTEXT CHARACTER SET utf8mb4 PATH '$')) x
+                    JOIN rooms known ON known.room_hash=UNHEX(SHA2(CAST(x.name AS BINARY),256))
+                              AND known.room_id=CAST(x.name AS BINARY))
+                  OR e.stream_ordering IN (SELECT x.at FROM JSON_TABLE(",
+            )
+            .push_bind(Json(&seen.at))
+            .push(", '$[*]' COLUMNS(at BIGINT PATH '$')) x))");
+    }
     if let Some(after) = f.after {
         sql.push(" AND e.origin_server_ts>=").push_bind(after);
     }
