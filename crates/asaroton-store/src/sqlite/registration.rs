@@ -233,6 +233,9 @@ async fn attach_registration_email(
             (Cow::Owned(address), Some(validated_at))
         }
     };
+    if super::account_email::held_in_another_case(conn, &address).await? {
+        return Err(Error::RegistrationEmailInUse);
+    }
     let bound = sqlx::query(
         "INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
          SELECT ?, 'email', ?, COALESCE(?, ts), ts

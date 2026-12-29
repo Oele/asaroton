@@ -992,8 +992,30 @@ mail says that it is on an account. A sign-in with an address that is refused ge
 after the same time, whether there is such an account or not.
 
 With `[email]` enabled, a Matrix client can sign in with a verified address and a password
-by sending an `m.id.thirdparty` identifier with `medium` set to `email`. Use the mailbox
-local-part as it appears in the verified address list. Domain names are case-insensitive.
+by sending an `m.id.thirdparty` identifier with `medium` set to `email`. The address may be
+typed in whatever case, here and on the OAuth pages. An address that is on an account in
+another case is in use, for every account.
+
+Accounts from before that can have one address, each in another case. Nothing is changed about
+them: each signs in with the address as it is on its own account, and an address typed in a
+third case is nobody's. Once one of the two has it off, it is the other's in whatever case. At its
+start Asaroton logs how many such addresses there are, without saying which. This lists them, on
+PostgreSQL and SQLite:
+
+```sql
+SELECT lower(address) FROM user_threepids WHERE medium = 'email'
+ GROUP BY lower(address) HAVING count(DISTINCT user_id) > 1;
+```
+
+and on MySQL:
+
+```sql
+SELECT LOWER(CONVERT(MIN(address) USING utf8mb4)) FROM user_threepids WHERE medium = 'email'
+ GROUP BY any_case_hash HAVING COUNT(DISTINCT user_pk) > 1;
+```
+
+`GET /_synapse/admin/v1/threepid/email/users/{address}` then names the accounts that have one of
+them (see [admin-api.md](admin-api.md)).
 
 On the OAuth account page, a user can add a mailbox by entering the code delivered to it.
 The user can then sign in on the OAuth page with that address and their password. The
@@ -1001,7 +1023,8 @@ password recovery form at `oauth.path` + `/recover` sends a single-use code to a
 address. Resetting the password signs out browsers and devices. A user with encrypted rooms
 may need their key backup to read older messages after signing in again.
 
-OAuth preserves the mailbox local-part and folds the domain to lower case. Use the spelling
+OAuth preserves the mailbox local-part and folds the domain to lower case. Mail goes to the
+address as it is on the account, not as it was typed. Use the spelling
 shown in the account's verified address list when removing an address. Classic account-management verification
 continues to send mail to the lower-case address it records. OAuth verification and recovery
 mail waits in a bounded in-memory queue for the configured transport. Users can request a

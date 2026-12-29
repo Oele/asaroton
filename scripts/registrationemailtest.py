@@ -13,7 +13,7 @@ from email.parser import BytesParser
 from pathlib import Path
 
 from fedlab import run_lab
-from oauthemailtest import ADDRESS, TYPED_ADDRESS, read_code, require
+from oauthemailtest import ADDRESS, OTHER_CASE, TYPED_ADDRESS, read_code, require
 from oauthregistrationtest import API, TERMS_STAGE, TERMS_URL, TERMS_VERSION, TOKEN_STAGE, issue_invitation
 from oauthtest import Browser
 
@@ -144,6 +144,13 @@ def run(hs, maildir):
     hs.extra_config = mail_config(maildir)
     hs.start(registration=REGISTRATION)
     list_by_email_login(hs, "browsermail", ADDRESS)
+    before = set(maildir.glob("*.eml"))
+    status, response = hs.req("POST", API + "/register/email/requestToken", {
+        "email": OTHER_CASE, "client_secret": secrets.token_urlsafe(24), "send_attempt": 1,
+    })
+    sent = [BytesParser(policy=policy.default).parsebytes(path.read_bytes()) for path in set(maildir.glob("*.eml")) - before]
+    require(status == 200 and response.get("sid") and len(sent) == 1 and "already on an account" in sent[0]["Subject"],
+            "an address that is on an account in another case gets no code for a second one")
     classic_signup(hs, maildir)
     token, listed = list_by_email_login(hs, "classicmail", CLASSIC_ADDRESS)
     status, _ = hs.req("POST", API + "/account/3pid/delete", {"medium": "email", "address": listed}, token)

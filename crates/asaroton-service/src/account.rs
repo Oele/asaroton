@@ -629,7 +629,7 @@ impl Services {
         Ok(session)
     }
 
-    /// Sign in as the active owner of an exact verified mailbox. Ownership and the
+    /// Sign in as the active owner of a verified mailbox. Ownership and the
     /// checked credential version must both still match when the session is written.
     pub async fn login_with_email(
         &self,
@@ -643,8 +643,9 @@ impl Services {
         if self.config.email.is_none() {
             return Err(Error::unknown("Unsupported identifier type."));
         }
-        let address = crate::threepid::email_lookup_address(address);
         let begun = tokio::time::Instant::now();
+        let stored = self.email_on_account(address).await?;
+        let address = stored.unwrap_or_else(|| address.to_owned());
         let Some((user, version)) = self.owner_of_address(client, &address, password).await? else {
             refuse_sign_in(begun).await;
             return Err(Error::forbidden(

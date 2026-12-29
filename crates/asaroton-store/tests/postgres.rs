@@ -1007,6 +1007,13 @@ mod account_email {
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            !store
+                .put_email_verification(bob, OTHER_CASE, "other-mailbox", expires)
+                .await
+                .unwrap()
+        );
+        store.remove_email_address(alice, ADDRESS).await.unwrap();
         verify(&store, bob, OTHER_CASE, "other-mailbox").await;
         assert_eq!(
             store
@@ -1016,15 +1023,14 @@ mod account_email {
                 .as_deref(),
             Some(bob)
         );
+        // Not in this case.
         store.remove_email_address(bob, ADDRESS).await.unwrap();
         assert_eq!(
-            store
-                .verified_email_owner(ADDRESS)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(alice)
+            store.verified_email_addresses(bob).await.unwrap(),
+            [OTHER_CASE]
         );
+        store.remove_email_address(bob, OTHER_CASE).await.unwrap();
+        verify(&store, alice, ADDRESS, "again").await;
         store.set_locked(alice, true).await.unwrap();
         assert!(store.verified_email_owner(ADDRESS).await.unwrap().is_none());
         assert!(
@@ -1702,16 +1708,13 @@ mod registration_invitations {
             register(other, address).await,
             Err(Error::RegistrationEmailInUse)
         ));
-        assert!(register(carol, folded).await.unwrap().is_some());
+        assert!(matches!(
+            register(carol, folded).await,
+            Err(Error::RegistrationEmailInUse)
+        ));
         assert!(
             !store
-                .delete_legacy_email_alias(carol, folded)
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .delete_user_threepid(carol, "email", folded)
+                .delete_legacy_email_alias(owner, folded)
                 .await
                 .unwrap()
         );
@@ -6634,6 +6637,23 @@ async fn only_what_may_be_lost_does_not_wait_for_the_disk(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(commits("media").await, ["off"]);
+}
+
+#[path = "fixtures/email_in_any_case.rs"]
+mod email_in_any_case;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_address_is_the_same_in_whatever_case(pool: PgPool) {
+    let store = PostgresStore::from_pool(pool.clone());
+    email_in_any_case::check(&store, async |user, address| {
+        sqlx::query("INSERT INTO user_threepids VALUES ($1, 'email', $2, 1, 1)")
+            .bind(user.as_str())
+            .bind(address)
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await;
 }
 
 #[path = "fixtures/media_copies.rs"]

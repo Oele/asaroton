@@ -1,4 +1,5 @@
 //! Operator views of local accounts and their devices.
+use asaroton_service::threepid::{email_lookup_address, meant_email};
 use asaroton_store::{AdminUserOrder, AdminUserQuery, Device};
 use axum::{
     Router,
@@ -652,14 +653,27 @@ async fn threepid(
     respond(
         async {
             require_admin(&s, &h).await?;
-            let user = s
-                .store
-                .threepid_owner(&medium, &address)
-                .await?
-                .ok_or_else(|| {
-                    Error::not_found("This address is not linked to a local account.")
-                })?;
-            Ok((StatusCode::OK, json!({"user_id":user})))
+            let nobody = || Error::not_found("This address is not linked to a local account.");
+            if medium != "email" {
+                let user = s.store.threepid_owner(&medium, &address).await?;
+                return Ok((StatusCode::OK, json!({"user_id":user.ok_or_else(nobody)?})));
+            }
+            let address = email_lookup_address(&address);
+            let found = s.store.email_in_any_case(&address).await?;
+            if found.is_empty() {
+                return Err(nobody());
+            }
+            let mut answer = json!({});
+            if let Some((_, user)) = meant_email(&found, &address) {
+                answer["user_id"] = json!(user);
+            }
+            if found.len() > 1 {
+                let each = found
+                    .iter()
+                    .map(|(address, user)| json!({"address":address,"user_id":user}));
+                answer["accounts"] = each.collect();
+            }
+            Ok((StatusCode::OK, answer))
         }
         .await,
     )

@@ -166,7 +166,25 @@ pub fn email_lookup_address(address: &str) -> String {
     )
 }
 
+/// The one of `found` (see `email_in_any_case`) that somebody means who types `address`: the one in
+/// that case, or else the one in another case if a single account has it so.
+pub fn meant_email<'a>(
+    found: &'a [(String, OwnedUserId)],
+    address: &str,
+) -> Option<&'a (String, OwnedUserId)> {
+    let first = found.first()?;
+    let alone = found.iter().all(|(_, user)| *user == first.1);
+    (first.0 == address || alone).then_some(first)
+}
+
 impl Services {
+    /// The email address on an account that somebody types, as it is there: mail goes to that one.
+    pub async fn email_on_account(&self, typed: &str) -> Result<Option<String>> {
+        let address = email_lookup_address(typed);
+        let found = self.store.email_in_any_case(&address).await?;
+        Ok(meant_email(&found, &address).map(|(stored, _)| stored.clone()))
+    }
+
     /// Mails a code for adding an email address or creating an account. Retries with the
     /// same purpose, client secret, address and send attempt return the existing session.
     /// `client` is the address that the request is counted by.
@@ -208,7 +226,7 @@ impl Services {
             )));
         }
         // Whether the address is on an account here is told to nobody but whoever reads its mail.
-        let owner = self.store.threepid_owner(MEDIUM_EMAIL, &email).await?;
+        let taken = !self.store.email_in_any_case(&email).await?.is_empty();
         let submit_url = format!("{}{SUBMIT_PATH}", self.config.public_base_url);
         let send_attempt = i64::try_from(send_attempt).unwrap_or(i64::MAX);
         let now = now_ts();
@@ -272,7 +290,7 @@ impl Services {
              nothing changes unless the code is used.\n"
         );
         let subject = format!("Your code for {server}: {token}");
-        let (subject, body) = if owner.is_some() {
+        let (subject, body) = if taken {
             // The session waits for a code that nobody is given.
             (
                 format!("This address is already on an account on {server}"),
@@ -438,6 +456,32 @@ fn percent(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_means_the_one_in_that_case_or_the_only_one() {
+        let of = |address: &str, user: &UserId| (address.to_owned(), user.to_owned());
+        let (ann, bob) = (ruma::user_id!("@ann:test"), ruma::user_id!("@bob:test"));
+        let meant = |found: &[(String, OwnedUserId)], typed: &str| {
+            meant_email(found, typed).map(|(address, _)| address.clone())
+        };
+        assert_eq!(meant(&[], "ann@example.org"), None);
+        let one = [of("Ann@example.org", ann)];
+        assert_eq!(
+            meant(&one, "ANN@example.org").as_deref(),
+            Some("Ann@example.org")
+        );
+        let two = [one[0].clone(), of("ann@example.org", bob)];
+        assert_eq!(
+            meant(&two, "Ann@example.org").as_deref(),
+            Some("Ann@example.org")
+        );
+        assert_eq!(meant(&two, "ANN@example.org"), None);
+        let own = [one[0].clone(), of("ann@example.org", ann)];
+        assert_eq!(
+            meant(&own, "ANN@example.org").as_deref(),
+            Some("Ann@example.org")
+        );
+    }
 
     #[test]
     fn a_mailbox_gets_a_mail_a_minute_and_no_client_takes_them_all() {

@@ -8,11 +8,12 @@ use sqlx::{PgConnection, Row};
 
 use super::{
     PostgresStore,
-    account_email::{lock_email_address, lock_owned_mailboxes},
+    account_email::{held_in_another_case, lock_email_address, lock_owned_mailboxes},
 };
 use crate::{
     Error, RegistrationEmail, Result, ThreepidBinding, ThreepidConfirmation, ThreepidDelivery,
-    ThreepidIssue, ThreepidPurpose, ThreepidSession, ThreepidStore, Ts, UserThreepid, now_ts,
+    ThreepidIssue, ThreepidPurpose, ThreepidSession, ThreepidStore, Ts, UserThreepid,
+    account_rows::emails_same_but_for_case, now_ts,
 };
 
 const SESSION_COLUMNS: &str = "sid, client_secret, medium, address, token_hash, send_attempt, \
@@ -72,6 +73,9 @@ pub(super) async fn attach_registration_email(
         }
     };
     lock_email_address(conn, &address).await?;
+    if held_in_another_case(conn, &address).await? {
+        return Err(Error::RegistrationEmailInUse);
+    }
     let bound = sqlx::query(
         "WITH added AS (SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms)
          INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
@@ -118,6 +122,27 @@ impl ThreepidStore for PostgresStore {
         row.map(|r| user_id(r.get(0))).transpose()
     }
 
+    async fn email_in_any_case(&self, address: &str) -> Result<Vec<(String, OwnedUserId)>> {
+        let found = sqlx::query_as(
+            "SELECT address, user_id FROM user_threepids
+              WHERE medium = 'email' AND lower(address COLLATE \"C\") = $1",
+        )
+        .bind(address.to_ascii_lowercase())
+        .fetch_all(&self.pool)
+        .await?;
+        emails_same_but_for_case(found, address)
+    }
+
+    async fn emails_on_several_accounts(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                 SELECT 1 FROM user_threepids WHERE medium = 'email'
+                  GROUP BY lower(address COLLATE \"C\") HAVING count(DISTINCT user_id) > 1) shared",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn user_threepids(&self, user: &UserId) -> Result<Vec<UserThreepid>> {
         let rows = sqlx::query(
             "SELECT user_id, medium, address, validated_at, added_at FROM user_threepids
@@ -147,6 +172,9 @@ impl ThreepidStore for PostgresStore {
             .await?;
         if t.medium == "email" {
             lock_email_address(&mut tx, &t.address).await?;
+            if held_in_another_case(&mut tx, &t.address).await? {
+                return Ok(false);
+            }
         }
         let done = sqlx::query(
             "INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
@@ -205,6 +233,9 @@ impl ThreepidStore for PostgresStore {
         let address: &str = proof.get("address");
         if medium == "email" {
             lock_email_address(&mut tx, address).await?;
+            if held_in_another_case(&mut tx, address).await? {
+                return Ok(ThreepidBinding::InUse);
+            }
         }
         // A conflict may be a competing transaction's new row. The same owner is a
         // successful confirmation; a different owner's row is never modified.

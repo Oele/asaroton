@@ -181,28 +181,30 @@ async fn write(store: &MySqlStore, peer: &MySqlStore) {
         .await
         .unwrap();
     let bob = user_id!("@bob:example.org");
-    assert!(matches!(
-        store
-            .create_user_with_registration_evidence(
-                account(bob),
-                Some(SPARE),
-                Some(TERMS),
-                Some(RegistrationEmail::VerifiedAddress(&address))
-            )
-            .await,
-        Err(Error::RegistrationEmailInUse)
-    ));
+    for taken in [&address, &mailbox("alice@example.org ")] {
+        assert!(matches!(
+            store
+                .create_user_with_registration_evidence(
+                    account(bob),
+                    Some(SPARE),
+                    Some(TERMS),
+                    Some(RegistrationEmail::VerifiedAddress(taken))
+                )
+                .await,
+            Err(Error::RegistrationEmailInUse)
+        ));
+    }
     assert!(
         store.registration_invitation_valid(SPARE).await.unwrap()
             && !store.user_exists(bob).await.unwrap()
     );
-    let lower = mailbox("alice@example.org ");
+    let other = mailbox("bob@example.org ");
     store
         .create_user_with_registration_evidence(
             account(bob),
             None,
             None,
-            Some(RegistrationEmail::VerifiedAddress(&lower)),
+            Some(RegistrationEmail::VerifiedAddress(&other)),
         )
         .await
         .unwrap()
@@ -223,7 +225,7 @@ async fn verify(reader: &MySqlStore) {
     let bob = user_id!("@bob:example.org");
     for (suffix, expected) in [
         ("Alice@example.org ", Some(owner)),
-        ("alice@example.org ", Some(bob)),
+        ("bob@example.org ", Some(bob)),
         ("Alice@example.org", None),
     ] {
         let cred = reader

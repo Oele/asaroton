@@ -1,6 +1,6 @@
 //! Account email proofs. Mutations lock the account before touching its proofs, addresses
 //! or devices. A verification request and an address attachment also serialize on the
-//! exact mailbox, which may have no ownership row yet.
+//! mailbox in whatever case, which may have no ownership row yet.
 
 use async_trait::async_trait;
 use ruma::{OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
@@ -15,16 +15,29 @@ use crate::{AccountEmailStore, EmailResetResult, Error, KeyNews, Result, SyncStr
 
 pub(super) async fn lock_email_address(conn: &mut PgConnection, address: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('account_email:' || $1, 0))")
-        .bind(address)
+        .bind(address.to_ascii_lowercase())
         .execute(conn)
         .await?;
     Ok(())
 }
 
+/// Whether an account has this address in another case. The caller has the lock on it.
+pub(super) async fn held_in_another_case(conn: &mut PgConnection, address: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_threepids WHERE medium = 'email'
+                           AND lower(address COLLATE \"C\") = $1 AND address <> $2)",
+    )
+    .bind(address.to_ascii_lowercase())
+    .bind(address)
+    .fetch_one(conn)
+    .await?)
+}
+
 pub(super) async fn lock_owned_mailboxes(conn: &mut PgConnection, user: &UserId) -> Result<()> {
     // Bulk removals take mailbox locks in address order after locking the account.
     let addresses: Vec<String> = sqlx::query_scalar(
-        "SELECT address FROM user_threepids WHERE user_id = $1 AND medium = 'email' ORDER BY address",
+        "SELECT address FROM user_threepids WHERE user_id = $1 AND medium = 'email'
+          ORDER BY lower(address COLLATE \"C\")",
     )
     .bind(user.as_str())
     .fetch_all(&mut *conn)
@@ -111,7 +124,7 @@ impl AccountEmailStore for PostgresStore {
             return Ok(false);
         };
         lock_email_address(&mut tx, address).await?;
-        if expires_ts <= now_ts() {
+        if expires_ts <= now_ts() || held_in_another_case(&mut tx, address).await? {
             return Ok(false);
         }
         let issued = sqlx::query(
@@ -159,6 +172,9 @@ impl AccountEmailStore for PostgresStore {
         let Some(expiry) = expiry.filter(|expiry| *expiry > now) else {
             return Ok(false);
         };
+        if held_in_another_case(&mut tx, address).await? {
+            return Ok(false);
+        }
         // The ownership trigger removes every competing verification for this mailbox,
         // including this proof. A failed insert leaves the original owner untouched.
         let bound = sqlx::query(

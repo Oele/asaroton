@@ -191,7 +191,7 @@ async fn bind_and_register(db: &MySqlStore, peer: &MySqlStore) -> Result<()> {
     assert_eq!(db.user_threepids(signup).await?, original);
     assert!(!db.delete_legacy_email_alias(signup, &email).await?);
 
-    let exact = address("a");
+    let exact = address("B");
     let distinct = proof("exact", &exact, ThreepidPurpose::Add);
     reserve(peer, &distinct).await?.commit().await?;
     confirm(db, &distinct).await?;
@@ -304,7 +304,7 @@ async fn interrupted_index_upgrade(conn: &mut MySqlConnection) -> Result<()> {
 async fn verify(db: &MySqlStore) -> Result<()> {
     for (suffix, owner) in [
         ("A", user_id!("@signup:test")),
-        ("a", user_id!("@alice:test")),
+        ("B", user_id!("@alice:test")),
     ] {
         let mail = address(suffix);
         assert_eq!(

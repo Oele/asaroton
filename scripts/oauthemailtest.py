@@ -22,6 +22,7 @@ from oauthtest import Browser, REDIRECT, b64, post_form
 API = "/_matrix/client/v3"
 ADDRESS = "Alice.Lab@example.org"
 TYPED_ADDRESS = "Alice.Lab@EXAMPLE.ORG"
+OTHER_CASE = "alice.LAB@example.org"
 INITIAL_PASSWORD = "pwpwpwpw"  # fedlab's synthetic account password
 NEW_PASSWORD = "Changed-for-the-mail-lab-37"
 
@@ -158,8 +159,9 @@ def run(hs, maildir):
 
     requester = Browser("nl-NL,nl;q=0.9,en;q=0.5")
     before = set(maildir.glob("*.eml"))
-    requested = submit(requester, requester.open(recovery), {"address": TYPED_ADDRESS}, "request")
-    require(requested[0] == 200, "the public recovery form accepts the request")
+    # The mail goes to the address as it is on the account.
+    requested = submit(requester, requester.open(recovery), {"address": OTHER_CASE}, "request")
+    require(requested[0] == 200, "the public recovery form accepts the request, with the address in another case")
     code = read_code(maildir, before, recovery, "Nieuw wachtwoord voor ")
     rejected = submit(requester, requester.open(recovery), {"code": code, "new": "界日", "new2": "界日"}, "reset")
     require(rejected[0] == 400 and "Kies een wachtwoord van minstens 8 tekens." in rejected[2],
@@ -205,6 +207,7 @@ def run(hs, maildir):
     check(status == 200 and who.get("user_id") == user and who.get("device_id") == "CLASSICEMAIL",
           "the refreshed token identifies the same user and device")
     fresh_browser, _ = authorization_code_sign_in(hs, meta, client_id, user, NEW_PASSWORD, "MAILAFTER")
+    authorization_code_sign_in(hs, meta, client_id, user, NEW_PASSWORD, "MAILCASE", login_name=OTHER_CASE)
     # Whether an address is somebody's here is not to be learned by trying passwords.
     known, times = wrong_passwords(hs, meta, client_id, ADDRESS)
     status, data = hs.req("POST", API + "/login", email_login)

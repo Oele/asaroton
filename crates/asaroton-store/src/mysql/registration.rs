@@ -242,6 +242,9 @@ async fn attach_email(
         }
     };
     super::account_email::lock_email_address(tx, &address).await?;
+    if super::account_email::held_in_another_case(tx, &address).await? {
+        return Err(Error::RegistrationEmailInUse);
+    }
     let now = database_time(tx).await?;
     let result = sqlx::query(
         "INSERT INTO user_threepids (user_pk,medium,address,validated_at,added_at) VALUES (?,'email',?,?,?)",

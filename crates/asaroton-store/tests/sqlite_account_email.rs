@@ -272,3 +272,23 @@ async fn reset_commits_password_device_cleanup_and_proof_consumption_together() 
         assert_eq!(remaining, [bob.as_str()]);
     }
 }
+
+#[path = "fixtures/email_in_any_case.rs"]
+mod email_in_any_case;
+
+#[tokio::test]
+async fn an_address_is_the_same_in_whatever_case() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("case.sqlite").display());
+    let store = SqliteStore::connect(&url).await.unwrap();
+    email_in_any_case::check(&store, async |user, address| {
+        let mut db = SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO user_threepids VALUES (?, 'email', ?, 1, 1)")
+            .bind(user.as_str())
+            .bind(address)
+            .execute(&mut db)
+            .await
+            .unwrap();
+    })
+    .await;
+}

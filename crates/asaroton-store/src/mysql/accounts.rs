@@ -29,6 +29,12 @@ fn read_user_sql() -> sqlx::AssertSqlSafe<String> {
     ))
 }
 
+/// The same for an account that the transaction has just written. The lock, which it has already,
+/// is for what the rest of the transaction reads: a plain read here would keep that as old as this.
+fn read_written_user_sql() -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!("{} FOR UPDATE", read_user_sql().0))
+}
+
 pub(super) async fn insert_user_with_pk(
     tx: &mut Transaction<'_, MySql>,
     user: NewUser,
@@ -74,7 +80,7 @@ pub(super) async fn insert_user_with_pk(
     };
     let pk = i64::try_from(inserted)
         .map_err(|_| Error::Corrupt("user primary key out of range".into()))?;
-    let row = sqlx::query_as::<_, UserRow>(read_user_sql())
+    let row = sqlx::query_as::<_, UserRow>(read_written_user_sql())
         .bind(identity)
         .bind(identity)
         .fetch_one(&mut **tx)
@@ -103,7 +109,7 @@ pub(super) async fn upgrade_guest(
     if upgraded.rows_affected() == 0 {
         return Err(Error::AlreadyExists("user"));
     }
-    let row = sqlx::query_as::<_, UserRow>(read_user_sql())
+    let row = sqlx::query_as::<_, UserRow>(read_written_user_sql())
         .bind(identity)
         .bind(identity)
         .fetch_one(&mut **tx)

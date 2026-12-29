@@ -63,10 +63,15 @@ impl AccountEmail for AsarotonHost {
     }
 
     async fn verified_user(&self, address: &str) -> Result<Option<String>, HostError> {
+        let stored = (self.services.email_on_account(address).await)
+            .map_err(host_error("looking up an email address"))?;
+        let Some(address) = stored else {
+            return Ok(None);
+        };
         Ok(self
             .services
             .store
-            .verified_email_owner(address)
+            .verified_email_owner(&address)
             .await
             .map_err(failed("looking up an email address"))?
             .map(|user| user.to_string()))
@@ -140,9 +145,17 @@ impl AccountEmail for AsarotonHost {
             .ok_or(HostError::Unsupported)?
             .reserve()?;
         // Not waited for: how long this takes would tell whether the address is on an account.
-        let (services, address, code) = (self.services.clone(), address.to_owned(), code.clone());
+        let (services, typed, code) = (self.services.clone(), address.to_owned(), code.clone());
         tokio::spawn(async move {
             let until = millis(code.expires_at);
+            let address = match services.email_on_account(&typed).await {
+                Ok(Some(address)) => address,
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not look up an address for account recovery");
+                    return;
+                }
+            };
             match (services.store)
                 .put_email_reset(&address, &code.digest(), until)
                 .await

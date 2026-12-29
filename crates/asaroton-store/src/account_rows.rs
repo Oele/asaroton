@@ -215,6 +215,21 @@ pub(crate) fn same_but_for_case(found: Vec<String>, user: &UserId) -> Result<Vec
         .collect()
 }
 
+/// The same for email addresses, each with whose it is. The one that is `address` is first.
+pub(crate) fn emails_same_but_for_case(
+    mut found: Vec<(String, String)>,
+    address: &str,
+) -> Result<Vec<(String, OwnedUserId)>> {
+    found.retain(|(stored, _)| stored.eq_ignore_ascii_case(address));
+    found.sort_unstable_by(|(a, _), (b, _)| (a != address, a).cmp(&(b != address, b)));
+    (found.into_iter())
+        .map(|(stored, user)| {
+            let user = OwnedUserId::try_from(user).map_err(|e| Error::Corrupt(e.to_string()))?;
+            Ok((stored, user))
+        })
+        .collect()
+}
+
 #[test]
 fn what_is_read_of_a_profile_is_what_it_can_have() {
     use crate::{MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS};

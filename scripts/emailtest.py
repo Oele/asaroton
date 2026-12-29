@@ -8,6 +8,9 @@ password (`/account/3pid/add`), shows in `/account/3pid` and comes off again
 by `send_attempt`; wrong codes run out; a deactivated account frees its addresses; a
 `next_link` over 2048 bytes is refused (tracker #146).
 
+An address is the same in whatever case. Where two accounts have one, each in another case, from
+before that was so, each signs in with its own, and nobody with a third (tracker #755).
+
 A mailbox gets one mail a minute, whoever asks for it, and takes twenty wrong codes over all
 sessions together; after that a session takes one, so that the right code still works at once.
 Codes that are given back count apart from logins and registrations (tracker #630).
@@ -21,7 +24,7 @@ Usage: scripts/emailtest.py [--keep]
 """
 import email, glob, json, os, re, tempfile, urllib.error, urllib.parse, urllib.request
 
-from fedlab import changed, check, run_lab
+from fedlab import BACKEND, base, changed, check, run_lab
 
 MAILDIR = tempfile.mkdtemp(prefix="emailtest-mail-")
 SUBMIT = "/_matrix/client/unstable/add_threepid/email/submit_token"
@@ -138,6 +141,40 @@ def run(hs, peers):
     check("confirmed" in page, "opening the link in the mail confirms the address")
     st, r = add(b_token, r.get("sid"), "secret-b2")
     check(st == 200, f"and Bob adds it ({st})")
+
+    # Both have the same address, each in another case, as could be before.
+    def sign_in(address):
+        st, r = hs.req("POST", "/_matrix/client/v3/login", {
+            "type": "m.login.password", "password": "pwpwpwpw",
+            "identifier": {"type": "m.id.thirdparty", "medium": "email", "address": address}})
+        return r.get("user_id") or (st, r.get("errcode"))
+
+    def search(address):
+        return hs.req("GET", "/_synapse/admin/v1/threepid/email/users/" + address, None, a_token)
+
+    refused = (403, "M_FORBIDDEN")
+    check(sign_in("ANN@Example.org") == alice, "an address signs in in another case")
+    assert changed(f"UPDATE {base('users')} SET is_admin = TRUE WHERE user_id = '{alice}'") == 1
+    st, r = search("ANN@example.org")
+    check((st, r) == (200, {"user_id": alice}), f"and an administrator finds the account with it ({st}, {r})")
+    st, r = search("nobody@example.org")
+    check(st == 404, f"but none with an address of nobody's ({st})")
+    whose, row = ("user_pk", "id") if BACKEND == "mysql" else ("user_id", "user_id")
+    assert changed(f"INSERT INTO {base('user_threepids')} ({whose}, medium, address, validated_at, added_at) "
+                   f"SELECT {row}, 'email', 'Ann@example.org', 1, 1 FROM {base('users')} WHERE user_id = '{bob}'") == 1
+    who = [sign_in(address) for address in ("ann@example.org", "Ann@example.org", "ANN@example.org")]
+    check(who == [alice, bob, refused], f"on two accounts each has its own spelling, and nobody a third ({who})")
+    both = [{"address": "Ann@example.org", "user_id": bob}, {"address": "ann@example.org", "user_id": alice}]
+    found = [search(address) for address in ("ann@example.org", "Ann@example.org", "ANN@example.org")]
+    check([st for st, _ in found] == [200] * 3 and [r.get("user_id") for _, r in found] == [alice, bob, None]
+          and all(sorted(r["accounts"], key=lambda one: one["address"]) == both for _, r in found),
+          f"an administrator sees both ({found})")
+    restart()
+    said = hs.log_lines("email addresses are on more than one account")
+    check(len(said) == 1 and "addresses=1" in said[0] and "example.org" not in said[0], f"the log has how many there are at the start ({said})")
+    st, r = hs.req("POST", "/_matrix/client/v3/account/3pid/delete", {"medium": "email", "address": "Ann@example.org"}, b_token)
+    who = [sign_in(address) for address in ("ann@example.org", "Ann@example.org", "ANN@example.org")]
+    check(who == [alice] * 3, f"once one of them has it off, it is the other's in every case ({who})")
 
     # Wrong codes run out.
     st, r = request(b_token, "spare@example.org", "secret-b3", 1)

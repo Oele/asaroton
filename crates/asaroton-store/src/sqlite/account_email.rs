@@ -32,6 +32,21 @@ async fn live_reset(
         .transpose()
 }
 
+/// Whether an account has this address in another case. The caller holds the writer.
+pub(super) async fn held_in_another_case(
+    conn: &mut SqliteConnection,
+    address: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_threepids WHERE medium = 'email'
+                           AND lower(address) = ?1 AND address <> ?2)",
+    )
+    .bind(address.to_ascii_lowercase())
+    .bind(address)
+    .fetch_one(conn)
+    .await?)
+}
+
 #[async_trait]
 impl AccountEmailStore for SqliteStore {
     async fn active_credential_version(&self, user: &UserId) -> Result<Option<i64>> {
@@ -66,7 +81,7 @@ impl AccountEmailStore for SqliteStore {
         expires_ts: Ts,
     ) -> Result<bool> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        if expires_ts <= now_ts() {
+        if expires_ts <= now_ts() || held_in_another_case(&mut tx, address).await? {
             return Ok(false);
         }
         let issued = sqlx::query(
@@ -99,6 +114,9 @@ impl AccountEmailStore for SqliteStore {
         let Some(expiry) = expiry.filter(|expiry| *expiry > now) else {
             return Ok(false);
         };
+        if held_in_another_case(&mut tx, address).await? {
+            return Ok(false);
+        }
         let bound = sqlx::query(
             "INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
              VALUES (?1, 'email', ?2, ?3, ?3) ON CONFLICT (medium, address) DO NOTHING",

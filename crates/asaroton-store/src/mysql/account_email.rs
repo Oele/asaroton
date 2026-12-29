@@ -23,10 +23,27 @@ pub(super) async fn lock_email_address(
         "INSERT INTO email_address_locks (address_hash) VALUES (UNHEX(SHA2(?,256)))
          ON DUPLICATE KEY UPDATE address_hash=email_address_locks.address_hash",
     )
-    .bind(address)
+    .bind(address.to_ascii_lowercase())
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Whether an account has this address in another case. The caller has the lock on it, and has read
+/// nothing before that but with a lock: so this sees all that was written under that one. It takes
+/// none itself, as that would keep others from adding the addresses beside this one.
+pub(super) async fn held_in_another_case(
+    tx: &mut Transaction<'_, MySql>,
+    address: &[u8],
+) -> Result<bool> {
+    let found: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT address FROM user_threepids WHERE medium=_binary'email'
+         AND any_case_hash=UNHEX(SHA2(LOWER(CONVERT(? USING utf8mb4)),256))",
+    )
+    .bind(address)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok((found.iter()).any(|other| other != address && other.eq_ignore_ascii_case(address)))
 }
 
 pub(super) async fn lock_owned_mailboxes(
@@ -34,14 +51,14 @@ pub(super) async fn lock_owned_mailboxes(
     user_pk: i64,
 ) -> Result<()> {
     // All ownership writers lock the account first. Acquire mailbox locks in
-    // full byte order, including beyond the MySQL BLOB sort prefix.
+    // full byte order of what is locked, including beyond the MySQL BLOB sort prefix.
     let mut addresses: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT address FROM user_threepids WHERE user_pk=? AND medium=_binary'email'",
     )
     .bind(user_pk)
     .fetch_all(&mut **tx)
     .await?;
-    addresses.sort_unstable();
+    addresses.sort_unstable_by_key(|address| address.to_ascii_lowercase());
     for address in addresses {
         lock_email_address(tx, &address).await?;
     }
@@ -216,7 +233,10 @@ impl AccountEmailStore for MySqlStore {
         };
         let address = address.as_bytes();
         lock_email_address(&mut tx, address).await?;
-        if expires_ts <= now_ts() || mailbox_owner(&mut tx, address).await?.is_some() {
+        if expires_ts <= now_ts()
+            || mailbox_owner(&mut tx, address).await?.is_some()
+            || held_in_another_case(&mut tx, address).await?
+        {
             return Ok(false);
         }
         issue(&mut tx, &account, address, digest, expires_ts, false).await?;

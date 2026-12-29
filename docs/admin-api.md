@@ -36,7 +36,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | PUT | `suspend/{user}` | Changes suspension state. |
 | GET | `whois/{user}` | Returns the last recorded connection for each device. The client aliases use `/_matrix/client/{version}/admin/whois/{user}` with `api/v1`, `r0`, `v3` and `unstable`. |
 | GET | `users/{user}/joined_rooms`, `users/{user}/memberships`, `users/{user}/accountdata`, `users/{user}/pushers` | Reads local account and membership records. |
-| GET | `threepid/{medium}/users/{address}`, `auth_providers/{provider}/users/{external_id}` | Resolves identities recorded for the requested address or provider. |
+| GET | `threepid/{medium}/users/{address}`, `auth_providers/{provider}/users/{external_id}` | Resolves identities recorded for the requested address or provider. An email address is found in whatever case. Where two accounts have it, each in another case, `accounts` lists the `address` and `user_id` of each, and `user_id` is the one with the requested spelling, or is left out if neither has that one. |
 | GET, POST | `v2/users/{user}/devices` | Lists or creates device records. A deactivated account gets none (400), and a device ID has at most 255 bytes. |
 | GET, PUT, DELETE | `v2/users/{user}/devices/{device}` | Reads, updates or deletes a device. |
 | POST | `v2/users/{user}/delete_devices` | Removes the selected user's specified devices. |

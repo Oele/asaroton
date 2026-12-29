@@ -1987,8 +1987,15 @@ pub trait OauthStore: Send + Sync {
 pub trait ThreepidStore: Send + Sync {
     /// Who has this address, if anyone.
     async fn threepid_owner(&self, medium: &str, address: &str) -> Result<Option<OwnedUserId>>;
+    /// The email addresses on accounts that are `address` in whatever case, and whose each is. The
+    /// one in the same case is first.
+    async fn email_in_any_case(&self, address: &str) -> Result<Vec<(String, OwnedUserId)>>;
+    /// How many email addresses are on more than one account, on each in another case. They came
+    /// there before that was the same address.
+    async fn emails_on_several_accounts(&self) -> Result<i64>;
     async fn user_threepids(&self, user_id: &UserId) -> Result<Vec<UserThreepid>>;
-    /// Add an address to an account; `false` if another account (or this one) has it.
+    /// Add an address to an account; `false` if another account (or this one) has it, an email
+    /// address in whatever case.
     async fn add_user_threepid(&self, threepid: UserThreepid) -> Result<bool>;
     /// Bind the confirmed address and consume its proof together. A proof for an address
     /// already on this account succeeds and leaves its original timestamps in place.

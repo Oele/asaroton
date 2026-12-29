@@ -6,13 +6,13 @@ use sqlx::{MySql, Transaction};
 
 use super::{
     MySqlStore,
-    account_email::{lock_email_address, lock_owned_mailboxes},
+    account_email::{held_in_another_case, lock_email_address, lock_owned_mailboxes},
     accounts::lock_account_id,
     registration::{NOW_MS, database_time},
 };
 use crate::{
     Error, Result, ThreepidBinding, ThreepidConfirmation, ThreepidIssue, ThreepidPurpose,
-    ThreepidSession, ThreepidStore, Ts, UserThreepid,
+    ThreepidSession, ThreepidStore, Ts, UserThreepid, account_rows::emails_same_but_for_case,
 };
 
 mod delivery;
@@ -34,6 +34,8 @@ struct Proof {
 pub(super) enum Binding {
     Inserted,
     Existing(i64),
+    /// It is on an account in another case.
+    InAnotherCase,
 }
 
 pub(super) async fn insert_address(
@@ -46,6 +48,9 @@ pub(super) async fn insert_address(
 ) -> Result<Binding> {
     if medium == b"email" {
         lock_email_address(tx, address).await?;
+        if held_in_another_case(tx, address).await? {
+            return Ok(Binding::InAnotherCase);
+        }
     }
     let inserted = sqlx::query(
         "INSERT INTO user_threepids (user_pk,medium,address,validated_at,added_at) VALUES (?,?,?,?,?)",
@@ -124,6 +129,28 @@ impl ThreepidStore for MySqlStore {
             .map(OwnedUserId::try_from)
             .transpose()
             .map_err(|e| Error::Corrupt(e.to_string()))
+    }
+
+    async fn email_in_any_case(&self, address: &str) -> Result<Vec<(String, OwnedUserId)>> {
+        let found = sqlx::query_as(
+            "SELECT CONVERT(t.address USING utf8mb4),CONVERT(u.user_id USING utf8mb4)
+             FROM user_threepids t JOIN users u ON u.id=t.user_pk WHERE t.medium=_binary'email'
+             AND t.any_case_hash=UNHEX(SHA2(LOWER(CONVERT(? USING utf8mb4)),256))",
+        )
+        .bind(address.as_bytes())
+        .fetch_all(&self.pool)
+        .await?;
+        emails_same_but_for_case(found, address)
+    }
+
+    async fn emails_on_several_accounts(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (
+                 SELECT any_case_hash FROM user_threepids WHERE medium=_binary'email'
+                 GROUP BY any_case_hash HAVING COUNT(DISTINCT user_pk)>1) shared",
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     async fn user_threepids(&self, user: &UserId) -> Result<Vec<UserThreepid>> {
@@ -211,8 +238,10 @@ impl ThreepidStore for MySqlStore {
         };
         let bound =
             insert_address(&mut tx, pk, &proof.medium, &proof.address, validated, now).await?;
-        if matches!(bound, Binding::Existing(owner) if owner != pk) {
-            return Ok(ThreepidBinding::InUse);
+        match bound {
+            Binding::Existing(owner) if owner != pk => return Ok(ThreepidBinding::InUse),
+            Binding::InAnotherCase => return Ok(ThreepidBinding::InUse),
+            Binding::Inserted | Binding::Existing(_) => {}
         }
         // Waiting for the mailbox lock or uniqueness check can cross the deadline.
         let consumed = sqlx::query(sqlx::AssertSqlSafe(format!(

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STORE_TESTS = {
     "mysql::account_data::tests::account_data_and_stream_publication": ("account_data", False),
     "mysql::account_email::tests::account_email_survives_reopen": ("account_email", True),
+    "mysql::account_email::tests::an_address_is_the_same_in_whatever_case": ("email_in_any_case", False),
     "mysql::accounts::tests::account_creation_and_password_credentials": ("accounts", False),
     "mysql::auth_rechecks::tests::no_room_or_server_takes_the_whole_list": ("awaiting", False),
     "mysql::auth_rechecks::tests::pending_events_and_consumers_survive_reopen": ("pending", True),

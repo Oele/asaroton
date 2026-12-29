@@ -11,10 +11,11 @@ use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
-use super::SqliteStore;
+use super::{SqliteStore, account_email::held_in_another_case};
 use crate::{
     Error, Result, ThreepidBinding, ThreepidConfirmation, ThreepidDelivery, ThreepidIssue,
-    ThreepidPurpose, ThreepidSession, ThreepidStore, ThreepidTransaction, Ts, UserThreepid, now_ts,
+    ThreepidPurpose, ThreepidSession, ThreepidStore, ThreepidTransaction, Ts, UserThreepid,
+    account_rows::emails_same_but_for_case, now_ts,
 };
 
 // A process-keyed fingerprint covers the same session tuple as PostgreSQL's advisory
@@ -121,6 +122,27 @@ impl ThreepidStore for SqliteStore {
         owner.map(decode_user).transpose()
     }
 
+    async fn email_in_any_case(&self, address: &str) -> Result<Vec<(String, OwnedUserId)>> {
+        let found = sqlx::query_as(
+            "SELECT address, user_id FROM user_threepids
+              WHERE medium = 'email' AND lower(address) = ?",
+        )
+        .bind(address.to_ascii_lowercase())
+        .fetch_all(&self.readers)
+        .await?;
+        emails_same_but_for_case(found, address)
+    }
+
+    async fn emails_on_several_accounts(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                 SELECT 1 FROM user_threepids WHERE medium = 'email'
+                  GROUP BY lower(address) HAVING count(DISTINCT user_id) > 1)",
+        )
+        .fetch_one(&self.readers)
+        .await?)
+    }
+
     async fn user_threepids(&self, user: &UserId) -> Result<Vec<UserThreepid>> {
         let rows = sqlx::query(
             "SELECT medium, address, validated_at, added_at FROM user_threepids
@@ -143,6 +165,10 @@ impl ThreepidStore for SqliteStore {
     }
 
     async fn add_user_threepid(&self, t: UserThreepid) -> Result<bool> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        if t.medium == "email" && held_in_another_case(&mut tx, &t.address).await? {
+            return Ok(false);
+        }
         let written = sqlx::query(
             "INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT (medium, address) DO NOTHING",
@@ -152,8 +178,9 @@ impl ThreepidStore for SqliteStore {
         .bind(t.address)
         .bind(t.validated_at)
         .bind(t.added_at)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(written.rows_affected() != 0)
     }
 
@@ -189,6 +216,9 @@ impl ThreepidStore for SqliteStore {
         let Some(validated_at) = validated_at else {
             return Ok(ThreepidBinding::Unconfirmed);
         };
+        if medium == "email" && held_in_another_case(&mut tx, &address).await? {
+            return Ok(ThreepidBinding::InUse);
+        }
         let bound = sqlx::query(
             "INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT (medium, address) DO UPDATE

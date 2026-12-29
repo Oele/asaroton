@@ -2,13 +2,15 @@ use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::json;
 use sqlx::{Connection, MySqlConnection, Row};
 
+use super::{Binding, insert_address};
 use crate::mysql::{MySqlStore, tests::read_only_store};
 use crate::{
-    AccountEmailStore, Error, NewDeviceSession, NewUser, OneTimeKeyRow, Pusher, Result, Ts, now_ts,
+    AccountEmailStore, Error, NewDeviceSession, NewUser, OneTimeKeyRow, Pusher, RegistrationEmail,
+    Result, ThreepidStore, Ts, UserThreepid, now_ts,
 };
 
 const MAIL: &str = "One@example.invalid";
-const CASE_MAIL: &str = "one@example.invalid";
+const OTHER_MAIL: &str = "other@example.invalid";
 const MOVED: &str = "two@example.invalid";
 const PENDING: &str = "unconfirmed@example.invalid";
 const INITIAL: &str = "synthetic-old-hash";
@@ -171,7 +173,7 @@ async fn competing_bindings(
     );
     assert!(
         !peer
-            .confirm_email_address(alice(), CASE_MAIL, &first, now_ts())
+            .confirm_email_address(alice(), OTHER_MAIL, &first, now_ts())
             .await?
     );
     assert_eq!(peer.claim_email_reset(&first, now_ts()).await?, None);
@@ -185,7 +187,7 @@ async fn competing_bindings(
         peer.verified_email_owner(MAIL).await?.as_deref(),
         Some(winner)
     );
-    assert_eq!(peer.verified_email_owner(CASE_MAIL).await?, None);
+    assert_eq!(peer.verified_email_owner(OTHER_MAIL).await?, None);
     db.remove_email_address(winner, MAIL).await?;
     assert!(
         !peer
@@ -198,7 +200,7 @@ async fn competing_bindings(
             .await?
     );
     bind(db, alice(), MAIL, "verify-a", expiry).await?;
-    bind(db, bob(), CASE_MAIL, "verify-b", expiry).await?;
+    bind(db, bob(), OTHER_MAIL, "verify-b", expiry).await?;
     bind(db, alice(), MOVED, "verify-mobile", expiry).await?;
     Ok(())
 }
@@ -232,7 +234,7 @@ async fn check_reassignment(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> R
     );
 
     assert!(
-        peer.put_email_reset(CASE_MAIL, "before-password-change", expiry)
+        peer.put_email_reset(OTHER_MAIL, "before-password-change", expiry)
             .await?
     );
     assert_eq!(
@@ -249,8 +251,8 @@ async fn check_reassignment(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> R
     );
     peer.set_locked(bob(), true).await?;
     assert_eq!(db.active_credential_version(bob()).await?, None);
-    assert_eq!(db.verified_email_owner(CASE_MAIL).await?, None);
-    assert!(!db.put_email_reset(CASE_MAIL, "locked", expiry).await?);
+    assert_eq!(db.verified_email_owner(OTHER_MAIL).await?, None);
+    assert!(!db.put_email_reset(OTHER_MAIL, "locked", expiry).await?);
     peer.set_locked(bob(), false).await?;
     db.set_suspended(alice(), true).await?;
     assert!(matches!(
@@ -391,8 +393,8 @@ async fn verify(db: &MySqlStore) -> Result<()> {
         email.verified_email_addresses(alice()).await?,
         [MAIL, MOVED]
     );
-    assert_eq!(email.verified_email_addresses(bob()).await?, [CASE_MAIL]);
-    for (address, user) in [(MAIL, alice()), (MOVED, alice()), (CASE_MAIL, bob())] {
+    assert_eq!(email.verified_email_addresses(bob()).await?, [OTHER_MAIL]);
+    for (address, user) in [(MAIL, alice()), (MOVED, alice()), (OTHER_MAIL, bob())] {
         assert_eq!(
             email.verified_email_owner(address).await?.as_deref(),
             Some(user)
@@ -521,4 +523,79 @@ async fn account_email_survives_reopen() -> Result<()> {
     verify(&reader).await?;
     reader.close().await;
     Ok(())
+}
+
+/// While one address is being added, others can be. Who wants the same one waits, and sees it then.
+async fn addresses_beside_each_other(db: &MySqlStore) -> Result<()> {
+    let (user, eve) = (user_id!("@ann:test"), user_id!("@eve:test"));
+    let pk: i64 = sqlx::query_scalar("SELECT id FROM users WHERE user_id=?")
+        .bind(user.as_str().as_bytes())
+        .fetch_one(&db.pool)
+        .await?;
+    let mut tx = db.pool.begin().await?;
+    let added = insert_address(&mut tx, pk, b"email", b"seat@example.org", 1, 1).await?;
+    assert!(matches!(added, Binding::Inserted));
+
+    let second = db.clone();
+    let same = tokio::spawn(async move {
+        let new = NewUser {
+            user_id: eve.to_owned(),
+            password_hash: Some("hash".into()),
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        };
+        let address = Some(RegistrationEmail::VerifiedAddress("Seat@example.org"));
+        second
+            .create_user_with_registration_evidence(new, None, None, address)
+            .await
+    });
+    let others = async {
+        for n in 0..12 {
+            let address = UserThreepid {
+                user_id: user_id!("@bob:test").to_owned(),
+                medium: "email".into(),
+                address: format!("beside{n}@example.org"),
+                validated_at: 1,
+                added_at: 1,
+            };
+            assert!(db.add_user_threepid(address).await?);
+        }
+        Ok::<_, Error>(())
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(20), others).await;
+    waited.expect("an address waits for another one")?;
+    assert!(!same.is_finished());
+    tx.commit().await?;
+    let same = same.await.unwrap();
+    assert!(
+        matches!(same, Err(Error::RegistrationEmailInUse)),
+        "{same:?}"
+    );
+    Ok(())
+}
+
+#[path = "../../../tests/fixtures/email_in_any_case.rs"]
+mod email_in_any_case;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_email_in_any_case_test"]
+async fn an_address_is_the_same_in_whatever_case() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    email_in_any_case::check(&db, async |user, address| {
+        sqlx::query(
+            "INSERT INTO user_threepids (user_pk,medium,address,validated_at,added_at)
+             SELECT id,'email',?,1,1 FROM users WHERE user_id=?",
+        )
+        .bind(address.as_bytes())
+        .bind(user.as_str().as_bytes())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    })
+    .await;
+    addresses_beside_each_other(&db).await.unwrap();
+    db.close().await;
 }

@@ -666,6 +666,9 @@ pub async fn serve(
         reannounce_signed_devices_once(Arc::clone(&services), &config.data_dir);
     }
     remove_keys_without_device(Arc::clone(&services));
+    if services.config.email.is_some() {
+        count_shared_addresses(Arc::clone(&services));
+    }
     restore_snapshots(&services, &config.data_dir).await;
     if config.retention.enabled {
         asaroton_service::admin::start_retention(
@@ -1109,6 +1112,21 @@ fn take_snapshot(data_dir: &std::path::Path, name: &str, what: &str) -> Option<V
         return None;
     }
     Some(bytes)
+}
+
+/// Says how many email addresses are on more than one account, for the administrator to settle.
+fn count_shared_addresses(services: Arc<Services>) {
+    tokio::spawn(async move {
+        match services.store.emails_on_several_accounts().await {
+            Ok(0) => {}
+            Ok(addresses) => tracing::info!(
+                addresses,
+                "email addresses are on more than one account, on each in another case; \"Email \
+                 addresses on accounts\" in docs/deployment.md says how to see them"
+            ),
+            Err(e) => tracing::warn!(error = %e, "could not count the email addresses"),
+        }
+    });
 }
 
 /// Removes the keys of devices that are not there any more, in the background.
