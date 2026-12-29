@@ -384,7 +384,7 @@ On a Synapse participant, use the same names in
   messages. Old queued items for removed partners remain subject to normal expiry and
   may be sent if you later add a partner back.
 - With a list, Asaroton uses only explicitly configured `trusted_key_servers` on that
-  list. It no longer defaults to asking `matrix.org` for signing keys. For a private
+  list, and names the others in the log when it starts. It no longer defaults to asking `matrix.org` for signing keys. For a private
   certificate authority, set `extra_ca_certs` to an array of PEM file paths.
 - Asaroton checks current joined members when admitting users to a room. It refuses to
   import a remote room if a joined server is outside the list or the resident returns

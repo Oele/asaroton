@@ -985,6 +985,11 @@ impl Config {
     /// Refuses settings that contradict each other, before anything starts.
     pub fn check(&self) -> anyhow::Result<()> {
         self.http_redirect()?;
+        let version = &self.rooms.default_version;
+        anyhow::ensure!(
+            asaroton_core::room_version::is_supported(version),
+            "rooms.default_version is \"{version}\", which is no room version that this server knows"
+        );
         anyhow::ensure!(
             !self.registration.require_email || self.email.enabled,
             "registration.require_email requires email.enabled"
@@ -1051,6 +1056,31 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// What is set and does nothing beside the other settings, as lines for the log.
+    pub fn without_effect(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(allowed) = &self.federation.allowed_servers
+            && !self.federation.is_disabled()
+        {
+            let unused = self.federation.trusted_key_servers.iter();
+            lines.extend(unused.filter(|name| !allowed.contains(*name)).map(|name| {
+                format!(
+                    "federation.trusted_key_servers names {name}, which is not asked for keys, as \
+                     it is not in federation.allowed_servers"
+                )
+            }));
+        }
+        let renewal = self.account_validity.as_ref();
+        if self.mas.enabled && renewal.is_some_and(|policy| policy.renew_before_ms.is_some()) {
+            lines.push(
+                "account_validity.renew_before_ms sends no mail with [mas], which keeps the email \
+                 addresses: accounts expire without a reminder"
+                    .into(),
+            );
+        }
+        lines
     }
 
     /// Whether all clients count as one address in the limits: only a proxy on this host reaches
@@ -1510,6 +1540,33 @@ mod tests {
             });
             assert_eq!(cfg.check().is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn the_default_room_version_is_one_that_rooms_can_have() {
+        let mut cfg: super::Config =
+            toml::from_str(include_str!("../../../deploy/asaroton.example.toml")).unwrap();
+        for (version, valid) in [("11", true), ("99", false), ("org.example.new", false)] {
+            cfg.rooms.default_version = version.try_into().unwrap();
+            assert_eq!(cfg.check().is_ok(), valid, "{version}");
+        }
+    }
+
+    #[test]
+    fn settings_that_do_nothing_are_named() {
+        let mut cfg: super::Config =
+            toml::from_str(include_str!("../../../deploy/asaroton.example.toml")).unwrap();
+        cfg.federation.trusted_key_servers = ["a.test", "b.test"]
+            .map(|name| name.try_into().unwrap())
+            .into();
+        cfg.account_validity = Some(toml::from_str("period_ms = 2\nrenew_before_ms = 1").unwrap());
+        assert_eq!(cfg.without_effect(), Vec::<String>::new());
+        cfg.federation.allowed_servers = Some(["a.test".try_into().unwrap()].into());
+        cfg.mas.enabled = true;
+        let lines = cfg.without_effect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("b.test") && !lines[0].contains("a.test"));
+        assert!(lines[1].contains("renew_before_ms"));
     }
 
     #[test]

@@ -154,7 +154,7 @@ period_ms = 2592000000
 renew_before_ms = 604800000
 ```
 
-With a period configured, omitting `expiration_ts` sets the selected account’s deadline to the current time plus that period. Installing this configuration alone leaves existing accounts and future signups unenrolled. An operator enrolls each account through the API. Omit `renew_before_ms` to use administrator-only renewals. Supplying a reminder window requires a configured `[email]` transport.
+With a period configured, omitting `expiration_ts` sets the selected account’s deadline to the current time plus that period. Installing this configuration alone leaves existing accounts and future signups unenrolled. An operator enrolls each account through the API. Omit `renew_before_ms` to use administrator-only renewals. Supplying a reminder window requires a configured `[email]` transport. With `[mas]` no reminders are sent, and the log says so when the server starts.
 
 For an enrolled account, `enable_renewal_emails` defaults to true when reminders are configured. Set it to false to suppress mail and invalidate pending links. During the window the server sends a reminder to the earliest still-linked email address. A user with a valid access token can request another message through `POST /_matrix/client/v3/account_validity/send_mail`, including after account expiry. The answer is 400, with the reason, when that sends none: the account does not expire, not within `renew_before_ms`, has no email address or has these mails switched off. Resends are limited to one every five minutes (429).
 

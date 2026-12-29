@@ -595,6 +595,9 @@ pub async fn serve(
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
+    for line in config.without_effect() {
+        tracing::warn!("{line}");
+    }
     let store = connect_store(&config).await?;
     let legacy_media = legacy_media(&config, store.as_ref()).await?;
     // A database that was put back from a copy would give out numbers again that devices have had
