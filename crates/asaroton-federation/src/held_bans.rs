@@ -10,7 +10,8 @@
 //! is accepted, or when it is refused with all that it needs. An unban that waits after a ban takes
 //! its place as a kick does: its user is out, and free to come back. After a kick a later invitation
 //! ends this, as does a join that cites the kick, or a join through this server. After a ban an
-//! invitation does not: where the ban is known nobody can give one.
+//! invitation does not: where the ban is known nobody can give one. And when this server was out of
+//! the room and joins it again, only what is in the state that comes with that is held any longer.
 //!
 //! Its sender can have lost the power for it by the time that it can be checked. Then it is
 //! soft-failed, and goes on being held: the other servers took it while they had that power.
@@ -211,6 +212,27 @@ impl Federation {
             self.let_go_of(&kick, "the user came back").await?;
         }
         Ok(())
+    }
+
+    /// This server joined the room again, and the state that came with that takes the place of what
+    /// was here. A ban that is held and not in it was taken back meanwhile. Caller holds the room lock.
+    pub(crate) async fn keep_held_bans_of(&self, room_id: &RoomId, in_state: &HashSet<&EventId>) {
+        let compared = async {
+            let held = self.users_with_held_ban().await?;
+            let users = held.get(room_id).map(|users| users.clone());
+            for user in users.unwrap_or_default() {
+                if let Some(ban) = self.held_ban(room_id, &user).await?
+                    && !in_state.contains(&*ban.event_id)
+                {
+                    let why = "the room was joined again, and its state is without it";
+                    self.let_go_of(&ban, why).await?;
+                }
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = compared.await {
+            tracing::warn!(%room_id, %error, "could not see which bans still count after a join");
+        }
     }
 
     /// The same as [`Self::weigh_member_event`] for those that the state of a room lacks here.

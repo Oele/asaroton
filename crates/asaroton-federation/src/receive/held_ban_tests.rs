@@ -1,9 +1,11 @@
 //! A ban that cannot come into the state of the room yet counts for what its user says.
 
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
 use asaroton_core::{Pdu, policy::KEY_ID, state::StateMap};
 use ruma::{
-    EventId, OwnedEventId, UInt, UserId, api::client::room::create_room::v3::RoomPreset,
-    events::StateEventType, user_id,
+    EventId, OwnedEventId, RoomVersionId, UInt, UserId,
+    api::client::room::create_room::v3::RoomPreset, events::StateEventType, user_id,
 };
 use serde_json::{Value, json};
 
@@ -76,6 +78,27 @@ impl Room {
             Outcome::SoftFailed => false,
             outcome => panic!("{outcome:?}"),
         }
+    }
+
+    /// This server joins the room anew, and gets this state with it.
+    async fn is_joined(&self, join: &Pdu, state: &[Pdu]) {
+        let (id, via) = (&self.id, &self.remote.name);
+        let (state, left_out) = (state.to_vec(), HashMap::new());
+        let join = join.clone();
+        let version = RoomVersionId::V11;
+        (self.fed)
+            .persist_joined_room(
+                id,
+                &version,
+                &self.rules,
+                Vec::new(),
+                state,
+                left_out,
+                join,
+                via,
+            )
+            .await
+            .unwrap();
     }
 
     async fn held(&self) -> Option<OwnedEventId> {
@@ -410,5 +433,48 @@ async fn a_policy_server_has_to_have_signed_it(pool: sqlx::PgPool) {
     let signature = object["signatures"][name.as_str()][room.remote.key.key_id().as_str()].as_str();
     let ban = ban.with_signature(name.as_str(), KEY_ID, signature.unwrap().to_owned());
     room.is_set_aside(&ban, &state).await;
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
+}
+
+/// The state that comes with a join takes the place of what was here.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn after_a_new_join_the_bans_of_its_state_are_held(pool: sqlx::PgPool) {
+    let (mut room, state) = room(pool).await;
+    let store = Arc::clone(&room.fed.services.store);
+    // The member event is here, and waits itself for the one before it.
+    let (_, there) = renamed(&mut room, &state);
+    let (member, there) = renamed(&mut room, &there);
+    room.is_set_aside(&member, &state).await;
+    let ban = room.makes(bob(), mal(), &is("ban"), &there);
+    room.is_set_aside(&ban, &state).await;
+    let there = having(&state, pal(), gap());
+    let other = room.makes(bob(), pal(), &is("ban"), &there);
+    room.is_set_aside(&other, &state).await;
+    assert!(!room.hears(mal(), &state).await && !room.hears(pal(), &state).await);
+
+    // The other one was taken back while nobody of this server was in the room.
+    let now = store.current_state_pdus(&room.id).await.unwrap();
+    let mut now: Vec<Pdu> = now.into_iter().map(|event| event.pdu).collect();
+    now.retain(|event| event.state_tuple() != Some((StateEventType::RoomMember, mal().as_str())));
+    now.push(ban.clone());
+    let alice = room.alice.clone();
+    let join = room.makes(&alice, &alice, &is("join"), &state);
+    room.is_joined(&join, &now).await;
+    assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
+    assert_eq!(store.held_ban(&room.id, pal()).await.unwrap(), None);
+    assert!(!room.hears(mal(), &state).await && room.hears(pal(), &state).await);
+
+    // One that is in the state and was not held here is held after that.
+    let held = store.held_ban(&room.id, mal()).await.unwrap().unwrap();
+    store.let_go_of_ban(&held).await.unwrap();
+    assert_eq!(room.held().await, None);
+    let join = room.makes(&alice, &alice, &is("join"), &state);
+    room.is_joined(&join, &now).await;
+    for _ in 0..100 {
+        if room.held().await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(room.held().await.as_deref(), Some(ban.event_id()));
 }

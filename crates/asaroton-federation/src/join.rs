@@ -1033,6 +1033,9 @@ impl Federation {
             if ok {
                 accepted.push(p.event_id().to_owned());
             } else {
+                if in_state.contains(p.event_id()) {
+                    waiting.push(p.clone());
+                }
                 rejected.insert(p.event_id().to_owned());
             }
             batch.push(PersistEvent {
@@ -1144,6 +1147,7 @@ impl Federation {
         if let Err(e) = self.keep_left_out(room_id, &join, via, left_out).await {
             tracing::warn!(%room_id, error = %e, "could not note what was left out of a joined room");
         }
+        self.keep_held_bans_of(room_id, &in_state).await;
         // Once the caller lets go of the room.
         if !waiting.is_empty() {
             let (fed, room_id, rules) = (self.self_arc(), room_id.to_owned(), rules.clone());
