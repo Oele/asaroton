@@ -194,6 +194,8 @@ pub struct Services {
     admin_nonces: nonces::Nonces,
     /// Where clients are in the spaces that they page through.
     space_walks: space_walks::Walks,
+    /// What moved rooms up in the lists of clients.
+    pub(crate) bumps: sliding_sync::bumps::Bumps,
     federation_hooks: federation_hooks::HooksSlot,
     /// Process start, for uptime and `age` calculations.
     pub started_at: std::time::Instant,
@@ -325,6 +327,7 @@ impl Services {
             room_contexts: rooms::contexts::RoomContexts::default(),
             admin_nonces: nonces::Nonces::default(),
             space_walks: space_walks::Walks::default(),
+            bumps: sliding_sync::bumps::Bumps::default(),
             federation_hooks: federation_hooks::HooksSlot::default(),
             signing_key: Arc::new(signing_key),
             config,

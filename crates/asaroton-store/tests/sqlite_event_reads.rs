@@ -356,23 +356,18 @@ async fn sync_push_topological_and_timestamp_ranges_observe_their_own_visibility
         vec![second_room().to_owned()]
     );
     assert_eq!(
-        store.latest_stream_orderings(&rooms, None).await.unwrap(),
+        store.latest_stream_orderings(&rooms).await.unwrap(),
         HashMap::from([(room.to_owned(), 6)])
     );
-    assert_eq!(
-        store
-            .latest_stream_orderings(&rooms, Some(&["m.room.member".into()]))
-            .await
-            .unwrap(),
-        HashMap::new()
-    );
-    assert_eq!(
-        store
-            .latest_stream_orderings(&rooms, Some(&["m.room.message".into()]))
-            .await
-            .unwrap(),
-        HashMap::from([(room.to_owned(), 6)])
-    );
+    let newest = async |after, kind: &str| {
+        let rooms = [(room.to_owned(), after), (second_room().to_owned(), 0)];
+        (store.newest_of_types(&rooms, &[kind, "m.other"]).await).unwrap()
+    };
+    let sixth = HashMap::from([(room.to_owned(), 6)]);
+    assert_eq!(newest(0, "m.room.member").await, HashMap::new());
+    assert_eq!(newest(0, "m.room.message").await, sixth);
+    assert_eq!(newest(5, "m.room.message").await, sixth);
+    assert_eq!(newest(6, "m.room.message").await, HashMap::new());
     for (direction, pos) in [(Forwards, -1), (Backwards, 6)] {
         assert_eq!(
             store

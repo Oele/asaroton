@@ -31,16 +31,6 @@ use crate::{
     sync::{IgnoreList, SyncToken, receipts_content},
 };
 
-/// Event types whose arrival moves a room up the list (`bump_stamp`).
-const BUMP_EVENT_TYPES: &[&str] = &[
-    "m.room.create",
-    "m.room.message",
-    "m.room.encrypted",
-    "m.sticker",
-    "m.call.invite",
-    "m.poll.start",
-    "m.beacon_info",
-];
 const MAX_TIMELINE_LIMIT: usize = 1000;
 const DEFAULT_TO_DEVICE_LIMIT: usize = 100;
 /// How many state events of one room a connection is remembered to have been given (see
@@ -58,6 +48,7 @@ const MAX_STATE_PER_TYPE: usize = 100;
 /// them are the same.
 const MAX_STATE_ASKED: usize = 1024 * 1024;
 
+pub(crate) mod bumps;
 mod required_state;
 mod saved_rooms;
 pub use required_state::{KeyMatch, RequiredState, RequiredStateSpec, StateMatcher};
@@ -1477,21 +1468,13 @@ impl Services {
             put_out.insert(m.event_id.clone(), was_member);
         }
 
-        // Recency: the newest event in each joined room, and the newest "bump" event.
+        // Recency: the newest event in each joined room.
         let joined_ids: Vec<OwnedRoomId> = memberships
             .iter()
             .filter(|m| m.membership == MembershipState::Join)
             .map(|m| m.room_id.clone())
             .collect();
-        let latest = self
-            .store
-            .latest_stream_orderings(&joined_ids, None)
-            .await?;
-        let bump_types: Vec<String> = BUMP_EVENT_TYPES.iter().map(|t| (*t).to_owned()).collect();
-        let bumps = self
-            .store
-            .latest_stream_orderings(&joined_ids, Some(&bump_types))
-            .await?;
+        let latest = self.store.latest_stream_orderings(&joined_ids).await?;
         let recency = |m: &Membership| -> i64 {
             if m.membership == MembershipState::Join {
                 latest.get(&m.room_id).copied().unwrap_or(m.stream_ordering)
@@ -1619,11 +1602,6 @@ impl Services {
             base.map(|b| b.rooms.clone()).unwrap_or_default();
         for (room_id, sel) in &selections {
             let track = base.and_then(|b| b.rooms.get(room_id));
-            let bump = bumps
-                .get(room_id)
-                .or_else(|| latest.get(room_id))
-                .copied()
-                .unwrap_or(sel.membership.stream_ordering);
             let r = self
                 .sliding_room(
                     req,
@@ -1634,7 +1612,6 @@ impl Services {
                     &ignored,
                     rules,
                     direct.contains(room_id),
-                    bump,
                     latest.get(room_id).copied(),
                     sticky
                         .as_ref()
@@ -1721,6 +1698,17 @@ impl Services {
             }
         }
         keep_within(MAX_STATE_ASKED, &mut tracks, |r| selections.contains_key(r));
+        // Only asked for the rooms that are sent.
+        let sent: Vec<OwnedRoomId> = (rooms.iter())
+            .filter(|(_, r)| r.membership == MembershipState::Join)
+            .map(|(room_id, _)| room_id.clone())
+            .collect();
+        let bumps = self.newest_bumps(&sent, now.events).await?;
+        for (room_id, r) in &mut rooms {
+            let at = (bumps.get(room_id).or_else(|| latest.get(room_id)).copied())
+                .unwrap_or(selections[room_id].membership.stream_ordering);
+            r.bump_stamp = u64::try_from(at).unwrap_or(0);
+        }
 
         // Extensions.
         let mut ext = ExtensionsResult::default();
@@ -2451,7 +2439,6 @@ impl Services {
         ignored: &IgnoreList,
         rules: UnreadRules,
         is_dm: bool,
-        bump: i64,
         newest: Option<i64>,
         sticky_senders: &HashSet<OwnedUserId>,
     ) -> Result<RoomResult> {
@@ -2487,7 +2474,6 @@ impl Services {
                 && track
                     .and_then(|t| t.shown.as_ref())
                     .is_some_and(|s| s.is_dm != is_dm),
-            bump_stamp: u64::try_from(bump).unwrap_or(0),
             read_upto: now.events,
             ..RoomResult::new(m.membership.clone())
         };

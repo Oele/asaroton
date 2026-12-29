@@ -109,9 +109,16 @@ impl EventStore for MySqlStore {
     async fn latest_stream_orderings(
         &self,
         room_ids: &[OwnedRoomId],
-        event_types: Option<&[String]>,
     ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>> {
-        Self::latest_stream_orderings(self, room_ids, event_types).await
+        Self::latest_stream_orderings(self, room_ids).await
+    }
+
+    async fn newest_of_types(
+        &self,
+        rooms: &[(OwnedRoomId, StreamOrdering)],
+        event_types: &[&str],
+    ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>> {
+        Self::newest_of_types(self, rooms, event_types).await
     }
 
     async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>> {

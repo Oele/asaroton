@@ -2116,7 +2116,11 @@ impl Federation {
         for id in ids {
             self.event_cache.forget(id);
         }
-        Ok(cleared?)
+        let cleared = cleared?;
+        if cleared > 0 {
+            self.services.read_bumps_again();
+        }
+        Ok(cleared)
     }
 
     /// One event out of another server's answer: parsed, verified, and of the room asked

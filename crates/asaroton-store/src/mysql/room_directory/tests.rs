@@ -68,20 +68,21 @@ async fn state_is_looked_up(url: &str) {
         limit: 10,
         offset: 0,
     };
+    let newest = async |after, ty| {
+        let rooms = [(room[0].clone(), after)];
+        db.newest_of_types(&rooms, &[ty]).await
+    };
     let mut before = rows_read().await;
-    for question in 0..8 {
+    for question in 0..9 {
         match question {
             0 => drop(db.public_rooms_text(None).await.unwrap()),
             1 => drop(db.public_rooms_text(Some(&room)).await.unwrap()),
             2 => drop(db.open_rooms(None).await.unwrap()),
             3 => drop(db.open_rooms(Some(&room)).await.unwrap()),
             4 => drop(db.list_rooms(Some("term"), 10, 0).await.unwrap()),
-            5 => drop(db.latest_stream_orderings(&room, None).await.unwrap()),
-            6 => drop(
-                db.latest_stream_orderings(&room, Some(&["m.room.member".into()]))
-                    .await
-                    .unwrap(),
-            ),
+            5 => drop(db.latest_stream_orderings(&room).await.unwrap()),
+            6 => drop(newest(0, "m.room.member").await.unwrap()),
+            7 => drop(newest(1490, "m.none").await.unwrap()),
             _ => drop(
                 crate::RoomStore::admin_rooms(&db, "here.test", &by_name)
                     .await

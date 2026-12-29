@@ -561,6 +561,12 @@ async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &
     Ok(())
 }
 
+fn by_room(rows: Vec<(String, i64)>) -> std::collections::HashMap<OwnedRoomId, StreamOrdering> {
+    (rows.into_iter())
+        .filter_map(|(room, at)| Some((OwnedRoomId::try_from(room).ok()?, at)))
+        .collect()
+}
+
 /// The index rows of an event carry its position: let them follow it to a new one.
 async fn move_index_rows(
     conn: &mut PgConnection,
@@ -1192,50 +1198,50 @@ impl EventStore for PostgresStore {
     async fn latest_stream_orderings(
         &self,
         room_ids: &[OwnedRoomId],
-        event_types: Option<&[String]>,
     ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>> {
         if room_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
         // One backward probe of events(room_id, stream_ordering) per room, not a MAX over every
         // event of the rooms (tracker #92: the most frequent slow statement on cluephone.org).
-        let ids: Vec<String> = room_ids.iter().map(ToString::to_string).collect();
-        let rows = match event_types {
-            Some(types) => {
-                sqlx::query(
-                    "SELECT r.room_id, e.stream_ordering FROM unnest($1::text[]) AS r(room_id)
-                     CROSS JOIN LATERAL (
-                        SELECT stream_ordering FROM events
-                         WHERE room_id = r.room_id AND event_type = ANY($2)
-                           AND NOT outlier AND NOT rejected AND NOT soft_failed
-                         ORDER BY stream_ordering DESC LIMIT 1) e",
-                )
-                .bind(&ids)
-                .bind(types)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    "SELECT r.room_id, e.stream_ordering FROM unnest($1::text[]) AS r(room_id)
-                     CROSS JOIN LATERAL (
-                        SELECT stream_ordering FROM events
-                         WHERE room_id = r.room_id AND NOT outlier AND NOT rejected AND NOT soft_failed
-                         ORDER BY stream_ordering DESC LIMIT 1) e",
-                )
-                .bind(&ids)
-                .fetch_all(&self.pool)
-                .await?
-            }
-        };
-        let mut out = std::collections::HashMap::with_capacity(rows.len());
-        for r in rows {
-            let id: String = r.get(0);
-            if let Ok(id) = OwnedRoomId::try_from(id) {
-                out.insert(id, r.get::<i64, _>(1));
-            }
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT r.room_id, e.stream_ordering FROM unnest($1::text[]) AS r(room_id)
+             CROSS JOIN LATERAL (
+                SELECT stream_ordering FROM events
+                 WHERE room_id = r.room_id AND NOT outlier AND NOT rejected AND NOT soft_failed
+                 ORDER BY stream_ordering DESC LIMIT 1) e",
+        )
+        .bind(strings(room_ids))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(by_room(rows))
+    }
+
+    async fn newest_of_types(
+        &self,
+        rooms: &[(OwnedRoomId, StreamOrdering)],
+        event_types: &[&str],
+    ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>> {
+        if rooms.is_empty() {
+            return Ok(std::collections::HashMap::new());
         }
-        Ok(out)
+        let (ids, after): (Vec<&str>, Vec<i64>) =
+            rooms.iter().map(|(room, at)| (room.as_str(), *at)).unzip();
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT r.room_id, e.stream_ordering
+               FROM unnest($1::text[], $2::bigint[]) AS r(room_id, after)
+             CROSS JOIN LATERAL (
+                SELECT stream_ordering FROM events
+                 WHERE room_id = r.room_id AND stream_ordering > r.after AND event_type = ANY($3)
+                   AND NOT outlier AND NOT rejected AND NOT soft_failed
+                 ORDER BY stream_ordering DESC LIMIT 1) e",
+        )
+        .bind(ids)
+        .bind(after)
+        .bind(event_types)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(by_room(rows))
     }
 
     async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>> {

@@ -40,6 +40,16 @@ fn decoded(rows: Vec<EventRow>) -> Result<Vec<StoredEvent>> {
     rows.into_iter().map(StoredEvent::try_from).collect()
 }
 
+fn by_room(rows: Vec<(String, Option<i64>)>) -> Result<HashMap<OwnedRoomId, i64>> {
+    rows.into_iter()
+        .filter_map(|(room, at)| Some((room, at?)))
+        .map(|(room, at)| {
+            let room = OwnedRoomId::try_from(room).map_err(|e| Error::Corrupt(e.to_string()))?;
+            Ok((room, at))
+        })
+        .collect()
+}
+
 fn event_id(raw: String) -> Result<OwnedEventId> {
     OwnedEventId::try_from(raw).map_err(|e| Error::Corrupt(e.to_string()))
 }
@@ -428,30 +438,39 @@ impl SqliteStore {
     pub async fn latest_stream_orderings(
         &self,
         rooms: &[OwnedRoomId],
-        types: Option<&[String]>,
     ) -> Result<HashMap<OwnedRoomId, i64>> {
         // One indexed descending scan per room. Filtering after aggregating
         // the entire events table makes this sync lookup expensive in large rooms.
-        let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+        let rows = sqlx::query_as(
             "SELECT room.value, (SELECT stream_ordering FROM events e WHERE e.room_id = room.value
                 AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
-                AND (?2 IS NULL OR e.event_type IN (SELECT value FROM json_each(?2)))
+                ORDER BY e.stream_ordering DESC LIMIT 1)
+             FROM json_each(?) room",
+        )
+        .bind(Json(rooms))
+        .fetch_all(&self.readers)
+        .await?;
+        by_room(rows)
+    }
+
+    pub async fn newest_of_types(
+        &self,
+        rooms: &[(OwnedRoomId, i64)],
+        types: &[&str],
+    ) -> Result<HashMap<OwnedRoomId, i64>> {
+        let rows = sqlx::query_as(
+            "SELECT room.value->>0, (SELECT stream_ordering FROM events e
+                WHERE e.room_id = room.value->>0 AND e.stream_ordering > room.value->>1
+                  AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
+                  AND e.event_type IN (SELECT value FROM json_each(?2))
                 ORDER BY e.stream_ordering DESC LIMIT 1)
              FROM json_each(?1) room",
         )
         .bind(Json(rooms))
-        .bind(types.map(Json))
+        .bind(Json(types))
         .fetch_all(&self.readers)
         .await?;
-        rows.into_iter()
-            .filter_map(|(room, ordering)| ordering.map(|n| (room, n)))
-            .map(|(room, n)| {
-                Ok((
-                    OwnedRoomId::try_from(room).map_err(|e| Error::Corrupt(e.to_string()))?,
-                    n,
-                ))
-            })
-            .collect()
+        by_room(rows)
     }
 
     pub async fn forward_extremities(&self, room: &RoomId) -> Result<Vec<OwnedEventId>> {

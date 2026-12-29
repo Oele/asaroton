@@ -429,6 +429,7 @@ impl Services {
             let removed = self.store.remove_room_part(room_id, part, PURGE_PART).await;
             // Its events could still be read until now.
             self.federation().forget_room(room_id);
+            self.bumps.forget();
             at = removed?;
             // Others get as much of the database as this does.
             tokio::time::sleep(started.elapsed().min(Duration::from_secs(1))).await;

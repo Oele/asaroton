@@ -821,11 +821,17 @@ pub trait EventStore: Send + Sync {
         limit: usize,
         server: &ServerName,
     ) -> Result<Vec<StoredEvent>>;
-    /// Newest live stream ordering per room, optionally counting only the given event types.
+    /// Newest live stream ordering per room.
     async fn latest_stream_orderings(
         &self,
         room_ids: &[OwnedRoomId],
-        event_types: Option<&[String]>,
+    ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>>;
+    /// The same of the events of these types alone, and in each room only of those after the
+    /// position that goes with it: it reads the room's events back to there until it finds one.
+    async fn newest_of_types(
+        &self,
+        rooms: &[(OwnedRoomId, StreamOrdering)],
+        event_types: &[&str],
     ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>>;
     /// The last stream position delivered to an appservice; `None` for one that is new here.
     async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>>;

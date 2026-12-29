@@ -382,24 +382,19 @@ impl Fixture {
             [other.to_owned()]
         );
         assert_eq!(
-            store.latest_stream_orderings(&rooms, None).await.unwrap(),
+            store.latest_stream_orderings(&rooms).await.unwrap(),
             HashMap::from([(room.to_owned(), 6), (other.to_owned(), 8)])
         );
-        assert_eq!(
-            store
-                .latest_stream_orderings(&rooms, Some(&[]))
-                .await
-                .unwrap(),
-            HashMap::new()
-        );
-        let types = [self.upper.event_type().to_string()];
-        assert_eq!(
-            store
-                .latest_stream_orderings(&rooms, Some(&types))
-                .await
-                .unwrap(),
-            HashMap::from([(other.to_owned(), 7)])
-        );
+        let kind = self.upper.event_type().to_string();
+        let newest = async |after, types: &[&str]| {
+            let rooms = [(room.to_owned(), 0), (other.to_owned(), after)];
+            store.newest_of_types(&rooms, types).await.unwrap()
+        };
+        let seventh = HashMap::from([(other.to_owned(), 7)]);
+        assert_eq!(newest(0, &[&kind]).await, seventh);
+        assert_eq!(newest(6, &[&kind, "m.other"]).await, seventh);
+        assert_eq!(newest(7, &[&kind]).await, HashMap::new());
+        assert_eq!(newest(0, &[]).await, HashMap::new());
     }
 }
 

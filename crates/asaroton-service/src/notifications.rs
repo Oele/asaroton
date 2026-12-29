@@ -354,7 +354,7 @@ impl Services {
             }
         }
         let ids: Vec<OwnedRoomId> = joined.iter().map(|(r, _)| r.clone()).collect();
-        let newest = self.store.latest_stream_orderings(&ids, None).await?;
+        let newest = self.store.latest_stream_orderings(&ids).await?;
         let mut marks: HashMap<OwnedRoomId, ReadMarks> = HashMap::new();
         for (room, thread, pos) in self.store.user_read_positions(user).await? {
             marks.entry(room).or_default().add(thread.as_deref(), pos);

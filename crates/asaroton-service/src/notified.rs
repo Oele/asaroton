@@ -64,7 +64,7 @@ impl Services {
         // the order of the whole server and no further back than needed.
         let mut heads: BinaryHeap<(StreamOrdering, OwnedRoomId)> = self
             .store
-            .latest_stream_orderings(&joined, None)
+            .latest_stream_orderings(&joined)
             .await?
             .into_iter()
             .map(|(room, newest)| (newest.min(below - 1), room))

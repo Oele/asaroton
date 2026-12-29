@@ -642,6 +642,7 @@ impl Services {
         }
         self.forget_room_context(room_id);
         self.federation().forget_room(room_id);
+        self.bumps.forget();
     }
 
     pub(crate) async fn send_state_locked(
