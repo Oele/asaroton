@@ -238,8 +238,9 @@ def beside(hs, peers, sfu):
     got = [connect(hs, ann.first, header=header)[0] for header in (False, True)] + [validate(hs, ann.first), validate(hs, ann.first, header=True)]
     check(got == [101, 101, 200, 200], f"the server passes on who may be in the call ({got})")
     assert wait_for(lambda: len(sfu.signalled) == 4, 5)
-    check([path for path, _, _ in sfu.signalled] == ["/rtc"] * 2 + ["/rtc/validate"] * 2 and all("sdk=python" in query for _, query, _ in sfu.signalled),
-          "with what the client says of itself")
+    # A connection to the SFU is made after the client has its answer, so these can come in any order.
+    check(sorted(path for path, _, _ in sfu.signalled) == ["/rtc"] * 2 + ["/rtc/validate"] * 2 and all("sdk=python" in query for _, query, _ in sfu.signalled),
+          f"with what the client says of itself ({[(path, query) for path, query, _ in sfu.signalled]})")
     check(all(auth == f"Bearer {ann.first}" and "token" not in query for _, query, auth in sfu.signalled), "and the token in the header alone")
 
     # An SFU that is away: what goes wrong is logged.
