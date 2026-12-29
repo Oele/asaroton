@@ -200,6 +200,7 @@ mod tests {
             now: 0,
             active_users: vec!["@one:test".into(), "@two:test".into()],
             rooms: Vec::new(),
+            unknown_rooms: Vec::new(),
             rules: HashMap::new(),
         };
         for _ in 0..2 {

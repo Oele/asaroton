@@ -76,6 +76,7 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
         now: 0,
         active_users: (1..=5002).map(|i| format!("@u{i}:test")).collect(),
         rooms: vec!["!a:test".into(), "!b:test".into(), "!c:test".into()],
+        unknown_rooms: Vec::new(),
         rules: HashMap::new(),
     };
 

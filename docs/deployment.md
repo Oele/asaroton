@@ -260,7 +260,9 @@ client traffic, federation and outbound push traffic isolated during the rehears
 
 The importer selects rooms with a membership record for an active local user and skips
 rooms still listed in Synapse's `partial_state_rooms`. Let Synapse finish joining any
-such rooms you need before taking the final copy. Rooms that everybody on this server has left
+such rooms you need before taking the final copy. It also leaves out rooms of a version that
+Asaroton does not know, such as the experimental ones whose name begins with `org.matrix.`, and
+names each of them. Rooms that everybody on this server has left
 come along too, so that they can be read back, and so do open invitations and knocks in rooms on
 other servers. Deactivated accounts retain their
 IDs. For active users the importer copies the display name, avatar and any custom
@@ -299,8 +301,8 @@ password and link the accounts again.
 
 The import counts these at the end, if there are any:
 
-- rooms that Synapse had not finished joining, and rooms that no active account is or was in, with
-  their addresses;
+- rooms that Synapse had not finished joining, rooms of a version that Asaroton does not know, and
+  rooms that no active account is or was in, with their addresses;
 - phone numbers, since nothing here uses one;
 - notifications by email: Asaroton sends its notifications to push gateways only;
 - links to sign-in providers that `asaroton.toml` does not name;

@@ -48,6 +48,7 @@ async fn import_state_groups_at_and_beyond_batch_size(pool: PgPool) -> anyhow::R
         now: 0,
         active_users: Vec::new(),
         rooms: vec!["!selected:test".into(), "!other:test".into()],
+        unknown_rooms: Vec::new(),
         rules: HashMap::new(),
     };
 

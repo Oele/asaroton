@@ -25,7 +25,7 @@ use std::{
 };
 
 use anyhow::Context;
-use asaroton_core::Pdu;
+use asaroton_core::{Pdu, room_version::is_supported};
 use asaroton_service::{
     appservice::Registration,
     directory::APPSERVICE_DIRECTORIES,
@@ -87,6 +87,8 @@ struct Importer {
     now: i64,
     active_users: Vec<String>,
     rooms: Vec<String>,
+    /// Rooms of a version that this server does not know: they stay behind.
+    unknown_rooms: Vec<String>,
     rules: HashMap<String, ruma::room_version_rules::RoomVersionRules>,
 }
 
@@ -154,6 +156,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
         now: asaroton_store::now_ts(),
         active_users: Vec::new(),
         rooms: Vec::new(),
+        unknown_rooms: Vec::new(),
         rules: HashMap::new(),
     };
     if args.only_server_keys {
@@ -288,15 +291,26 @@ impl Importer {
             .fetch_all(&self.src)
             .await?;
         self.active_users = rows.iter().map(|r| r.get::<String, _>(0)).collect();
-        let rows = sqlx::query(
-            "SELECT DISTINCT room_id FROM local_current_membership
-              WHERE user_id = ANY($1) AND room_id NOT IN (SELECT room_id FROM partial_state_rooms)
-              ORDER BY room_id",
+        let rooms: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT m.room_id, r.room_version
+               FROM (SELECT DISTINCT room_id FROM local_current_membership WHERE user_id = ANY($1)) m
+               LEFT JOIN rooms r ON r.room_id = m.room_id
+              WHERE m.room_id NOT IN (SELECT room_id FROM partial_state_rooms)
+              ORDER BY m.room_id",
         )
         .bind(&self.active_users)
         .fetch_all(&self.src)
         .await?;
-        self.rooms = rows.iter().map(|r| r.get::<String, _>(0)).collect();
+        for (room, version) in rooms {
+            let known = |v: &str| RoomVersionId::try_from(v).is_ok_and(|v| is_supported(&v));
+            if version.as_deref().is_none_or(known) {
+                self.rooms.push(room);
+            } else {
+                let version = version.unwrap_or_default();
+                println!("left out: {room}, of the version {version:?} that is not known here");
+                self.unknown_rooms.push(room);
+            }
+        }
         println!(
             "selected {} active users and {} rooms",
             self.active_users.len(),

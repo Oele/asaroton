@@ -24,6 +24,7 @@ And what is easily forgotten:
   * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
   * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
     of it comes along (tracker #644);
+  * a room of a version that this server does not know is left out, and named (tracker #756);
   * the import says how much it left behind.
 
 At last an import into MySQL with an event that cannot be read: a number with a fraction in the
@@ -125,6 +126,7 @@ issuer = "{ISSUER}"
 client_id = "matrix"
 """
 LATER = "$" + "L" * 43
+STRANGE = "org.matrix.msc3757.11"
 DEHYDRATED = "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device"
 
 
@@ -396,6 +398,12 @@ def old_room(server, left):
     left["old room"] = room, event
 
 
+def strange_room(server, left):
+    """Of an experimental version, with an address."""
+    left["strange room"] = request(server, "POST", "/createRoom", left["b"], {
+        "room_version": STRANGE, "preset": "public_chat", "room_alias_name": "strange"})["room_id"]
+
+
 def nuls(server, left):
     """Synapse takes a NUL in all of these."""
     zero, token = left["zero"] = server.register("zero")
@@ -509,6 +517,9 @@ def verify_outside(hs, left, resident, say):
     say(read("alone") == ["before in alone"], f"a room that everybody here left can be read back ({read('alone')})")
     status, state = hs.req("GET", f"/_matrix/client/v3/rooms/{q(rooms['alone'])}/state/m.room.name", None, a)
     say(status == 200 and state == {"name": "alone"}, f"with its state ({status} {state})")
+    status, _ = hs.req("GET", f"/_matrix/client/v3/rooms/{q(left['strange room'])}/messages?dir=b", None, left["b"])
+    joined = request(hs, "GET", "/sync?timeout=0", left["b"])["rooms"]["join"]
+    say(status == 403 and left["strange room"] not in joined, f"no room of a version that is not known here ({status})")
     say(read("behind") == ["before in behind"], f"one that others are in still, up to the leave ({read('behind')})")
     say(read("forgotten") == 403, f"one that was forgotten not ({read('forgotten')})")
     where = {name: [kind for kind in ("join", "leave") if room in seen.get(kind, {})] for name, room in rooms.items()}
@@ -650,8 +661,10 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
     waiting = done.stdout.partition("accounts that wait for approval, and are locked for that: ")[2].splitlines()
     check(waiting[:1] and waiting[0].startswith("1. ") and waiting[1] == f"  {left['wendy'][0]}",
           f"{kind}: the import names the account that waits for approval ({waiting[:2]})")
+    check(f'left out: {left["strange room"]}, of the version "{STRANGE}"' in done.stdout,
+          f"{kind}: the import names the room of a version that is not known here")
     behind = done.stdout.partition("left behind in Synapse:\n")[2]
-    says = {what: what in behind for what in ("  1 phone numbers", "  1 notifications by email", "  1 copies of files of other servers",
+    says = {what: what in behind for what in ("  1 rooms of a version", "  1 addresses of rooms", "  1 phone numbers", "  1 notifications by email", "  1 copies of files of other servers",
                                              "  1 links to accounts of the sign-in provider \"saml\"")}
     check(all(says.values()), f"{kind}: the import says what it left behind ({says})")
     script = Path(__file__).with_name("compare-synapse.py")
@@ -732,6 +745,7 @@ def main():
         with within_reach(there, data), synapse(data, there) as source:
             left = live(source)
             old_room(source, left)
+            strange_room(source, left)
             nuls(source, left)
             outside(source, there, left)
             bans(source, left)

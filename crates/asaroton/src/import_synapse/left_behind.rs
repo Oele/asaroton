@@ -6,7 +6,8 @@ use lithostroton::OidcProvider;
 use super::{Importer, accounts::synapse_names};
 
 /// The table that it is in, how it is told, and how it is counted. `active` has the accounts
-/// that came along with all that is theirs, `taken` the rooms.
+/// that came along with all that is theirs, `taken` the rooms, `unknown` those of a version that is
+/// not known here.
 const COUNTS: &[(&str, &str, &str)] = &[
     (
         "partial_state_rooms",
@@ -18,7 +19,13 @@ const COUNTS: &[(&str, &str, &str)] = &[
         "rooms",
         "rooms that no active account is or was in",
         "SELECT count(*) FROM rooms r WHERE NOT EXISTS (SELECT 1 FROM taken WHERE taken.room_id = r.room_id)
+            AND NOT EXISTS (SELECT 1 FROM unknown WHERE unknown.room_id = r.room_id)
             AND NOT EXISTS (SELECT 1 FROM partial_state_rooms p WHERE p.room_id = r.room_id)",
+    ),
+    (
+        "rooms",
+        "rooms of a version that this server does not know, named above",
+        "SELECT count(*) FROM unknown",
     ),
     (
         "room_aliases",
@@ -106,11 +113,13 @@ impl Importer {
             }
             let count = format!(
                 "WITH active AS (SELECT UNNEST($1::text[]) AS user_id),
-                      taken AS (SELECT UNNEST($2::text[]) AS room_id) {count}"
+                      taken AS (SELECT UNNEST($2::text[]) AS room_id),
+                      unknown AS (SELECT UNNEST($3::text[]) AS room_id) {count}"
             );
             let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
                 .bind(&self.active_users)
                 .bind(&self.rooms)
+                .bind(&self.unknown_rooms)
                 .fetch_one(&self.src)
                 .await?;
             if n > 0 {

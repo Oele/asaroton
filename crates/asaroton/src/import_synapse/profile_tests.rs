@@ -67,6 +67,7 @@ async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Res
         now: 0,
         active_users: Vec::new(),
         rooms: Vec::new(),
+        unknown_rooms: Vec::new(),
         rules: HashMap::new(),
     };
 

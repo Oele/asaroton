@@ -36,6 +36,7 @@ async fn reservations_and_empty_uploads_survive_import_and_rerun(
         now: 1000,
         active_users: vec!["@alice:example.org".into()],
         rooms: Vec::new(),
+        unknown_rooms: Vec::new(),
         rules: HashMap::new(),
     };
     importer.media(None).await?;

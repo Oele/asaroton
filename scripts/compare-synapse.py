@@ -42,10 +42,12 @@ def selection_array(dsn, query):
 
 syn, tes = sys.argv[1], sys.argv[2]
 users_arr = selection_array(syn, "SELECT name FROM users WHERE deactivated = 0 ORDER BY 1")
+# The import leaves out the rooms of a version that Asaroton does not know, and names them.
 arr = selection_array(syn, """
     SELECT DISTINCT room_id FROM local_current_membership
     WHERE user_id IN (SELECT name FROM users WHERE deactivated = 0)
       AND room_id NOT IN (SELECT room_id FROM partial_state_rooms)
+      AND room_id NOT IN (SELECT room_id FROM rooms WHERE room_version <> ALL (ARRAY(SELECT generate_series(1, 12)::text)))
     ORDER BY 1
 """)
 local = "(SELECT substr(user_id, strpos(user_id, ':') + 1) FROM users LIMIT 1)"
