@@ -83,17 +83,20 @@ impl MySqlStore {
     }
 
     /// Clear the rejection in place, including outliers reconsidered for authorization.
-    pub async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
+    /// Returns how many there were, and whether one of them is no outlier.
+    pub async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<(u64, bool)> {
         if event_ids.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
         let mut tx = self.pool.begin().await?;
         streams::lock(&mut tx, SyncStream::Events).await?;
-        let keys: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT e.id FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
+        let found: Vec<(i64, bool)> = sqlx::query_as(
+            "SELECT DISTINCT e.id, e.outlier FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
                JOIN events e ON e.event_hash=UNHEX(SHA2(CAST(ids.id AS BINARY),256)) AND e.event_id=CAST(ids.id AS BINARY)
              WHERE e.rejected"
         ).bind(sqlx::types::Json(event_ids)).fetch_all(&mut *tx).await?;
+        let placed = found.iter().any(|(_, outlier)| !outlier);
+        let keys: Vec<i64> = found.into_iter().map(|(key, _)| key).collect();
         let result = sqlx::query(
             "UPDATE events e JOIN JSON_TABLE(?, '$[*]' COLUMNS (pk BIGINT PATH '$')) changed ON e.id=changed.pk
              SET e.rejected=FALSE"
@@ -104,7 +107,7 @@ impl MySqlStore {
             super::super::search_index::refresh(&mut tx, key, retain).await?;
         }
         tx.commit().await?;
-        Ok(result.rows_affected())
+        Ok((result.rows_affected(), placed))
     }
 
     /// Attach known room state to an event at its existing ordering.

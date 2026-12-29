@@ -55,7 +55,7 @@ async fn upgrade_indexes_existing_relations_and_tracks_verdicts_and_purges() {
         db.clear_rejected(&[event_id!("$two").to_owned()])
             .await
             .unwrap(),
-        1
+        (1, true)
     );
     let rows = db.relation_summary(root).await.unwrap();
     assert_eq!(

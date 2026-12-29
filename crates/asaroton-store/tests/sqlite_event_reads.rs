@@ -187,11 +187,11 @@ async fn clearing_rejections_preserves_positions_and_survives_reopen() {
     );
 
     let batch = ids(&[&live, &auth, &live]);
-    assert_eq!(lab.store.clear_rejected(&batch).await.unwrap(), 2);
+    assert_eq!(lab.store.clear_rejected(&batch).await.unwrap(), (2, true));
     lab.store.close().await;
     let store = SqliteStore::connect(&lab.url).await.unwrap();
-    assert_eq!(store.clear_rejected(&batch).await.unwrap(), 0);
-    assert_eq!(store.clear_rejected(&[]).await.unwrap(), 0);
+    assert_eq!(store.clear_rejected(&batch).await.unwrap(), (0, false));
+    assert_eq!(store.clear_rejected(&[]).await.unwrap(), (0, false));
     assert_eq!(positions(rejected(&store, room, 0).await), [-1]);
     assert_eq!(positions(rejected(&store, second_room(), 0).await), [3]);
     let restored = store.get_event(auth.event_id()).await.unwrap().unwrap();

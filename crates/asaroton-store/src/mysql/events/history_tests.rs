@@ -175,9 +175,12 @@ async fn in_place(store: &MySqlStore, root: &Pdu, group: i64) {
             .clear_rejected(&[id.to_owned(), id.to_owned()])
             .await
             .unwrap(),
-        1
+        (1, false)
     );
-    assert_eq!(store.clear_rejected(&[id.to_owned()]).await.unwrap(), 0);
+    assert_eq!(
+        store.clear_rejected(&[id.to_owned()]).await.unwrap(),
+        (0, false)
+    );
     let known = store.get_event(id).await.unwrap().unwrap();
     assert_eq!(known.stream_ordering, 7);
     assert!(!known.pdu.rejected());

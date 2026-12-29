@@ -250,7 +250,7 @@ pub(crate) async fn check_piles(db: &dyn Store, filed: impl AsyncFn(String) -> i
             assert!(room.redact(&again, LATER).await.held_back);
             assert_eq!(filed(id(&message)).await, 1);
             let ids = [accepted.pdu.event_id().to_owned()];
-            assert_eq!(db.clear_rejected(&ids).await.unwrap(), 1);
+            assert_eq!(db.clear_rejected(&ids).await.unwrap(), (1, true));
             assert_eq!(filed(id(&message)).await, 0);
         }
         assert_eq!(room.redacted_by(&message).await, Some(id(&valid)));
@@ -547,7 +547,7 @@ async fn edited_files(db: &dyn Store, room: &Room<'_>) -> MediaInfo {
     room.put(&event).await;
     assert_eq!(hold(&refused).await, None);
     let accepted = [event.pdu.event_id().to_owned()];
-    assert_eq!(db.clear_rejected(&accepted).await.unwrap(), 1);
+    assert_eq!(db.clear_rejected(&accepted).await.unwrap(), (1, true));
     assert_eq!(hold(&refused).await, Some(MediaHold::InUse));
     let unseen = upload(db, "unseen", 999).await;
     let mut event = room.build(ANN, &picture("unseen"), None);
@@ -1209,7 +1209,7 @@ async fn rejected(db: &dyn Store) {
                 assert!(stored.released[0].1 > stored.stream_ordering);
             } else {
                 let ids = [accepted.pdu.event_id().to_owned()];
-                assert_eq!(db.clear_rejected(&ids).await.unwrap(), 1);
+                assert_eq!(db.clear_rejected(&ids).await.unwrap(), (1, true));
             }
             assert!(room.shown(&redaction).await);
             assert_eq!(room.redacted_by(&accepted).await, Some(id(&redaction)));

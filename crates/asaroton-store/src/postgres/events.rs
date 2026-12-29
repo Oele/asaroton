@@ -1349,20 +1349,21 @@ impl EventStore for PostgresStore {
         sized(rows)
     }
 
-    async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
+    async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<(u64, bool)> {
         if event_ids.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
         let keep = self
             .search_plaintext
             .load(std::sync::atomic::Ordering::Relaxed);
         let mut tx = self.begin().await?;
         let rows = sqlx::query(
-            "UPDATE events SET rejected = FALSE WHERE event_id = ANY($1) AND rejected RETURNING event_id",
+            "UPDATE events SET rejected = FALSE WHERE event_id = ANY($1) AND rejected RETURNING event_id, outlier",
         )
         .bind(strings(event_ids))
         .fetch_all(&mut *tx)
         .await?;
+        let placed = rows.iter().any(|row| !row.get::<bool, _>("outlier"));
         let restored = ids_from_rows(rows);
         // Redactions that came while the events were rejected.
         let waited_for =
@@ -1386,7 +1387,7 @@ impl EventStore for PostgresStore {
             index_event(&mut tx, &ev.pdu, ev.stream_ordering, keep).await?;
         }
         tx.commit().await?;
-        Ok(restored.len() as u64)
+        Ok((restored.len() as u64, placed))
     }
 
     async fn rejected_timeline_ids(

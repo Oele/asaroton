@@ -149,7 +149,7 @@ async fn federated_join_preserves_the_invited_state_and_only_the_join_enters_the
     assert_eq!(written[2].event_id, invitation.event_id);
     assert_eq!(written[2].stream_ordering, invitation.stream_ordering);
     let ids: Vec<_> = written.into_iter().map(|event| event.event_id).collect();
-    assert_eq!(db.clear_rejected(&ids).await.unwrap(), 0);
+    assert_eq!(db.clear_rejected(&ids).await.unwrap(), (0, false));
     let stored = db.get_events(&ids).await.unwrap();
     assert_eq!(stored.len(), received.len());
     assert!(

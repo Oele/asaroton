@@ -869,8 +869,9 @@ pub trait EventStore: Send + Sync {
     async fn event_sizes(&self, event_ids: &[OwnedEventId]) -> Result<Vec<(OwnedEventId, i64)>>;
     /// Take back the rejection of events that turn out to pass their checks after all: they
     /// had been rejected because something they depend on could not be obtained or verified
-    /// at the time. Redactions that waited for them are applied. Returns how many rows changed.
-    async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64>;
+    /// at the time. Redactions that waited for them are applied. Returns how many rows changed,
+    /// and whether one of them has a place in its room (is no outlier).
+    async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<(u64, bool)>;
     /// The rejected events in a room's timeline (outliers are not part of it) beyond the position
     /// `after` that were received at or after `received_since`: the oldest `limit`, in order.
     async fn rejected_timeline_ids(

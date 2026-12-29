@@ -169,7 +169,7 @@ impl EventStore for SqliteStore {
         Self::event_sizes(self, event_ids).await
     }
 
-    async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
+    async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<(u64, bool)> {
         Self::clear_rejected(self, event_ids).await
     }
 

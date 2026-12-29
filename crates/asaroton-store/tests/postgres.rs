@@ -3815,7 +3815,7 @@ async fn a_rejection_is_taken_back_when_the_event_passes_later(pool: PgPool) {
             .clear_rejected(&[third.event_id().to_owned(), reply.event_id().to_owned()])
             .await
             .unwrap(),
-        1
+        (1, true)
     );
     assert_eq!(
         count("event_relations", third.event_id().to_owned()).await,

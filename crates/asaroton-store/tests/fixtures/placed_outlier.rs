@@ -112,6 +112,17 @@ pub(crate) async fn check(db: &dyn Store) {
     assert!(!failed.written);
     assert_eq!(failed.state_group, None);
 
+    // Events that are accepted where they are: whether they have a place yet is told.
+    for (state, placed) in [(in_room(), true), (EventState::Outlier, false)] {
+        let content = json!({ "msgtype": "m.text", "body": format!("placed: {placed}") });
+        let refused = write(TimelineEventType::RoomMessage, content, state, true).await;
+        let refused = [refused.event_id];
+        let accepted = db.clear_rejected(&refused).await.unwrap();
+        assert_eq!(accepted, (1, placed));
+        let accepted = db.clear_rejected(&refused).await.unwrap();
+        assert_eq!(accepted, (0, false));
+    }
+
     let newest_first = [placed.event_id, message.event_id];
     let ids = |events: Vec<StoredEvent>| -> Vec<_> {
         (events.iter().map(|ev| ev.event_id().to_owned())).collect()

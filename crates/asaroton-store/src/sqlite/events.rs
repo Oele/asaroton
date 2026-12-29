@@ -157,24 +157,27 @@ impl SqliteStore {
     }
 
     /// Reconsidering auth alone clears the rejection at the existing position, including outliers.
-    pub async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
+    /// Returns how many there were, and whether one of them is no outlier.
+    pub async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<(u64, bool)> {
         if event_ids.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        let updated: Vec<i64> = sqlx::query_scalar(
+        let updated: Vec<(i64, bool)> = sqlx::query_as(
             "UPDATE events SET rejected = 0
-             WHERE event_id IN (SELECT value FROM json_each(?)) AND rejected RETURNING stream_ordering",
+             WHERE event_id IN (SELECT value FROM json_each(?)) AND rejected RETURNING stream_ordering, outlier",
         )
         .bind(sqlx::types::Json(event_ids))
         .fetch_all(&mut *tx)
         .await?;
         redactions::settle_accepted(&mut tx, event_ids).await?;
+        let placed = updated.iter().any(|(_, outlier)| !outlier);
+        let updated: Vec<i64> = updated.into_iter().map(|(at, _)| at).collect();
         if self.search_plaintext.load(Ordering::Relaxed) && !updated.is_empty() {
             retain_plaintext(&mut tx, &updated).await?;
         }
         tx.commit().await?;
-        Ok(updated.len() as u64)
+        Ok((updated.len() as u64, placed))
     }
 
     /// Highest committed live event position. It survives room deletion and restart.

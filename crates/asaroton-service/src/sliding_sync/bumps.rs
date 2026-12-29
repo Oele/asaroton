@@ -91,8 +91,9 @@ impl Bumps {
 
 impl Services {
     /// To be called after events are accepted that were stored as rejected and stay where they
-    /// are: they count from now on. Everything else that is taken after all (an outlier, what was
-    /// held back or soft-failed) gets a new position, or one below zero.
+    /// are in their room: they count from now on. Everything else that is taken after all (an
+    /// outlier, what was held back or soft-failed) gets a new position, or one below zero, when
+    /// it gets its place.
     pub fn read_bumps_again(&self) {
         self.bumps.forget();
     }

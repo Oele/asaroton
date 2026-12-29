@@ -303,7 +303,7 @@ async fn check_visibility(db: &MySqlStore, events: &dyn EventStore) {
             .clear_rejected(&[reaccepted.event_id().to_owned()])
             .await
             .unwrap(),
-        1
+        (1, true)
     );
     let moving = message(24, room, bob(), "movedmarker");
     let outlier = events

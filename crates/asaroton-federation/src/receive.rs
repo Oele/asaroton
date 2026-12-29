@@ -2172,8 +2172,8 @@ impl Federation {
         for id in ids {
             self.event_cache.forget(id);
         }
-        let cleared = cleared?;
-        if cleared > 0 {
+        let (cleared, placed) = cleared?;
+        if placed {
             self.services.read_bumps_again();
         }
         Ok(cleared)
