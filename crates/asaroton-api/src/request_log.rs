@@ -294,7 +294,7 @@ fn body_length(response: &Response) -> Option<u64> {
 }
 
 /// At most [`MAX_TEXT`] characters of `text`.
-fn shortened(text: &str) -> String {
+pub(crate) fn shortened(text: &str) -> String {
     text.chars().take(MAX_TEXT).collect()
 }
 

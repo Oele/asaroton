@@ -147,9 +147,10 @@ pub fn build_router_with_oauth(state: AppState, path: &str, oauth: Router) -> Ro
 
 /// Logs a request for an endpoint this server does not implement. The watch job counts these
 /// lines to see which features real clients and servers ask for; the query string is left out
-/// because it can carry tokens.
+/// because it can carry tokens, and the path is as long as in the request log at most.
 fn log_unrecognized(method: &axum::http::Method, uri: &axum::http::Uri) {
-    tracing::info!(%method, path = uri.path(), "unrecognized endpoint");
+    let path = crate::request_log::shortened(uri.path());
+    tracing::info!(%method, path = path.as_str(), "unrecognized endpoint");
 }
 
 async fn unrecognized(method: axum::http::Method, uri: axum::http::Uri) -> Response {
@@ -279,6 +280,30 @@ mod tests {
 
     const WRITE: &str = "/_matrix/client/v3/rooms/!r:example.org/send/m.room.message/1";
     const READ: &str = "/_matrix/client/v3/sync";
+
+    #[test]
+    fn the_log_has_a_short_path_of_an_unrecognized_endpoint() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let log = tracing_subscriber::fmt()
+            .json()
+            .with_writer(std::sync::Mutex::new(writer))
+            .finish();
+        let long = format!("/_matrix/client/v3/{}?token=secret", "x".repeat(5_000));
+        tracing::subscriber::with_default(log, || {
+            for uri in ["/_matrix/client/v3/new?token=secret", &long] {
+                super::log_unrecognized(&http::Method::GET, &uri.parse().unwrap());
+            }
+        });
+        let text = std::io::read_to_string(reader).unwrap();
+        let paths: Vec<String> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|line| line["fields"]["path"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(paths.len(), 2, "{text}");
+        assert_eq!(paths[0], "/_matrix/client/v3/new");
+        assert_eq!(paths[1].len(), 120, "{text}");
+    }
 
     /// Sends a request to a handler that takes a tenth of a second and hangs up long before
     /// that. Returns how many times the handler got to its end.
