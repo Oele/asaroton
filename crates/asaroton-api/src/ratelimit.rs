@@ -158,14 +158,11 @@ fn is_near(address: IpAddr) -> bool {
 fn classify(method: &Method, path: &str) -> Option<Class> {
     let rest = path.strip_prefix("/_matrix/client/")?;
     // Skip the version segment (`v3`, `r0`, `unstable`, `v1`), and after `unstable` the
-    // proposal's namespace (`org.matrix.msc4140`): its endpoints count as the stable ones.
-    let (_, rest) = rest.split_once('/')?;
+    // proposal's namespace (`org.matrix.msc4140`, `xyz.amorgan.knock`), which has a dot in it: its
+    // endpoints count as the stable ones.
+    let (version, rest) = rest.split_once('/')?;
     let rest = match rest.split_once('/') {
-        Some((namespace, tail))
-            if namespace.starts_with("org.matrix.msc") || namespace == "uk.tcpip.msc4133" =>
-        {
-            tail
-        }
+        Some((namespace, tail)) if version == "unstable" && namespace.contains('.') => tail,
         _ => rest,
     };
     let method = match *method {
@@ -176,7 +173,7 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         Method::GET
             if rest == "publicRooms"
                 || rest.starts_with("room_summary/")
-                || rest.starts_with("im.nheko.summary/") =>
+                || rest.starts_with("rooms/") && rest.ends_with("/summary") =>
         {
             Some(Class::Directory)
         }
@@ -635,8 +632,13 @@ mod tests {
             ),
             Some(Class::Message)
         );
-        for join in ["join/!a:b", "rooms/!a:b/join", "knock/!a:b"] {
-            let class = classify(&Method::POST, &format!("/_matrix/client/v3/{join}"));
+        for join in [
+            "v3/join/!a:b",
+            "v3/rooms/!a:b/join",
+            "v3/knock/!a:b",
+            "unstable/xyz.amorgan.knock/knock/!a:b",
+        ] {
+            let class = classify(&Method::POST, &format!("/_matrix/client/{join}"));
             assert_eq!(class, Some(Class::Join), "{join}");
         }
         assert_eq!(
@@ -694,6 +696,73 @@ mod tests {
         ] {
             let class = classify(&Method::GET, directory);
             assert_eq!(class, Some(Class::Directory), "{directory}");
+        }
+    }
+
+    #[test]
+    fn an_unstable_path_has_the_class_of_its_stable_one() {
+        // By the stable name, without the namespace.
+        let renamed = [
+            ("rooms/{}/summary", "room_summary/{}"),
+            (
+                "register/org.matrix.msc3231.login.registration_token/validity",
+                "register/m.login.registration_token/validity",
+            ),
+        ];
+        // What the specification does not have, or not yet.
+        let only_unstable = [
+            "add_threepid/email/submit_token",
+            "auth_issuer",
+            "dehydrated_device",
+            "dehydrated_device/{}/events",
+            "delayed_events",
+            "media/{}/{}",
+            "rooms/{}/thread/{}/subscription",
+            "rtc/livekit/sfu/get",
+            "rtc/livekit/sfu_webhook",
+            "thread_subscriptions",
+        ];
+        let without_names = |path: &str| {
+            let segments = path.split('/').map(|segment| {
+                if segment.starts_with('{') {
+                    "{}"
+                } else {
+                    segment
+                }
+            });
+            segments.collect::<Vec<_>>().join("/")
+        };
+        // A router tells its paths in no other way.
+        let router = format!("{:?}", crate::client::routes(axum::Router::new()));
+        let mut stable = HashSet::new();
+        let mut unstable = HashSet::new();
+        for path in router.split('"') {
+            let path = path.strip_prefix("/_matrix/client/");
+            match path.and_then(|path| path.split_once('/')) {
+                Some(("unstable", path)) => unstable.insert(without_names(path)),
+                Some((_, path)) => stable.insert(without_names(path)),
+                None => continue,
+            };
+        }
+        assert!(stable.len() > 100, "{router}");
+        assert!(unstable.len() > 30, "{router}");
+        for path in &unstable {
+            let name = match path.split_once('/') {
+                Some((namespace, name)) if namespace.contains('.') => name,
+                _ => path.as_str(),
+            };
+            let name = (renamed.iter().find(|(old, _)| *old == name)).map_or(name, |pair| pair.1);
+            if !stable.contains(name) {
+                assert!(only_unstable.contains(&name), "which is that of {path}?");
+                continue;
+            }
+            for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+                assert_eq!(
+                    classify(&method, &format!("/_matrix/client/unstable/{path}")),
+                    classify(&method, &format!("/_matrix/client/v3/{name}")),
+                    "{method} {path}"
+                );
+            }
         }
     }
 
