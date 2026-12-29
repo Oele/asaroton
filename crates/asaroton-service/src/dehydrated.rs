@@ -39,6 +39,7 @@ impl Services {
         one_time_keys: &BTreeMap<String, Value>,
         fallback_keys: &BTreeMap<String, Value>,
     ) -> Result<()> {
+        crate::account::check_device_id(Some(device_id))?;
         crate::account::check_device_name(display_name)?;
         let (one_time_keys, fallback_keys) = prepare_key_upload(
             user_id,

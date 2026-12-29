@@ -116,12 +116,17 @@ pub fn check_device_name(name: Option<&str>) -> Result<()> {
 /// The longest ID that a device made here can have, the same as with OAuth.
 const MAX_DEVICE_ID_BYTES: usize = 255;
 
-/// Refuses the ID of a new device that is too long.
+/// Refuses the ID of a new device that is too long or has control characters.
 pub fn check_device_id(device_id: Option<&DeviceId>) -> Result<()> {
     if device_id.is_some_and(|id| id.as_str().len() > MAX_DEVICE_ID_BYTES) {
         return Err(Error::invalid_param(format!(
             "A device ID may take at most {MAX_DEVICE_ID_BYTES} bytes."
         )));
+    }
+    if device_id.is_some_and(|id| id.as_str().contains(char::is_control)) {
+        return Err(Error::invalid_param(
+            "A device ID may not have control characters.",
+        ));
     }
     Ok(())
 }
@@ -1193,7 +1198,25 @@ impl Services {
 
 #[cfg(test)]
 mod tests {
-    use super::uia_request_digest as digest;
+    use super::{check_device_id, uia_request_digest as digest};
+
+    #[test]
+    fn which_device_ids_a_new_device_can_have() {
+        assert!(check_device_id(None).is_ok());
+        let longest = "x".repeat(255);
+        for id in ["PHONE", "a b/+=é", &longest] {
+            assert!(check_device_id(Some(id.into())).is_ok(), "{id}");
+        }
+        for id in [
+            "PHONE\n",
+            "a\tb",
+            "\u{1b}[0m",
+            "\u{85}",
+            &format!("{longest}x"),
+        ] {
+            assert!(check_device_id(Some(id.into())).is_err(), "{id:?}");
+        }
+    }
 
     #[test]
     fn a_request_digest_tells_requests_apart() {
