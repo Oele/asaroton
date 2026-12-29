@@ -2740,15 +2740,9 @@ impl Services {
             // Sent in full again (more state asked for): what the connection has and the
             // room lost goes as stubs here too, or it would stay with the client for good.
             if let Some(g) = stub_given {
-                let there: Vec<CurrentStateEntry> =
-                    current.iter().filter_map(state_entry).collect();
-                // Only what is asked for was read, and only that gets a stub.
-                let asked: Vec<(StateEventType, String)> = g
-                    .keys()
-                    .filter(|(ty, key)| sel.required_state.matches(ty, key, user, lazy_member))
-                    .map(|(ty, key)| (StateEventType::from(ty), key.to_owned()))
-                    .collect();
-                gone = self.gone_keys(room_id, g, Some(&asked), &there).await?;
+                let asked =
+                    |ty: &str, key: &str| (sel.required_state).matches(ty, key, user, lazy_member);
+                gone = self.asked_and_gone(room_id, g, asked, &current).await?;
             }
             self.state_as_of(room_id, upper, current).await?
         } else if let Some(l) = lower {
@@ -2770,8 +2764,17 @@ impl Services {
                 .await?;
             gone = removed;
             if let Some(asked) = &newly_asked {
-                let people = about.iter().map(|u| u.as_str());
+                // It may have been given some of this earlier, and not be told what became of it
+                // while it did not ask.
+                let given_members = given.into_iter().flat_map(|g| g.members());
+                let people = about.iter().map(|u| u.as_str()).chain(given_members);
                 let found = self.state_asked(room_id, asked, user, people).await?;
+                if let Some(g) = stub_given {
+                    let asked = |ty: &str, key: &str| asked.matches(ty, key, user, lazy_member);
+                    gone.extend(self.asked_and_gone(room_id, g, asked, &found).await?);
+                    gone.sort_unstable();
+                    gone.dedup();
+                }
                 let known: HashSet<OwnedEventId> =
                     changed.iter().map(|e| e.event_id().to_owned()).collect();
                 changed.extend(found.into_iter().filter(|e| !known.contains(e.event_id())));
@@ -3165,6 +3168,22 @@ impl Services {
             None => self.store.get_events(&changed).await?,
         };
         Ok((events, gone))
+    }
+
+    /// `gone_keys` among what is `asked` for. `current` has all of that which the room has.
+    async fn asked_and_gone(
+        &self,
+        room_id: &RoomId,
+        given: &StateGiven,
+        asked: impl Fn(&str, &str) -> bool,
+        current: &[StoredEvent],
+    ) -> Result<Vec<(String, String)>> {
+        let current: Vec<CurrentStateEntry> = current.iter().filter_map(state_entry).collect();
+        let asked: Vec<(StateEventType, String)> = (given.keys())
+            .filter(|(ty, key)| asked(ty, key))
+            .map(|(ty, key)| (StateEventType::from(ty), key.to_owned()))
+            .collect();
+        self.gone_keys(room_id, given, Some(&asked), &current).await
     }
 
     /// The state keys a connection has (`given`) that the room's current state (`current`, as

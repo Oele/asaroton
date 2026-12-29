@@ -33,6 +33,8 @@ Alice syncs over `POST /_matrix/client/v4/sync`; Bob and a few others act. What 
      comes as a stub, `{type, state_key}` without `content`, once, also in an answer that
      sends the room in full because the client asks for more state; the unstable endpoint
      says nothing.
+ 11. State that goes, and a member who changes their name, while the client does not ask for
+     that: it is told once it asks again (of state that is gone `/v4/sync` alone).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -379,6 +381,48 @@ def run(hs, peers):
     check(stubs == [{"type": "m.room.topic", "state_key": ""}] and events == ["m.room.name"], f"an answer with more state brings the new state and the stub ({events}, {stubs})")
     r = ok(a, grow, r["pos"])
     check(again not in r.get("rooms", {}), "once")
+    # State that goes, and members that change their name, while the client does not ask for that.
+    later = create(a, {"name": "Later", "topic": "to be lost as well", "preset": "public_chat"})
+    st, u = hs.req("POST", f"/_matrix/client/v3/join/{q(later)}", {}, b)
+    assert st == 200, u
+    hs.message(b, later, "from Bob")
+    path = f"/_matrix/client/v3/rooms/{q(later)}/state/m.room.member/{q(bob)}"
+    both = {
+        "/v4/sync": ({"include": [{"type": "m.room.topic"}], "lazy_members": True}, {"include": [{"type": "m.room.name"}]}),
+        "the unstable endpoint": ([["m.room.topic", ""], ["m.room.member", "$LAZY"]], [["m.room.name", ""]]),
+    }
+
+    def ask(what, state, at=None):
+        body = {"conn_id": "later", "room_subscriptions": {later: {"timeline_limit": 1, "required_state": state}}}
+        if what == "/v4/sync":
+            r = ok(a, body, at)
+        else:
+            st, r = hs.req("POST", f"{UNSTABLE}?timeout=0{f'&pos={q(at)}' if at else ''}", body, a)
+            assert st == 200, r
+        found = r.get("rooms", {}).get(later, {}).get("required_state", [])
+        return r["pos"], sorted((ev["type"], ev["state_key"], (ev.get("content") or {}).get("displayname")) for ev in found)
+
+    at = {}
+    for what, (more, _) in both.items():
+        at[what], found = ask(what, more)
+        check(("m.room.topic", "", None) in found and ("m.room.member", bob, "bob") in found, f"{what}: a room comes with its topic and with who spoke ({found})")
+    turn_state_back(hs, later, "m.room.topic", "", None)
+    st, u = hs.req("PUT", path, {"membership": "join", "displayname": "Robert"}, b)
+    assert st == 200, u
+    hs.message(a, later, "from Alice")
+    for what, (_, less) in both.items():
+        at[what], found = ask(what, less, at[what])
+        check([kind for kind, _, _ in found] == ["m.room.name"], f"{what}: while only its name is asked for that is what comes ({found})")
+    hs.message(a, later, "once more")
+    for what, (more, less) in both.items():
+        # What changed is known from here on: the room's state is not compared as a whole.
+        at[what], _ = ask(what, less, at[what])
+        at[what], found = ask(what, more, at[what])
+        gone = [("m.room.topic", "", None)] if what == "/v4/sync" else []
+        news = [entry for entry in found if entry[1] != alice]
+        check(news == [("m.room.member", bob, "Robert"), *gone], f"{what}: asked for again, what became of the rest is told ({found})")
+        at[what], found = ask(what, more, at[what])
+        check(found == [], f"{what}: once ({found})")
 
     print("-- heroes")
     # A room without a name, with an alias: Bob is in it, Erin was invited, Carol has left.
