@@ -87,8 +87,7 @@ def run(hs, peers):
               "the right name starts, and the upload is there")
         hs.stop()
         changed(f"DELETE {NOTE}")
-    if hs.sqlite_file is None and hs.mysql is None:
-        check(refused(capital, "show-key"), "show-key refuses it too")
+    check(refused(capital, "show-key") and noted() == [], "show-key refuses it too, and notes nothing")
     hs.start()
 
 

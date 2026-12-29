@@ -15,6 +15,15 @@ use crate::{Error, Result, Store};
 /// do, whatever was noted: a mistake in the name at the very first start can be corrected. And in
 /// a database of before the note, one account of this server is enough.
 pub async fn claim_database(store: &dyn Store, name: &ServerName) -> Result<()> {
+    check_owner(store, name).await?;
+    if store.noted_server_name().await?.as_deref() == Some(name.as_str()) {
+        return Ok(());
+    }
+    store.note_server_name(name).await
+}
+
+/// Like [`claim_database`], but notes nothing.
+pub async fn check_owner(store: &dyn Store, name: &ServerName) -> Result<()> {
     let noted = store.noted_server_name().await?;
     if noted.as_deref() == Some(name.as_str()) {
         return Ok(());
@@ -27,7 +36,7 @@ pub async fn claim_database(store: &dyn Store, name: &ServerName) -> Result<()> 
              \"{owner}\" (exactly so, also the capitals), or give the other server a database_url \
              and a data_dir of its own"
         ))),
-        _ => store.note_server_name(name).await,
+        _ => Ok(()),
     }
 }
 

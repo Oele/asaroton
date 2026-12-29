@@ -1,9 +1,9 @@
-//! The CLI's signing identity survives reopening the SQLite database.
+//! The CLI prints the signing identity in the SQLite database, and makes neither.
 #![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
 
 use asaroton_core::SigningKey;
-use asaroton_store::{KeyStore, sqlite::SqliteStore};
+use asaroton_store::{KeyStore, LocalSigningKey, sqlite::SqliteStore};
 use std::process::{Child, Command, Stdio};
 
 fn output(child: Child) -> String {
@@ -17,7 +17,7 @@ fn output(child: Child) -> String {
 }
 
 #[tokio::test]
-async fn show_key_prints_the_same_stored_identity_across_processes() {
+async fn show_key_prints_the_stored_identity_and_makes_none() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", dir.path().join("server.sqlite").display());
     let config = dir.path().join("server.toml");
@@ -43,21 +43,25 @@ async fn show_key_prints_the_same_stored_identity_across_processes() {
             .spawn()
             .unwrap()
     };
-    let first = show(true);
-    let second = show(false);
-    let first = output(first);
-    assert_eq!(output(second), first);
-    assert_eq!(output(show(false)), first);
+    assert!(!show(true).wait().unwrap().success());
+    assert!(!dir.path().join("server.sqlite").exists());
 
     let store = SqliteStore::connect(&url).await.unwrap();
-    let keys = store.local_signing_keys().await.unwrap();
-    assert_eq!(keys.len(), 1);
-    let stored = &keys[0];
-    assert!(stored.expired_ts.is_none());
-    let version = stored.key_id.as_str().strip_prefix("ed25519:").unwrap();
-    let key = SigningKey::from_base64_seed(&stored.seed_b64, version).unwrap();
-    assert_eq!(
-        first,
-        format!("{} {}\n", stored.key_id, key.public_key_base64())
-    );
+    assert!(!show(true).wait().unwrap().success());
+    assert_eq!(store.local_signing_keys().await.unwrap(), []);
+
+    let seed_b64 = "A".repeat(43);
+    let key = SigningKey::from_base64_seed(&seed_b64, "first").unwrap();
+    let stored = LocalSigningKey {
+        key_id: "ed25519:first".try_into().unwrap(),
+        seed_b64,
+        created_ts: 1,
+        expired_ts: None,
+    };
+    store.add_local_signing_key(stored.clone()).await.unwrap();
+    let identity = format!("ed25519:first {}\n", key.public_key_base64());
+    for explicit in [true, false] {
+        assert_eq!(output(show(explicit)), identity);
+    }
+    assert_eq!(store.local_signing_keys().await.unwrap(), [stored]);
 }

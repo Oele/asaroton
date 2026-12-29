@@ -283,24 +283,39 @@ fn unfinished_marks() -> String {
     format!("SELECT COUNT(*) FROM server_settings WHERE name='{UNFINISHED_CONVERSION}'")
 }
 
-async fn check_source(source: &mut dyn Engine) -> Result<()> {
-    let name = source.backend().name();
-    let applied = source.migrations().await.map_err(|error| {
+/// Whether a database has the schema of this version, which is not made here if there is none.
+pub async fn check_schema(url: &str) -> Result<()> {
+    #[cfg(feature = "sqlite")]
+    if backend_of(url)? == Backend::Sqlite {
+        sqlite::check_present(url, "database").await?;
+    }
+    let mut found = open(url).await?;
+    check_version(found.as_mut(), "database").await?;
+    found.close().await
+}
+
+async fn check_version(database: &mut dyn Engine, what: &str) -> Result<()> {
+    let name = database.backend().name();
+    let applied = database.migrations().await.map_err(|error| {
         Error::Refused(format!(
-            "the source is not an Asaroton database on {name}: {error}"
+            "the {what} is not an Asaroton database on {name}: {error}"
         ))
     })?;
-    let known: Vec<(i64, Vec<u8>)> = migrator(source.backend())
+    let known: Vec<(i64, Vec<u8>)> = migrator(database.backend())
         .iter()
         .map(|migration| (migration.version, migration.checksum.to_vec()))
         .collect();
     if applied != known {
-        return Err(Error::Refused(
-            "the source's schema is not the one of this version of Asaroton: run `migrate` on it \
+        return Err(Error::Refused(format!(
+            "the {what}'s schema is not the one of this version of Asaroton: run `migrate` on it \
              first, or use the version that it belongs to"
-                .into(),
-        ));
+        )));
     }
+    Ok(())
+}
+
+async fn check_source(source: &mut dyn Engine) -> Result<()> {
+    check_version(source, "source").await?;
     if source.number(&unfinished_marks()).await? > 0 {
         return Err(Error::Refused(
             "the source is itself the result of an unfinished conversion".into(),

@@ -24,18 +24,24 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) struct SqliteEngine(SqliteConnection);
 
-/// Refuse a source that is not there, as opening it would make one, and a source in use. Every
-/// open connection to a database in WAL mode keeps a shared lock on the file, which a connection
-/// that wants the file for itself runs into.
-pub(super) async fn check_source(url: &str) -> Result<()> {
+/// Refuse a file that is not there, as opening it would make one.
+pub(super) async fn check_present(url: &str, what: &str) -> Result<()> {
     let named: SqliteConnectOptions = url.parse()?;
     let path = named.get_filename();
     if !tokio::fs::try_exists(path).await.map_err(sqlx::Error::Io)? {
         return Err(Error::Refused(format!(
-            "there is no source database {}",
+            "there is no {what} {}",
             path.display()
         )));
     }
+    Ok(())
+}
+
+/// Refuse a source that is not there, and a source in use. Every open connection to a database in
+/// WAL mode keeps a shared lock on the file, which a connection that wants the file for itself runs
+/// into.
+pub(super) async fn check_source(url: &str) -> Result<()> {
+    check_present(url, "source database").await?;
     let options = crate::sqlite::file_options(url)
         .await?
         .locking_mode(SqliteLockingMode::Exclusive)

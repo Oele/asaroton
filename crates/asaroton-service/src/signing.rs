@@ -7,13 +7,24 @@ use rand::RngCore;
 
 use crate::Result;
 
+/// The active signing key, if there is one.
+pub async fn signing_key(store: &dyn KeyStore) -> Result<Option<SigningKey>> {
+    let keys = store.local_signing_keys().await?;
+    let Some(active) = keys.iter().find(|k| k.expired_ts.is_none()) else {
+        return Ok(None);
+    };
+    let version = active.key_id.as_str().trim_start_matches("ed25519:");
+    Ok(Some(SigningKey::from_base64_seed(
+        &active.seed_b64,
+        version,
+    )?))
+}
+
 /// Load the active signing key, creating one on first start.
 pub async fn load_or_create_signing_key(store: &dyn KeyStore) -> Result<SigningKey> {
     loop {
-        let keys = store.local_signing_keys().await?;
-        if let Some(active) = keys.iter().find(|k| k.expired_ts.is_none()) {
-            let version = active.key_id.as_str().trim_start_matches("ed25519:");
-            return Ok(SigningKey::from_base64_seed(&active.seed_b64, version)?);
+        if let Some(active) = signing_key(store).await? {
+            return Ok(active);
         }
         let mut seed = [0u8; 32];
         rand::rng().fill_bytes(&mut seed);

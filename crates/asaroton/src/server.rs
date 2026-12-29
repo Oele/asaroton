@@ -572,35 +572,19 @@ async fn issue_registration_token(store: &dyn UserStore, lifetime_ms: i64) -> an
     writeln!(std::io::stdout().lock(), "{token}").context("writing registration token to stdout")
 }
 
+/// Only looks. Opening the store would bring the database of an older version to this one, and a
+/// server that runs on it could not start again; so that is refused first.
 pub async fn show_key(config: Config) -> anyhow::Result<()> {
-    #[cfg(feature = "mysql")]
-    if config.database_url.starts_with("mysql:") {
-        let store = connect_mysql(&config, 1).await?;
-        let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
-        store.close().await;
-        print_signing_key(&key);
-        return Ok(());
-    }
-    #[cfg(feature = "sqlite")]
-    if config.database_url.starts_with("sqlite:") {
-        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
-            .await
-            .context("opening SQLite and applying migrations")?;
-        let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
-        store.close().await;
-        print_signing_key(&key);
-        return Ok(());
-    }
-
+    asaroton_store::convert::check_schema(&config.database_url)
+        .await
+        .context("looking at the database")?;
     let store = connect_store(&config).await?;
-    // Serves nothing, so the media endpoints' freeze is not recorded here.
-    let services = Services::new(service_config(&config, LegacyMedia::Off)?, store).await?;
-    print_signing_key(&services.signing_key);
-    Ok(())
-}
-
-fn print_signing_key(key: &asaroton_core::SigningKey) {
+    asaroton_store::check_owner(store.as_ref(), &config.server_name).await?;
+    let key = asaroton_service::signing::signing_key(store.as_ref())
+        .await?
+        .context("there is no signing key yet: the server makes one when it first starts")?;
     println!("{} {}", key.key_id(), key.public_key_base64());
+    Ok(())
 }
 
 pub async fn serve(

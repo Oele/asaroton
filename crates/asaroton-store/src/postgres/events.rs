@@ -746,7 +746,6 @@ pub fn relation_of(pdu: &Pdu) -> Option<(String, String)> {
 }
 
 /// Same, from an event's stored JSON.
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) fn relation_of_json(json: &str) -> Option<(String, String)> {
     let event: serde_json::Value = asaroton_core::canonical::value_from_stored(json).ok()?;
     relation_in(event.get("content")?)

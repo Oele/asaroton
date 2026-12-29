@@ -33,7 +33,6 @@ pub use admin_registration::{AdminRegistrationStore, RegistrationToken};
 mod admin_room_list;
 mod admin_users;
 pub use admin_room_list::{AdminRoomCounts, AdminRoomQuery, RoomOrder};
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub mod convert;
 #[cfg(feature = "mysql")]
 mod deadlock;
@@ -57,7 +56,7 @@ mod replaced;
 mod room_receipts;
 mod room_rows;
 mod server_name;
-pub use server_name::{ServerNameStore, claim_database};
+pub use server_name::{ServerNameStore, check_owner, claim_database};
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 mod state_changes;

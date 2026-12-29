@@ -201,6 +201,7 @@ mysql --host=127.0.0.1 --port=3306 --user=asaroton --password asarotonrestored <
 Keep the original server name and set the restored configuration's database URL to
 the restored file or database. Restore the external files referenced by the
 configuration. In isolation, run `migrate`, `show-key` and `serve` against
-the restored copy. Compare the original key ID and public key, fetch the last
+the restored copy. `show-key` changes nothing: it can also be run beside the server, and
+asks for `migrate` when the copy is of an older version. Compare the original key ID and public key, fetch the last
 acknowledged message with an existing session, and download a known upload to verify
 its bytes.

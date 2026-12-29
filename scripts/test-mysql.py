@@ -137,6 +137,7 @@ def exercise(db, work, binary, store_tests, registration):
     target = 'asaroton_cli_identity_restored_test'
     db.sql(f'CREATE DATABASE {source}')
     cli(source, 'migrate')
+    db.sql(f"INSERT INTO {source}.server_signing_keys (key_id, seed_b64, created_ts) VALUES ('ed25519:ci', '{'A' * 43}', 1)")
     identity = cli(source, 'show-key')
     if not re.fullmatch(rb'ed25519:[A-Za-z0-9_=-]+ [A-Za-z0-9+/]{43}\n', identity):
         raise RuntimeError('show-key did not return one public Ed25519 identity')
