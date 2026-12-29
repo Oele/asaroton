@@ -13,6 +13,8 @@ out, with all that rests on them. On a throwaway server with mock servers:
   * what has changed in the room since is not turned back;
   * it goes the same way after a restart, where nobody here may send messages, and where the
     settings of the room itself were left out;
+  * where nobody here may send messages, the membership of a user goes out again for it: with the
+    new name if that was still to come there, and with the name they chose for that room alone;
   * a server that stays silent is asked a few more times, and then no more. One that does not give
     its keys and sends one event after the other does not have us look each time;
   * an event with a wrong signature stays out, and is not asked for again.
@@ -187,9 +189,9 @@ def run(hs, peers):
     spoke.keys_answer = SILENT
     room = made("spoke", spoke)
     join(room)
-    tries = lambda: hs.query(f"SELECT tries FROM events_awaiting_auth WHERE event_id = '{room.joined}'")
+    tries = lambda room: hs.query(f"SELECT tries FROM events_awaiting_auth WHERE event_id = '{room.joined}'")
     # The next one is a while off then.
-    check(wait_for(lambda: tries() == [["2"]], 20), f"it was silent for two tries ({tries()})")
+    check(wait_for(lambda: tries(room) == [["2"]], 20), f"it was silent for two tries ({tries(room)})")
     # A try is counted before it is over, and the pause begins after it.
     time.sleep(KEY_PAUSE + 3)
     spoke.keys_answer = None
@@ -202,7 +204,8 @@ def run(hs, peers):
     strict = peers["strict"]
     strict.keys_answer = SILENT
     room = made("strict", strict)
-    strictly = {"users": {room.owner: 100, room.lou: 50}, "events_default": 50}
+    strictly_for = lambda room: {"users": {room.owner: 100, room.lou: 50}, "events_default": 50}
+    strictly = strictly_for(room)
     levels(room, strictly, strict, room.lou)
     # What rests on that is left out as well, whoever sent it.
     room.add("m.room.member", {"membership": "join"}, room.auth, f"@after:{one.name}", server=one, sender=f"@after:{one.name}")
@@ -213,6 +216,33 @@ def run(hs, peers):
     check(setting(room, "power_levels") == strictly, "with the settings")
     status, answer = hs.req("PUT", f"/_matrix/client/v3/rooms/{quote(room.id)}/send/m.room.message/1", {"msgtype": "m.text", "body": "no"}, a)
     check(status == 403, f"which hold for Alice ({status} {answer})")
+
+    print("-- where nobody here may write, and a new name of Alice is still to come")
+    shy = peers["shy"]
+    shy.keys_answer, one.policy_mode, one.policy_refusal_status = SILENT, "sign", 503
+    waits, alone = here = made("waits", shy), made("alone", shy)
+    for room in here:
+        room.add("m.room.policy", one.policy_content(), room.auth_of(room.owner))
+        levels(room, strictly_for(room), shy, room.lou)
+        join(room)
+    check(wait_for(lambda: all(tries(room) == [["2"]] for room in here), 20), "their server was silent for two tries")
+    time.sleep(KEY_PAUSE + 3)
+    one.policy_mode = "refuse"
+    status, answer = hs.req("PUT", f"/_matrix/client/v3/profile/{quote(alice)}/displayname", {"displayname": "Alicia"}, a)
+    # The request tries it in both rooms, and then the worker, which waits ten seconds after that.
+    late_names = lambda: hs.log_lines("a new name or picture is not in this room yet")
+    check(status == 200 and wait_for(lambda: len(late_names()) >= 4, 10), f"two rooms cannot get it just then ({status} {answer}, {len(late_names())})")
+    one.policy_mode = "sign"
+    client("PUT", alone, f"state/m.room.member/{quote(alice)}", {"membership": "join", "displayname": "Only here"})
+    shy.keys_answer = None
+    for room in here:
+        status, answer = push(shy, room, room.lou, "m.room.message", {"msgtype": "m.text", "body": "I was away"})
+        check(status == 200, f"Lou says something ({status} {answer})")
+    check(wait_for(lambda: all(members(room) == room.all for room in here), 8), f"everyone is in both rooms ({[members(room) ^ room.all for room in here]})")
+    check(wait_for(lambda: hs.query("SELECT user_id FROM unfinished_profiles") == [], 30), "nothing is left to be done for the name")
+    names = lambda room: [event["content"].get("displayname") for event in client("GET", room, "messages?dir=f&limit=100")["chunk"] if event.get("state_key") == alice]
+    check(names(waits)[1:] == ["Alicia"], f"the one has the new name, by the event that brought the others in ({names(waits)})")
+    check(names(alone)[1:] == ["Only here"] * 2, f"and the other keeps the name that she chose for it alone ({names(alone)})")
 
     print("-- after a restart")
     asleep = peers["asleep"]
@@ -241,5 +271,5 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["resident", "one", "talks", "late", "spoke", "strict", "asleep"], run,
+    run_lab(["resident", "one", "talks", "late", "spoke", "strict", "shy", "asleep"], run,
             f'unchecked_event_retry_secs = {RETRY_SECS}\nallowed_internal_ranges = ["127.0.0.0/8"]')

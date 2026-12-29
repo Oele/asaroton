@@ -74,6 +74,11 @@ pub fn check_name_and_picture(name: Option<&str>, url: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// Whether the user is in the room by an event from before the change of their profile.
+fn is_without(member: &Membership, profile: &UnfinishedProfile) -> bool {
+    member.membership == MembershipState::Join && member.stream_ordering <= profile.events_at
+}
+
 impl Services {
     /// To be held while the profile changes, and from reading it for a member event until that is
     /// stored: whether a room has the profile is told by which of the two came last. Whoever
@@ -243,10 +248,19 @@ impl Services {
     /// The rooms that the user is in and that do not have this profile yet.
     async fn rooms_without(&self, profile: &UnfinishedProfile) -> Result<Vec<Membership>> {
         let mut rooms = self.store.memberships_for_user(&profile.user_id).await?;
-        rooms.retain(|m| {
-            m.membership == MembershipState::Join && m.stream_ordering <= profile.events_at
-        });
+        rooms.retain(|m| is_without(m, profile));
         Ok(rooms)
+    }
+
+    /// Whether a new name or picture of the user is still to come in this room, where they are.
+    /// The caller holds their [`Self::profile_turn`].
+    pub(crate) async fn awaits_profile(&self, user_id: &UserId, room_id: &RoomId) -> Result<bool> {
+        let unfinished = self.store.unfinished_profiles().await?;
+        let Some(profile) = unfinished.into_iter().find(|p| p.user_id == user_id) else {
+            return Ok(false);
+        };
+        let member = self.store.get_membership(room_id, user_id).await?;
+        Ok(member.is_some_and(|m| is_without(&m, &profile)))
     }
 
     async fn finish_profile(&self, user_id: &UserId) -> Result<bool> {

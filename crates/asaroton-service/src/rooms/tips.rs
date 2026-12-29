@@ -137,6 +137,11 @@ impl Services {
         else {
             return Ok(None);
         };
+        // By this event the room counts as having their profile, so it is to have it.
+        let _turn = self.profile_turn(&sender).await;
+        if self.awaits_profile(&sender, &ctx.room_id).await? {
+            content = self.member_content_for(&sender, "join", None).await?;
+        }
         if let Some(content) = content.as_object_mut() {
             content.retain(|field, _| !SERVER_SET_JOIN_FIELDS.contains(&field.as_str()));
         }
