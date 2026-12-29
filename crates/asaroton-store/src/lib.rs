@@ -420,6 +420,12 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     /// These rooms as the public room directory shows them, in this order, public or not. A room
     /// that is not there (any more) is left out.
     async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>>;
+    /// Which of these rooms are encrypted, and the types they have. One that is not encrypted and
+    /// has no type can be left out.
+    async fn room_kinds(
+        &self,
+        rooms: &[OwnedRoomId],
+    ) -> Result<std::collections::HashMap<OwnedRoomId, RoomKind>>;
     /// Rooms with an event at a stream position after `since` and up to `upto`: those whose
     /// current state may have changed. A message can do that too: where branches of the room's
     /// history come together, the state is resolved anew, and an older event can win.

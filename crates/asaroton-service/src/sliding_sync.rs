@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
-use asaroton_store::{CurrentStateEntry, Direction, Membership, StateGroupId, StoredEvent};
+use asaroton_store::{
+    CurrentStateEntry, Direction, Membership, RoomKind, StateGroupId, StoredEvent,
+};
 use dashmap::DashMap;
 use ruma::{
     OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -971,11 +973,6 @@ fn unknown_pos(why: &str) -> Error {
 
 // ------------------------------------------------------------------ selection
 
-struct RoomFacts {
-    encrypted: bool,
-    room_type: Option<String>,
-}
-
 /// What the `spaces`, `tags` and `not_tags` filters look at, read once per request and only
 /// when some list asks for them.
 #[derive(Default)]
@@ -987,7 +984,12 @@ struct UserFacts {
 }
 
 impl ListFilters {
-    fn matches(&self, m: &Membership, facts: &RoomFacts, is_dm: bool, user: &UserFacts) -> bool {
+    /// Whether these go by the encryption or the type of a room.
+    fn by_kind(&self) -> bool {
+        self.is_encrypted.is_some() || self.room_types.is_some() || !self.not_room_types.is_empty()
+    }
+
+    fn matches(&self, m: &Membership, kind: &RoomKind, is_dm: bool, user: &UserFacts) -> bool {
         if self.is_dm.is_some_and(|v| v != is_dm) {
             return false;
         }
@@ -1011,7 +1013,7 @@ impl ListFilters {
         if !self.tags.is_empty() && !self.tags.iter().any(tagged) {
             return false;
         }
-        if self.is_encrypted.is_some_and(|v| v != facts.encrypted) {
+        if self.is_encrypted.is_some_and(|v| v != kind.encrypted) {
             return false;
         }
         if self
@@ -1021,11 +1023,11 @@ impl ListFilters {
             return false;
         }
         if let Some(types) = &self.room_types
-            && !types.contains(&facts.room_type)
+            && !types.contains(&kind.room_type)
         {
             return false;
         }
-        !self.not_room_types.contains(&facts.room_type)
+        !self.not_room_types.contains(&kind.room_type)
     }
 }
 
@@ -1328,12 +1330,10 @@ impl Services {
             .inspect_err(|e| self.sliding_sync.expire_on(&key, e))?;
         if base.is_some() && result.quiet && !req.timeout.is_zero() {
             let user_id = req.user_id.clone();
-            let rooms: Vec<OwnedRoomId> = self
-                .memberships_for_sync(&user_id, base.as_ref().map(|b| b.token))
-                .await?
-                .into_iter()
-                .map(|m| m.room_id)
-                .collect();
+            // Without lists and subscriptions a connection hears of a room only that the user is out
+            // of it, which is news of the user, and who came or went: their devices, or profiles.
+            let for_rooms = !req.lists.is_empty() || !req.room_subscriptions.is_empty();
+            let for_members = req.extensions.e2ee || req.extensions.profiles.is_some();
             let deadline = tokio::time::Instant::now() + req.timeout;
             // Wake on anything that might matter; unrelated wake-ups just loop until the
             // deadline.
@@ -1346,9 +1346,24 @@ impl Services {
                 // the user and of people sharing a joined room; presence is never part of a
                 // sliding sync answer. Anybody's woke every waiting connection on a busy server,
                 // up to the 20 wake-ups and an early empty answer (tracker #133).
+                // Nor is a room that the user is out of: it stays as it was when they went. Which
+                // those are is asked anew each time, as they can come back while this waits.
+                let rooms: HashSet<OwnedRoomId> = self
+                    .memberships_for_sync(&user_id, base.as_ref().map(|b| b.token))
+                    .await?
+                    .into_iter()
+                    .filter(|m| {
+                        !matches!(m.membership, MembershipState::Leave | MembershipState::Ban)
+                    })
+                    .map(|m| m.room_id)
+                    .collect();
+                let read_at = state.token.events;
                 let news = self.wait_for_news(&mut rx, remaining, &user_id, |n| match n {
-                    Notification::RoomEvent { room_id, .. }
-                    | Notification::RoomEphemeral { room_id } => rooms.contains(room_id),
+                    Notification::RoomEvent { room_id, .. } => {
+                        rooms.contains(room_id)
+                            && (for_rooms || (for_members && self.members_moved(room_id, read_at)))
+                    }
+                    Notification::RoomEphemeral { room_id } => for_rooms && rooms.contains(room_id),
                     Notification::User { user_id: u } => *u == user_id,
                     Notification::DeviceLists(_) => req.extensions.e2ee,
                     Notification::Presence(_) => false,
@@ -1411,6 +1426,13 @@ impl Services {
         self.sliding_sync
             .store_pending(&key, state, request, &nonce);
         Ok(result)
+    }
+
+    /// Whether memberships of the room may have changed after stream position `since`, by whatever
+    /// event: any event can bring the room's state together anew.
+    fn members_moved(&self, room_id: &RoomId, since: i64) -> bool {
+        (self.store.state_changed_since(room_id, since))
+            .is_none_or(|changed| (changed.iter()).any(|(ty, _)| *ty == StateEventType::RoomMember))
     }
 
     async fn compute_sliding_sync(
@@ -1512,10 +1534,14 @@ impl Services {
                 .cmp(&recency(a))
                 .then_with(|| a.room_id.cmp(&b.room_id))
         });
-        let mut facts: HashMap<OwnedRoomId, RoomFacts> = HashMap::new();
-        for m in &candidates {
-            facts.insert(m.room_id.clone(), self.room_facts(&m.room_id).await?);
-        }
+        let mut filters = req.lists.values().filter_map(|l| l.filters.as_ref());
+        let kinds = if filters.any(ListFilters::by_kind) {
+            let ids: Vec<OwnedRoomId> = candidates.iter().map(|m| m.room_id.clone()).collect();
+            self.store.room_kinds(&ids).await?
+        } else {
+            HashMap::new()
+        };
+        let plain = RoomKind::default();
         let user_facts = self.user_facts(user, req, &memberships).await?;
 
         // Lists, subscriptions, and rooms left since the last position (reported once more so
@@ -1530,7 +1556,7 @@ impl Services {
                     list.filters.as_ref().is_none_or(|f| {
                         f.matches(
                             m,
-                            &facts[&m.room_id],
+                            kinds.get(&m.room_id).unwrap_or(&plain),
                             direct.contains(&m.room_id),
                             &user_facts,
                         )
@@ -3258,22 +3284,6 @@ impl Services {
         }
         Ok(out)
     }
-
-    async fn room_facts(&self, room_id: &RoomId) -> Result<RoomFacts> {
-        let encrypted = self
-            .store
-            .current_state_event(room_id, &StateEventType::RoomEncryption, "")
-            .await?
-            .is_some();
-        let room_type = self
-            .state_content(room_id, &StateEventType::RoomCreate, "")
-            .await?
-            .and_then(|c| c.get("type").and_then(Value::as_str).map(str::to_owned));
-        Ok(RoomFacts {
-            encrypted,
-            room_type,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -4048,7 +4058,7 @@ mod tests {
             stream_ordering: 1,
             forgotten: false,
         };
-        let facts = RoomFacts {
+        let kind = RoomKind {
             encrypted: false,
             room_type: None,
         };
@@ -4067,26 +4077,26 @@ mod tests {
             spaces: s.iter().map(|id| room(id)).collect(),
             ..ListFilters::default()
         };
-        assert!(spaces(&["!space:x.test"]).matches(&child, &facts, false, &user));
-        assert!(!spaces(&["!space:x.test"]).matches(&other, &facts, false, &user));
+        assert!(spaces(&["!space:x.test"]).matches(&child, &kind, false, &user));
+        assert!(!spaces(&["!space:x.test"]).matches(&other, &kind, false, &user));
         // A space the user has not joined (it has no entry) names no rooms: the list is
         // empty rather than unfiltered.
-        assert!(!spaces(&["!unjoined:x.test"]).matches(&child, &facts, false, &user));
+        assert!(!spaces(&["!unjoined:x.test"]).matches(&child, &kind, false, &user));
 
         let tags = |t: &[&str], not: &[&str]| ListFilters {
             tags: t.iter().map(|s| (*s).to_owned()).collect(),
             not_tags: not.iter().map(|s| (*s).to_owned()).collect(),
             ..ListFilters::default()
         };
-        assert!(tags(&["m.favourite"], &[]).matches(&other, &facts, false, &user));
-        assert!(tags(&["m.lowpriority", "u.work"], &[]).matches(&child, &facts, false, &user));
-        assert!(!tags(&["u.work"], &[]).matches(&other, &facts, false, &user));
+        assert!(tags(&["m.favourite"], &[]).matches(&other, &kind, false, &user));
+        assert!(tags(&["m.lowpriority", "u.work"], &[]).matches(&child, &kind, false, &user));
+        assert!(!tags(&["u.work"], &[]).matches(&other, &kind, false, &user));
         // `not_tags` wins over `tags`.
-        assert!(!tags(&["m.favourite"], &["u.work"]).matches(&child, &facts, false, &user));
-        assert!(tags(&[], &["u.work"]).matches(&other, &facts, false, &user));
+        assert!(!tags(&["m.favourite"], &["u.work"]).matches(&child, &kind, false, &user));
+        assert!(tags(&[], &["u.work"]).matches(&other, &kind, false, &user));
         let untagged = member("!plain:x.test");
-        assert!(tags(&[], &["m.favourite"]).matches(&untagged, &facts, false, &user));
-        assert!(!tags(&["m.favourite"], &[]).matches(&untagged, &facts, false, &user));
+        assert!(tags(&[], &["m.favourite"]).matches(&untagged, &kind, false, &user));
+        assert!(!tags(&["m.favourite"], &[]).matches(&untagged, &kind, false, &user));
     }
 
     #[test]

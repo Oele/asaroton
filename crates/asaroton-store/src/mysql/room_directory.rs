@@ -1,6 +1,9 @@
 //! Public discovery metadata and paginated administrative room searches.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+};
 
 use futures::stream::BoxStream;
 use ruma::{OwnedRoomId, OwnedUserId};
@@ -8,7 +11,8 @@ use sqlx::types::Json;
 
 use super::MySqlStore;
 use crate::{
-    DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, directory_rooms,
+    DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, RoomKind,
+    directory_rooms,
     room_rows::RoomRow,
     user_directory::{self, DirectoryUserRow, member_profile_sql},
 };
@@ -398,6 +402,23 @@ impl MySqlStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(directory_rooms::entries(rooms, &state, &joined))
+    }
+
+    pub async fn room_kinds(
+        &self,
+        rooms: &[OwnedRoomId],
+    ) -> Result<HashMap<OwnedRoomId, RoomKind>> {
+        let state = join_state("JOIN", &["m.room.create", "m.room.encryption"]);
+        let rows: Vec<directory_rooms::KindRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4), c.event_type=_binary'm.room.encryption', e.json
+             FROM {WANTED_ROOMS}
+             {state}
+             LEFT JOIN events e ON e.id=c.event_pk AND c.event_type=_binary'm.room.create'"
+        )))
+        .bind(Json(rooms))
+        .fetch_all(&self.pool)
+        .await?;
+        directory_rooms::kinds(rows)
     }
 
     pub async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {

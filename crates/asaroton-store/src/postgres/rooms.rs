@@ -13,8 +13,8 @@ use crate::SyncStream as Stream;
 use crate::room_receipts::{receipt_targets, remove_receipts};
 use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Result, RoomAlias,
-    RoomInfo, RoomRemains, RoomStore, StreamOrdering, Ts, directory_rooms, now_ts, old_rows::rest,
-    parse_ids,
+    RoomInfo, RoomKind, RoomRemains, RoomStore, StreamOrdering, Ts, directory_rooms, now_ts,
+    old_rows::rest, parse_ids,
 };
 
 use crate::room_rows::{
@@ -480,6 +480,24 @@ impl RoomStore for PostgresStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(directory_rooms::entries(rooms, &state, &joined))
+    }
+
+    async fn room_kinds(
+        &self,
+        rooms: &[OwnedRoomId],
+    ) -> Result<std::collections::HashMap<OwnedRoomId, RoomKind>> {
+        let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
+        let rows: Vec<directory_rooms::KindRow> = sqlx::query_as(
+            "SELECT c.room_id, c.event_type = 'm.room.encryption', e.json
+               FROM current_state_events c
+               LEFT JOIN events e ON e.event_id = c.event_id AND c.event_type = 'm.room.create'
+              WHERE c.room_id = ANY($1) AND c.state_key = ''
+                AND c.event_type IN ('m.room.create', 'm.room.encryption')",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        directory_rooms::kinds(rows)
     }
 
     async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {

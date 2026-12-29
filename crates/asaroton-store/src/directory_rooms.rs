@@ -1,11 +1,12 @@
-//! What the storage backends share for the entries of the public room directory.
+//! What the storage backends share for the entries of the public room directory, and for the kinds
+//! of rooms that a client filters by.
 
 use std::collections::HashMap;
 
 use ruma::OwnedRoomId;
 use serde_json::Value;
 
-use crate::DirectoryRoom;
+use crate::{DirectoryRoom, Error, Result, RoomKind};
 
 /// The state events that an entry is made of, all with an empty state key.
 pub(crate) const SHOWN: [&str; 8] = [
@@ -58,4 +59,30 @@ pub(crate) fn entries(
             }
         })
         .collect()
+}
+
+/// A room, whether this row is of its encryption, and else its create event (if that is there).
+pub(crate) type KindRow = (String, bool, Option<String>);
+
+pub(crate) fn kinds(rows: Vec<KindRow>) -> Result<HashMap<OwnedRoomId, RoomKind>> {
+    let mut kinds: HashMap<OwnedRoomId, RoomKind> = HashMap::new();
+    for (room, is_encryption, creation) in rows {
+        let room =
+            OwnedRoomId::try_from(room).map_err(|e| Error::Corrupt(format!("room id: {e}")))?;
+        let kind = kinds.entry(room).or_default();
+        if is_encryption {
+            kind.encrypted = true;
+        } else {
+            let creation =
+                creation.and_then(|json| asaroton_core::canonical::value_from_stored(&json).ok());
+            kind.room_type = creation.as_ref().and_then(|event: &Value| {
+                event
+                    .get("content")?
+                    .get("type")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        }
+    }
+    Ok(kinds)
 }

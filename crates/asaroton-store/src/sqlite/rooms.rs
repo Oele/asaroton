@@ -16,8 +16,8 @@ use crate::room_rows::{
 };
 use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Receipt, Result,
-    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering, Ts, now_ts, old_rows::rest,
-    parse_ids,
+    RoomAlias, RoomInfo, RoomKind, RoomRemains, RoomStore, StreamOrdering, Ts, now_ts,
+    old_rows::rest, parse_ids,
 };
 
 /// The server of a user, written as in the index `room_memberships_server_idx`. The first `:` ends
@@ -753,6 +753,10 @@ impl RoomStore for SqliteStore {
 
     async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
         room_directory::directory_rooms(self, rooms).await
+    }
+
+    async fn room_kinds(&self, rooms: &[OwnedRoomId]) -> Result<HashMap<OwnedRoomId, RoomKind>> {
+        room_directory::room_kinds(self, rooms).await
     }
 
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {

@@ -11,7 +11,7 @@ use ruma::{
 use super::MySqlStore;
 use crate::{
     DirectoryRoom, DirectoryUser, Membership, OldHistory, PublicRoomText, Receipt, Result,
-    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering, Ts,
+    RoomAlias, RoomInfo, RoomKind, RoomRemains, RoomStore, StreamOrdering, Ts,
 };
 
 #[retry_deadlocks]
@@ -129,6 +129,13 @@ impl RoomStore for MySqlStore {
 
     async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
         Self::directory_rooms(self, rooms).await
+    }
+
+    async fn room_kinds(
+        &self,
+        rooms: &[OwnedRoomId],
+    ) -> Result<std::collections::HashMap<OwnedRoomId, RoomKind>> {
+        Self::room_kinds(self, rooms).await
     }
 
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {

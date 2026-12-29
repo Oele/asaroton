@@ -244,6 +244,14 @@ pub struct PublicRoomText {
     pub room_type: Option<String>,
 }
 
+/// What the lists of a sliding sync are filtered by, from a room's current state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomKind {
+    pub encrypted: bool,
+    /// The type that it was created with.
+    pub room_type: Option<String>,
+}
+
 /// One erasure of an account (`erase: true` on `/account/deactivate`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Erasure {

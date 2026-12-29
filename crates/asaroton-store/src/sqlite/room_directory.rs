@@ -1,8 +1,11 @@
 //! Directory cache invalidation and the administrator's room listing.
 
+use std::collections::HashMap;
+
 use super::SqliteStore;
 use crate::{
-    DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, directory_rooms,
+    DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, RoomKind,
+    directory_rooms,
     room_rows::{ROOM_COLUMNS, RoomRow},
     user_directory::{self, DirectoryUserRow, member_profile_sql},
 };
@@ -110,6 +113,23 @@ pub(super) async fn directory_rooms(
     .fetch_all(&store.readers)
     .await?;
     Ok(directory_rooms::entries(rooms, &state, &joined))
+}
+
+pub(super) async fn room_kinds(
+    store: &SqliteStore,
+    rooms: &[OwnedRoomId],
+) -> Result<HashMap<OwnedRoomId, RoomKind>> {
+    let rows: Vec<directory_rooms::KindRow> = sqlx::query_as(
+        "SELECT c.room_id, c.event_type = 'm.room.encryption', e.json
+           FROM current_state_events c
+           LEFT JOIN events e ON e.event_id = c.event_id AND c.event_type = 'm.room.create'
+          WHERE c.room_id IN (SELECT value FROM json_each(?1)) AND c.state_key = ''
+            AND c.event_type IN ('m.room.create', 'm.room.encryption')",
+    )
+    .bind(Json(rooms))
+    .fetch_all(&store.readers)
+    .await?;
+    directory_rooms::kinds(rows)
 }
 
 pub(super) async fn open_rooms(
