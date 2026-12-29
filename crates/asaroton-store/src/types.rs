@@ -1355,7 +1355,8 @@ impl MediaCopies {
     }
 }
 
-/// Stored media metadata.
+/// Stored media metadata. A file that is not here can have a record without a size: one of another
+/// server that nobody asked for yet, and one that was deleted while it was in quarantine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaInfo {
     pub server_name: OwnedServerName,

@@ -1964,12 +1964,15 @@ pub trait MediaStore: AdminMediaStore + EventMediaStore + Send + Sync {
         copies: MediaCopies,
         limit: usize,
     ) -> Result<Vec<MediaInfo>>;
-    /// Remove the record of media and of its thumbnails.
+    /// Remove the record of media and of its thumbnails, as [`Self::delete_media_record`] does.
     async fn delete_media(&self, server_name: &ServerName, media_id: &str) -> Result<()> {
         self.delete_media_record(server_name, media_id).await?;
         Ok(())
     }
-    /// Return whether an original record was removed in the same transaction as its thumbnails.
+    /// Remove the record of an original that is deleted, in one transaction with those of its
+    /// thumbnails. Of one in quarantine the record stays without what it says of the file, except
+    /// its hash: what comes later with the same content is in quarantine for that. Whether there
+    /// was a file until now.
     async fn delete_media_record(&self, server_name: &ServerName, media_id: &str) -> Result<bool>;
     /// Remove the reservations made before `before` that no file came for; how many.
     async fn delete_unused_media_ids(&self, before: Ts) -> Result<u64>;

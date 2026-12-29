@@ -354,6 +354,8 @@ async fn media_metadata_survives_reopen() -> Result<()> {
     Ok(())
 }
 
+#[path = "../../../tests/fixtures/deleted_in_quarantine.rs"]
+mod deleted_in_quarantine;
 #[path = "../../../tests/fixtures/media_copies.rs"]
 mod media_copies;
 
@@ -363,5 +365,14 @@ async fn an_upload_is_never_among_the_copies_to_remove() {
     let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
     let db = MySqlStore::connect(&url, 4).await.unwrap();
     media_copies::check(&db).await;
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_media_deleted_test"]
+async fn a_file_deleted_in_quarantine_leaves_its_content_there() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    deleted_in_quarantine::check(&db).await;
     db.close().await;
 }

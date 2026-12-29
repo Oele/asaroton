@@ -706,9 +706,10 @@ impl Services {
         let absent = || Error::not_found("There is no such file here.");
         // Nobody else does something with it between the look and the removal.
         let turn = self.media_turn(server, id).await;
-        // An ID for which the upload has yet to come has no file.
+        // An ID for which the upload has yet to come has no file, and nor has what stayed of one
+        // that was deleted while it was in quarantine.
         let file = (self.store.get_media(server, id).await?)
-            .filter(|file| file.uploaded_ts.is_some())
+            .filter(|file| file.uploaded_ts.is_some() && file.size.is_some())
             .ok_or_else(absent)?;
         if file.user_id.as_deref() != Some(user) {
             return Err(Error::forbidden("Someone else uploaded this file."));
@@ -737,7 +738,8 @@ impl Services {
     }
 
     /// Remove an original and its recorded thumbnails. A retry tolerates already removed
-    /// files while retaining the database record until file cleanup has succeeded.
+    /// files while retaining the database record until file cleanup has succeeded. When it is in
+    /// quarantine, its content stays that. Whether there was a file until now.
     pub async fn delete_managed_media(&self, server: &ServerName, id: &str) -> Result<bool> {
         let turn = self.media_turn(server, id).await;
         if self.store.get_media(server, id).await?.is_none() {
@@ -779,7 +781,7 @@ impl Services {
         Ok(removed)
     }
 
-    /// Removes the thumbnails of a picture whose record is gone, also one that was made while
+    /// Removes the thumbnails of a picture that is gone, also one that was made while
     /// the picture was being removed.
     async fn remove_thumbnail_files(&self, server: &ServerName, id: &str) {
         for (width, height, method) in THUMBNAIL_SIZES {

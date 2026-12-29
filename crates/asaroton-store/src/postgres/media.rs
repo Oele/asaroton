@@ -3,7 +3,10 @@ use ruma::{OwnedServerName, OwnedUserId, ServerName};
 use sqlx::Row;
 
 use super::PostgresStore;
-use crate::{Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+use crate::{
+    Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts,
+    admin_media::WITHOUT_ITS_FILE,
+};
 
 /// The condition for `copies` on `media m`; `$1` is this server.
 const fn of_kind(copies: MediaCopies) -> &'static str {
@@ -203,16 +206,31 @@ impl MediaStore for PostgresStore {
 
     async fn delete_media_record(&self, server_name: &ServerName, media_id: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        // A change of its quarantine waits for this, or this for it.
+        let held: Option<bool> = sqlx::query_scalar(
+            "SELECT quarantined FROM media WHERE server_name = $1 AND media_id = $2 FOR UPDATE",
+        )
+        .bind(server_name.as_str())
+        .bind(media_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM media_thumbnails WHERE server_name = $1 AND media_id = $2")
             .bind(server_name.as_str())
             .bind(media_id)
             .execute(&mut *tx)
             .await?;
-        let result = sqlx::query("DELETE FROM media WHERE server_name = $1 AND media_id = $2")
-            .bind(server_name.as_str())
-            .bind(media_id)
-            .execute(&mut *tx)
-            .await?;
+        let change = if held == Some(true) {
+            WITHOUT_ITS_FILE
+        } else {
+            "DELETE FROM media WHERE "
+        };
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{change} server_name = $1 AND media_id = $2"
+        )))
+        .bind(server_name.as_str())
+        .bind(media_id)
+        .execute(&mut *tx)
+        .await?;
         if self.own_name.get() == Some(server_name) {
             sqlx::query("DELETE FROM event_media WHERE media_id = $1")
                 .bind(media_id)

@@ -6689,6 +6689,14 @@ async fn an_upload_is_never_among_the_copies_to_remove(pool: PgPool) {
     media_copies::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/deleted_in_quarantine.rs"]
+mod deleted_in_quarantine;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_file_deleted_in_quarantine_leaves_its_content_there(pool: PgPool) {
+    deleted_in_quarantine::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/placed_outlier.rs"]
 mod placed_outlier;
 

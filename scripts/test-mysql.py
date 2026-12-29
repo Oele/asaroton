@@ -42,6 +42,7 @@ STORE_TESTS = {
     "mysql::federation::tests::old_results_of_discovery_are_forgotten": ("discovery", False),
     "mysql::federation::tests::queues_and_federation_state_survive_reopen": ("federation", True),
     "mysql::key_backup::tests::key_backup_survives_reopen": ("key_backup", True),
+    "mysql::media::tests::a_file_deleted_in_quarantine_leaves_its_content_there": ("media_deleted", False),
     "mysql::media::tests::an_upload_is_never_among_the_copies_to_remove": ("media_copies", False),
     "mysql::media::tests::media_metadata_survives_reopen": ("media", True),
     "mysql::memberships::tests::memberships_and_changes_survive_reopen": ("memberships", True),

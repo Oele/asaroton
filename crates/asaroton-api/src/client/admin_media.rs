@@ -313,6 +313,10 @@ async fn item(
     }
     let media = media_info(&s, &server, &id).await?;
     if method == Method::DELETE {
+        // Of one that is deleted already the quarantine can still be seen and lifted.
+        if media.quarantined && media.size.is_none() {
+            return Err(Error::not_found("Media is absent from this repository."));
+        }
         return delete_selection(&s, vec![media]).await;
     }
     Ok(Json(json!({"media_info":info_json(&s,media)})))

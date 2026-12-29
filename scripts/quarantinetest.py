@@ -15,9 +15,13 @@ quarantine of a room can be lifted (tracker #753).
 Files with the same content are in quarantine together, also one that is uploaded or fetched later,
 and come out of it together. One that is protected stays as it is (tracker #754).
 
+When one is deleted while it is in quarantine, its file goes and its content stays in quarantine,
+whichever way it is deleted. It is in no list of uploads after that, and it can be taken out.
+
     ASAROTON_BIN=target/debug/asaroton python3 scripts/quarantinetest.py
 """
-import json, struct, urllib.error, urllib.request, zlib
+import json, struct, time, urllib.error, urllib.request, zlib
+from pathlib import Path
 from urllib.parse import quote
 
 from fedlab import SERVER_NAME, check, query, run_lab
@@ -171,6 +175,39 @@ def run(hs, peers):
     check(answers == [404] * 3, f"what is fetched with that content is not shown either ({answers})")
     act("unquarantine", "other", far)
     check(seen(same) == [200] and fetched("other")[0] == 200, "until the quarantine is lifted from one of them")
+
+    # ---- deleted while it is in quarantine
+    picture = png(64, 48, 13)
+    gone, beside = upload(picture), upload(png(64, 48, 14))
+    thumb(gone)
+    act("quarantine", gone)
+    of_file, of_user = f"/_synapse/admin/v1/media/{SERVER_NAME}/{gone}", f"/_synapse/admin/v1/users/{me}/media"
+    done = request(hs, "DELETE", of_file, None, operator)
+    left = [path.name for path in Path(hs.work).rglob("*") if gone in path.name]
+    check(done == {"total": 1, "deleted_media": [gone]} and not left, f"a file in quarantine is deleted ({done}, {left})")
+    late = upload(picture)
+    check(seen(late, beside, gone) == [404, 200, 404], f"and its content stays in quarantine ({seen(late, beside, gone)})")
+    asked = request(hs, "GET", of_file, None, operator)["media_info"]
+    got = {key: asked[key] for key in ("quarantined_by", "media_length", "user_id", "upload_name")}
+    check(got == {"quarantined_by": operator_id, "media_length": None, "user_id": None, "upload_name": None}, f"which can still be seen ({got})")
+    again = hs.req("DELETE", of_file, None, operator)[0], hs.req("DELETE", f"/_matrix/client/unstable/org.matrix.msc2278/media/{SERVER_NAME}/{gone}", None, token)[0]
+    check(again == (404, 404), f"it cannot be deleted once more, by nobody ({again})")
+    uploads = lambda: [item["media_id"] for item in request(hs, "GET", of_user + "?limit=1000", None, operator)["media"]]
+    check(gone not in uploads() and late in uploads(), "it is not among the uploads of the user any more")
+    old = f"/_synapse/admin/v1/media/delete?before_ts={int(time.time() * 1000) + 3600_000}&keep_profiles=false"
+    everything = set(uploads())
+    done = [request(hs, "POST", old, {}, operator)["deleted_media"] for _ in range(2)]
+    check(set(done[0]) == everything and not done[1] and late in done[0], f"all that is old is deleted, once ({len(done[0])} of {len(everything)}, {done[1]})")
+    last = upload(picture)
+    check(seen(last) == [404] and uploads() == [last], f"with that the content is in quarantine still ({seen(last)})")
+    done = [request(hs, "DELETE", of_user, None, operator)["total"] for _ in range(2)]
+    last = upload(picture)
+    check(done == [1, 0] and seen(last) == [404], f"and when all of the user's files are deleted ({done}, {seen(last)})")
+    start = changes(0)["next_batch"]
+    act("unquarantine", gone)
+    freed = {change["media_id"] for change in changes(start)["changes"]}
+    st, _ = hs.req("GET", of_file, None, operator)
+    check(seen(last) == [200] and st == 404 and {gone, late, last} < freed, f"lifting its quarantine takes the content out, and nothing is left of it ({seen(last)}, {st}, {len(freed)})")
 
 
 if __name__ == "__main__":

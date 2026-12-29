@@ -4,7 +4,10 @@ use ruma::{OwnedServerName, OwnedUserId, ServerName};
 use sqlx::{Row, sqlite::SqliteRow};
 
 use super::SqliteStore;
-use crate::{Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+use crate::{
+    Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts,
+    admin_media::WITHOUT_ITS_FILE,
+};
 
 const LEGACY_FROZEN_SINCE: &str = "media_legacy_frozen_since";
 
@@ -175,16 +178,30 @@ impl MediaStore for SqliteStore {
 
     async fn delete_media_record(&self, server: &ServerName, media_id: &str) -> Result<bool> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let held: Option<bool> = sqlx::query_scalar(
+            "SELECT quarantined FROM media WHERE server_name = ? AND media_id = ?",
+        )
+        .bind(server.as_str())
+        .bind(media_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM media_thumbnails WHERE server_name = ? AND media_id = ?")
             .bind(server.as_str())
             .bind(media_id)
             .execute(&mut *tx)
             .await?;
-        let result = sqlx::query("DELETE FROM media WHERE server_name = ? AND media_id = ?")
-            .bind(server.as_str())
-            .bind(media_id)
-            .execute(&mut *tx)
-            .await?;
+        let change = if held == Some(true) {
+            WITHOUT_ITS_FILE
+        } else {
+            "DELETE FROM media WHERE "
+        };
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{change} server_name = ? AND media_id = ?"
+        )))
+        .bind(server.as_str())
+        .bind(media_id)
+        .execute(&mut *tx)
+        .await?;
         if self.own_name.get() == Some(server) {
             sqlx::query("DELETE FROM event_media WHERE media_id = ?")
                 .bind(media_id)

@@ -191,3 +191,12 @@ async fn an_upload_is_never_among_the_copies_to_remove() {
     let (_dir, url) = database();
     media_copies::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }
+
+#[path = "fixtures/deleted_in_quarantine.rs"]
+mod deleted_in_quarantine;
+
+#[tokio::test]
+async fn a_file_deleted_in_quarantine_leaves_its_content_there() {
+    let (_dir, url) = database();
+    deleted_in_quarantine::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

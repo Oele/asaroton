@@ -117,7 +117,8 @@ pub trait AdminMediaStore: Send + Sync {
     async fn protect_media(&self, origin: &str, id: &str, protected: bool) -> Result<()>;
     /// Puts a file in quarantine, for `actor`, or takes it out of it, and with it every other
     /// file here with the same content. Files that are protected stay out of it, and nothing is
-    /// done when the named one is. How many were changed.
+    /// done when the named one is. Of a file that is not here any more, the record goes with the
+    /// quarantine. How many were changed.
     async fn quarantine_media(&self, origin: &str, id: &str, actor: Option<&str>) -> Result<u64>;
     /// Puts a file that is new here in quarantine if one with the same content (its SHA-256) is.
     /// Whether that was so.
@@ -147,6 +148,12 @@ macro_rules! lock_changes {
 }
 pub(crate) use lock_changes;
 
+/// What stays of the record of a file that is deleted while it is in quarantine, for a statement
+/// that ends with the file.
+pub(crate) const WITHOUT_ITS_FILE: &str =
+    "UPDATE media SET size=NULL,user_id=NULL,content_type=NULL,upload_name=NULL
+     WHERE size IS NOT NULL AND ";
+
 macro_rules! impl_admin_media {
     ($store:ident, $db:ident, $read:ident, $write:ident, $origin:literal, $media_id:literal, $cast:literal, $own:literal, $unflushed:expr,
      // How a file is looked for: its server and its ID, each before the value, and what follows it.
@@ -163,22 +170,36 @@ macro_rules! impl_admin_media {
             ) -> crate::Result<u64> {
                 let mut changed = 0;
                 for (origin, id) in files {
-                    let mut q =
-                        sqlx::QueryBuilder::<sqlx::$db>::new("UPDATE media SET quarantined=");
-                    q.push_bind(value)
-                        .push(", quarantine_actor=")
-                        .push_bind(actor)
-                        .push(concat!(" WHERE ", $server_is))
-                        .push_bind(origin)
-                        .push(concat!($end, " AND ", $id_is))
-                        .push_bind(id)
-                        .push($end)
-                        .push(" AND quarantined<>")
-                        .push_bind(value);
-                    if value {
-                        q.push(" AND NOT protected_media");
+                    let named = |q: &mut sqlx::QueryBuilder<sqlx::$db>| {
+                        q.push(concat!(" WHERE ", $server_is))
+                            .push_bind(origin)
+                            .push(concat!($end, " AND ", $id_is))
+                            .push_bind(id)
+                            .push($end)
+                            .push(" AND quarantined<>")
+                            .push_bind(value);
+                    };
+                    let mut done = 0;
+                    if !value {
+                        let mut q = sqlx::QueryBuilder::<sqlx::$db>::new("DELETE FROM media");
+                        named(&mut q);
+                        // An ID that waits for its upload has no size either.
+                        q.push(" AND size IS NULL AND uploaded_ts IS NOT NULL");
+                        done = q.build().execute(&mut **tx).await?.rows_affected();
                     }
-                    if q.build().execute(&mut **tx).await?.rows_affected() == 0 {
+                    if done == 0 {
+                        let mut q =
+                            sqlx::QueryBuilder::<sqlx::$db>::new("UPDATE media SET quarantined=");
+                        q.push_bind(value)
+                            .push(", quarantine_actor=")
+                            .push_bind(actor);
+                        named(&mut q);
+                        if value {
+                            q.push(" AND NOT protected_media");
+                        }
+                        done = q.build().execute(&mut **tx).await?.rows_affected();
+                    }
+                    if done == 0 {
                         continue;
                     }
                     changed += 1;

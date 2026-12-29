@@ -9,7 +9,10 @@ use ruma::{OwnedServerName, OwnedUserId, ServerName};
 use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow};
 
 use super::MySqlStore;
-use crate::{Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+use crate::{
+    Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts,
+    admin_media::WITHOUT_ITS_FILE,
+};
 
 #[cfg(test)]
 mod tests;
@@ -298,18 +301,32 @@ impl MediaStore for MySqlStore {
         let server = server.as_str().as_bytes();
         let media_id = media_id.as_bytes();
         let mut tx = self.pool.begin().await?;
+        // A change of its quarantine waits for this, or this for it.
+        let held: Option<bool> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT quarantined FROM media WHERE {KEY} FOR UPDATE"
+        )))
+        .bind(server)
+        .bind(media_id)
+        .bind(server)
+        .bind(media_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let change = if held == Some(true) {
+            WITHOUT_ITS_FILE
+        } else {
+            "DELETE FROM media WHERE "
+        };
         let mut removed = false;
-        for table in ["media_thumbnails", "media"] {
-            let result = sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE {KEY}")))
+        for change in ["DELETE FROM media_thumbnails WHERE ", change] {
+            let result = sqlx::query(AssertSqlSafe(format!("{change} {KEY}")))
                 .bind(server)
                 .bind(media_id)
                 .bind(server)
                 .bind(media_id)
                 .execute(&mut *tx)
                 .await?;
-            if table == "media" {
-                removed = result.rows_affected() != 0;
-            }
+            // The last one is that of the original.
+            removed = result.rows_affected() != 0;
         }
         if uploaded_here {
             sqlx::query("DELETE FROM event_media WHERE media_id=?")
