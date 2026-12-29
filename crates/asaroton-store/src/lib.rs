@@ -902,6 +902,8 @@ pub trait EventStore: Send + Sync {
     /// Take an event off the list: it has been checked, or is given up on.
     async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()>;
     async fn have_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>>;
+    /// Those of the given events that are stored as rejected, outside the timeline.
+    async fn rejected_outliers(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>>;
     /// The stored ones among the given events, each with its room.
     async fn rooms_of_events(
         &self,

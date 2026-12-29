@@ -544,7 +544,6 @@ impl Federation {
 
     /// What this server lacks of the state at our join, from the server we joined through.
     async fn ask_for_left_out(&self, join: &StoredEvent, via: &ServerName) -> Result<LeftOut> {
-        let store = &self.services.store;
         let room_id = join.pdu.room_id();
         let rules = self.rules_of(room_id).await?;
         let ask = get_room_state::v1::Request::new(join.event_id().to_owned(), room_id.to_owned());
@@ -566,9 +565,8 @@ impl Federation {
             tokio::task::yield_now().await;
         }
         let ids: Vec<OwnedEventId> = events.keys().cloned().collect();
-        for id in store.have_events(&ids).await? {
-            events.remove(&id);
-        }
+        let lacking: HashSet<_> = self.to_be_judged(&ids).await?.into_iter().collect();
+        events.retain(|id, _| lacking.contains(id));
         Ok(LeftOut::new(join, via, false, events))
     }
 
@@ -587,8 +585,7 @@ impl Federation {
         let in_state: HashSet<OwnedEventId> = given.pdu_ids.into_iter().collect();
         let mut ids = given.auth_chain_ids;
         ids.extend(in_state.iter().cloned());
-        let mut lacking: Vec<OwnedEventId> = self.not_stored(&ids).await?.into_iter().collect();
-        lacking.sort_unstable();
+        let mut lacking = self.to_be_judged(&ids).await?;
         lacking.truncate(MOST_ASKED);
         let mut given = futures::stream::iter(lacking)
             .map(|id: OwnedEventId| async move {
@@ -613,6 +610,18 @@ impl Federation {
         }
         drop(given);
         Ok(LeftOut::new(first, via, true, events))
+    }
+
+    /// Those of the events that are not here, or that are outside the timeline and were refused. A
+    /// client that asks for history brings them too, while what they cite cannot be checked. Those
+    /// come last: a room can have many that were refused for good reason.
+    async fn to_be_judged(&self, ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        let mut lacking: Vec<_> = self.not_stored(ids).await?.into_iter().collect();
+        lacking.sort_unstable();
+        let mut refused = self.services.store.rejected_outliers(ids).await?;
+        refused.sort_unstable();
+        lacking.append(&mut refused);
+        Ok(lacking)
     }
 
     async fn rules_of(&self, room_id: &RoomId) -> Result<RoomVersionRules> {

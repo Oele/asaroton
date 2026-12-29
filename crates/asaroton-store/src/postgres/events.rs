@@ -1584,6 +1584,16 @@ impl EventStore for PostgresStore {
         Ok(ids_from_rows(rows))
     }
 
+    async fn rejected_outliers(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        let rows = sqlx::query(
+            "SELECT event_id FROM events WHERE event_id = ANY($1) AND rejected AND outlier",
+        )
+        .bind(strings(event_ids))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids_from_rows(rows))
+    }
+
     async fn has_accepted_child(&self, event_id: &EventId) -> Result<bool> {
         let found: bool = sqlx::query_scalar(
             "SELECT EXISTS (

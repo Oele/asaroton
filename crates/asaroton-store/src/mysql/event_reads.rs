@@ -70,6 +70,18 @@ impl MySqlStore {
         .collect()
     }
 
+    pub async fn rejected_outliers(&self, ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+            "SELECT CONVERT(e.event_id USING utf8mb4) {BATCH_IDS} AND e.rejected AND e.outlier"
+        )))
+        .bind(Json(ids.iter().collect::<BTreeSet<_>>()))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(event_id)
+        .collect()
+    }
+
     pub async fn rooms_of_events(
         &self,
         ids: &[OwnedEventId],

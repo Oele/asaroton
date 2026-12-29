@@ -117,6 +117,9 @@ pub(crate) async fn check(db: &dyn Store) {
         aside.push(store(message(quiet, &format!("aside {n}"))).await);
     }
     let accepted = store(message(quiet, "accepted").with_rejected(false)).await;
+    let asked = [aside[0].clone(), accepted.clone(), id("not here")];
+    let rejected = db.rejected_outliers(&asked).await.unwrap();
+    assert_eq!(rejected, asked[..1]);
     for (at, event) in aside.iter().chain([&accepted]).enumerate() {
         let (origin, at) = (if at == 4 { other } else { far }, 20 + at);
         let at = i64::try_from(at).unwrap();

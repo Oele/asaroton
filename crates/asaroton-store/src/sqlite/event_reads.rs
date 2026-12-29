@@ -131,6 +131,16 @@ impl SqliteStore {
         ))
     }
 
+    pub async fn rejected_outliers(&self, ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        let found = sqlx::query_scalar(
+            "SELECT event_id FROM events WHERE event_id IN (SELECT value FROM json_each(?))
+                AND rejected AND outlier",
+        );
+        Ok(parse_ids(
+            found.bind(Json(ids)).fetch_all(&self.readers).await?,
+        ))
+    }
+
     pub async fn rooms_once_closed(&self, rooms: &[OwnedRoomId]) -> Result<Vec<OwnedRoomId>> {
         let settings = sqlx::query_as(
             "SELECT room_id, json FROM (

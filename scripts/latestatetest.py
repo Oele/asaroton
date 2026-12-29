@@ -10,7 +10,8 @@ servers:
   * once that server answers and sends something, all of it is in the room: who was banned is not
     heard any more, a user of this server who was put out is told, and what was refused for want of
     it is accepted. One event of this server brings it in;
-  * so it goes in a quiet room, in which nothing comes, and after a restart;
+  * so it goes in a quiet room, in which nothing comes, and after a restart, also when a client that
+    read back brought a part of it meanwhile. What was refused for good reason stays refused;
   * a topic that is newer stays, and a ban holds also against who left and joined since;
   * after a second gap that has the same in it, nothing is sent for what is there already;
   * when many servers begin to answer, one after another, this server does not send an event for
@@ -78,6 +79,14 @@ def run(hs, peers):
         there.write(bob, "m.room.power_levels", {"users": {alice: 100, bob: 100, mod: 50}}, state_key="")
         late[MEMBER, mal] = there.member(mod, "ban", mal, by=server)
         late[MEMBER, carol] = there.member(mod, "leave", carol, by=server)
+        # Its own signature can be checked, and that of what it rests on cannot.
+        there.member(f"@pat:{server.name}", "join", by=server)
+        late[MEMBER, f"@pat:{server.name}"] = there.member(bob, "ban", f"@pat:{server.name}")
+        # Tim has no power for this. The state there has it all the same, on no branch that a client
+        # comes by when it reads back.
+        last = there.last
+        there.refused = there.write(tim, "m.room.name", {"name": "of tim"}, state_key="")
+        there.last, there.after[last] = last, there.after[there.refused]
         late[TOPIC] = there.write(mod, "m.room.topic", {"topic": "late"}, state_key="", by=server)
         there.say(bob, "in the gap")
         went = goes_on(there, bob)
@@ -154,23 +163,41 @@ def run(hs, peers):
     print("-- after a restart")
     server = peers["fourth"]
     there, bob, mal, tim, lou, late = without(server)
+    pat = f"@pat:{server.name}"
+    ban = late[MEMBER, pat]
+
+    def refused():
+        """Which of the late events, and of the one without the power for it, are stored as refused."""
+        ids = ", ".join(f"'{event}'" for event in (*late.values(), there.refused))
+        rows = hs.query(f"SELECT event_id FROM events WHERE rejected AND event_id IN ({ids})")
+        return {row[0] for row in rows}
+
+    there.most = 20
+    check(wait_for(lambda: there.said() and refused() == {ban, there.refused}, 15), "a client that reads back brings the ban that cannot be judged yet")
     hs.stop()
     hs.start()
     there.asked.clear()
+    check(wait_for(lambda: there.count("state_ids"), TRIES[2] + 15), "the state is asked for once more")
+    time.sleep(RETRY_SECS)
     server.keys_answer = None
     check(comes(there, late, TRIES[2] + 15), f"all of it comes by itself ({len(has(there, late))} of {len(late)})")
+    check(refused() == {there.refused}, "only what was refused for good reason stays so")
     check(there.count("state_ids") == 1, f"the server that told the state is asked for it once more ({there.count('state_ids')})")
+    there.look()
+    unban = there.member(bob, "leave", pat)
+    check(there.push(unban) == {} and there.here()[MEMBER, pat] == unban, "what cites the ban is accepted")
+    check(there.count("event", there.refused) == 1, f"what was refused is looked at once ({there.count('event', there.refused)})")
 
     print("-- two gaps")
     server = peers["fifth"]
     there, bob, mal, tim, lou, late = without(server)
-    pat = f"@pat:{server.name}"
-    late[MEMBER, pat] = there.member(pat, "join", by=server)
+    sue = f"@sue:{server.name}"
+    late[MEMBER, sue] = there.member(sue, "join", by=server)
     there.say(bob, "in the second gap")
     check(goes_on(there, bob) and not has(there, late), "the room goes on after both, without what cannot be checked")
     before = ties(there)
     answers(server)
-    there.push(there.say(pat, "pat is here", by=server))
+    there.push(there.say(sue, "sue is here", by=server))
     check(comes(there, late, TRIES[2] + 15), f"what was lost in both comes in ({len(has(there, late))} of {len(late)})")
     time.sleep(2 * RETRY_SECS)
     check(1 <= ties(there) - before <= 2, f"an event for each at most ({ties(there) - before})")

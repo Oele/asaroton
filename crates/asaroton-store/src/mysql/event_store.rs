@@ -230,6 +230,10 @@ impl EventStore for MySqlStore {
         Self::have_events(self, event_ids).await
     }
 
+    async fn rejected_outliers(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        Self::rejected_outliers(self, event_ids).await
+    }
+
     async fn rooms_of_events(
         &self,
         event_ids: &[OwnedEventId],
