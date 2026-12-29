@@ -477,6 +477,16 @@ impl StateGiven {
             .is_some_and(|members| members.contains_key(user.as_str()))
     }
 
+    /// The state keys that the connection was given, with their types.
+    fn keys(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.0.iter()).flat_map(|(ty, keys)| keys.keys().map(|key| (ty.as_str(), key.as_str())))
+    }
+
+    /// The members whose membership the connection was given.
+    fn members(&self) -> impl Iterator<Item = &str> {
+        (self.0.get("m.room.member").into_iter()).flat_map(|m| m.keys().map(String::as_str))
+    }
+
     /// Whether the connection has an event for `(ty, key)`.
     fn has_key(&self, ty: &str, key: &str) -> bool {
         self.0
@@ -2622,13 +2632,21 @@ impl Services {
             );
         }
 
-        // Required state: the whole current state for a first request, or for one that asks
-        // for more state than before; afterwards the changes since the last position. Events
-        // the timeline also carries are included either way, as Synapse does: the Rust SDK
-        // reads room state from `required_state` only and ignores state events in the
-        // timeline.
-        let expanded = track.is_some_and(|t| sel.required_state.expands(&t.required_state));
-        let full = initial || expanded;
+        // Required state: from the whole current state for a first request; afterwards the
+        // changes since the last position, and for a request that asks for more state than
+        // before the state that is newly asked for. Events the timeline also carries are
+        // included either way, as Synapse does: the Rust SDK reads room state from
+        // `required_state` only and ignores state events in the timeline.
+        let newly_asked = track
+            .filter(|_| !initial)
+            .map(|t| sel.required_state.beyond(&t.required_state))
+            .filter(|asked| !asked.is_empty());
+        let noted = lower
+            .filter(|_| !left)
+            .and_then(|l| self.store.state_changed_since(room_id, l));
+        // Where it is not known what changed, reading all that is asked for costs less than
+        // comparing the state with that of the last position.
+        let full = initial || (newly_asked.is_some() && noted.is_none());
         // What the connection has of the room's state. A room that starts over starts with
         // nothing.
         let given = track.filter(|_| !initial).map(|t| &t.state_given);
@@ -2640,7 +2658,8 @@ impl Services {
         let lazy = sel.required_state.loads_members_lazily();
         // `/v4/sync` adds a third kind (see `sends_every_membership_change`). The pool of an
         // answer that is not full holds only what changed.
-        let every_change = sends_every_membership_change(req.dialect, full, limit, more);
+        let goes_on = !initial && newly_asked.is_none();
+        let every_change = sends_every_membership_change(req.dialect, !goes_on, limit, more);
         let lazy_member = |u: &UserId| {
             every_change || about.contains(u) || given.is_some_and(|g| g.has_member(u))
         };
@@ -2664,7 +2683,17 @@ impl Services {
             Vec::new()
         } else if left {
             match (leave_state, lower) {
-                (Some(group), _) if full => self.state_events_at(group).await?,
+                (Some(group), _) if full => {
+                    let state = self.store.state_at_group(group).await?;
+                    let asked: Vec<OwnedEventId> = (state.into_iter())
+                        .filter(|e| {
+                            let ty = e.event_type.to_string();
+                            (sel.required_state).matches(&ty, &e.state_key, user, lazy_member)
+                        })
+                        .map(|e| e.event_id)
+                        .collect();
+                    self.store.get_events(&asked).await?
+                }
                 (Some(group), Some(l)) if l < upper => {
                     self.state_changes_until(room_id, l, group).await?
                 }
@@ -2677,13 +2706,23 @@ impl Services {
                 _ => Vec::new(),
             }
         } else if full {
-            let current = self.store.current_state_pdus(room_id).await?;
+            let given_members = given.into_iter().flat_map(|g| g.members());
+            let people = about.iter().map(|u| u.as_str()).chain(given_members);
+            let current = self
+                .state_asked(room_id, &sel.required_state, user, people)
+                .await?;
             // Sent in full again (more state asked for): what the connection has and the
             // room lost goes as stubs here too, or it would stay with the client for good.
             if let Some(g) = stub_given {
                 let there: Vec<CurrentStateEntry> =
                     current.iter().filter_map(state_entry).collect();
-                gone = self.gone_keys(room_id, g, None, &there).await?;
+                // Only what is asked for was read, and only that gets a stub.
+                let asked: Vec<(StateEventType, String)> = g
+                    .keys()
+                    .filter(|(ty, key)| sel.required_state.matches(ty, key, user, lazy_member))
+                    .map(|(ty, key)| (StateEventType::from(ty), key.to_owned()))
+                    .collect();
+                gone = self.gone_keys(room_id, g, Some(&asked), &there).await?;
             }
             self.state_as_of(room_id, upper, current).await?
         } else if let Some(l) = lower {
@@ -2693,9 +2732,8 @@ impl Services {
             // of one resolution, and a later event tips it back to what the room's newest
             // event already had, so that "then" and "now" look the same.
             // Each answer reads every room it has up to `read_upto`, so only what was written
-            // to the state after that can differ, whatever the state groups say.
-            let noted = self.store.state_changed_since(room_id, l);
-            let (changed, removed) = self
+            // to the state after that can differ (`noted`), whatever the state groups say.
+            let (mut changed, removed) = self
                 .state_changes_and_removed(
                     room_id,
                     l,
@@ -2705,6 +2743,13 @@ impl Services {
                 )
                 .await?;
             gone = removed;
+            if let Some(asked) = &newly_asked {
+                let people = about.iter().map(|u| u.as_str());
+                let found = self.state_asked(room_id, asked, user, people).await?;
+                let known: HashSet<OwnedEventId> =
+                    changed.iter().map(|e| e.event_id().to_owned()).collect();
+                changed.extend(found.into_iter().filter(|e| !known.contains(e.event_id())));
+            }
             self.state_as_of(room_id, upper, changed).await?
         } else {
             Vec::new()
@@ -2911,6 +2956,35 @@ impl Services {
             kept.extend(self.store.get_events(&ids).await?);
         }
         Ok(kept)
+    }
+
+    /// The current state that is `asked` for, and more: what is not asked for has yet to be left
+    /// out. A room can have any number of members, so of those only the ones who are asked for are
+    /// read. `people` are those that lazy loading wants, beside `user`.
+    async fn state_asked(
+        &self,
+        room_id: &RoomId,
+        asked: &RequiredState,
+        user: &UserId,
+        people: impl Iterator<Item = &str>,
+    ) -> Result<Vec<StoredEvent>> {
+        if asked.asks_for_any_member() {
+            return Ok(self.store.current_state_pdus(room_id).await?);
+        }
+        let (mut keys, other) = asked.by_key(user);
+        if asked.loads_members_lazily() {
+            keys.extend(people.map(|u| (StateEventType::RoomMember, u.to_owned())));
+        }
+        let mut state = Vec::new();
+        if other {
+            state = self.store.current_state_pdus_but_members(room_id).await?;
+            keys.retain(|(ty, _)| *ty == StateEventType::RoomMember);
+        }
+        if !keys.is_empty() {
+            let keys: Vec<_> = keys.into_iter().collect();
+            state.append(&mut self.store.current_state_pdus_for(room_id, &keys).await?);
+        }
+        Ok(state)
     }
 
     /// The full state at a state group, as events.

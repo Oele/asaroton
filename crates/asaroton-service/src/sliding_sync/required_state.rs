@@ -5,9 +5,12 @@
 //! One list or subscription asks with one [`RequiredStateSpec`]; a room in several of them gets
 //! their union, a [`RequiredState`].
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
-use ruma::UserId;
+use ruma::{UserId, events::StateEventType};
 
 /// Which state keys a matcher covers.
 #[derive(
@@ -139,6 +142,14 @@ impl RequiredStateSpec {
             })
     }
 
+    /// Whether this asks for memberships without saying whose: more than the lazily loaded ones
+    /// and those that are named.
+    fn asks_for_any_member(&self) -> bool {
+        let narrowed = self.lazy_members && self.lazy_narrows_wildcards;
+        (self.include.iter()).any(|m| m.covers_all_members() && !(narrowed && m.ty.is_none()))
+            && !self.exclude.iter().any(StateMatcher::covers_all_members)
+    }
+
     fn is_empty(&self) -> bool {
         self.include.is_empty() && !self.lazy_members
     }
@@ -205,13 +216,13 @@ impl RequiredState {
         self.0.iter().any(|s| s.lazy_members) && !self.0.iter().any(|s| s.includes_all_members())
     }
 
-    /// Whether this asks for something `before` did not, so that the room's state is sent in
-    /// full. Specs without excludes are compared by their patterns (so that dropping a pattern
-    /// from a list is no expansion, as on the unstable endpoint), others as wholes.
-    pub fn expands(&self, before: &Self) -> bool {
+    /// What this asks for that `before` did not. Specs without excludes are compared by their
+    /// patterns (so that dropping a pattern from a list asks for nothing new, as on the unstable
+    /// endpoint), others as wholes.
+    pub(super) fn beyond(&self, before: &Self) -> Self {
         // As in most requests: nothing to look into.
         if self.0.is_subset(&before.0) {
-            return false;
+            return Self::default();
         }
         let plain = |s: &&Arc<RequiredStateSpec>| s.exclude.is_empty() && !s.lazy_narrows_wildcards;
         let mut old_include: BTreeSet<&StateMatcher> = BTreeSet::new();
@@ -220,13 +231,51 @@ impl RequiredState {
             old_include.extend(&s.include);
             old_lazy |= s.lazy_members;
         }
-        self.0.iter().any(|s| {
+        let mut out = Self::default();
+        for s in &self.0 {
             if plain(&s) {
-                s.include.iter().any(|m| !old_include.contains(m)) || (s.lazy_members && !old_lazy)
-            } else {
-                !before.0.contains(s)
+                let new = s.include.iter().filter(|m| !old_include.contains(m));
+                out.add(&Arc::new(RequiredStateSpec {
+                    include: new.cloned().collect(),
+                    lazy_members: s.lazy_members && !old_lazy,
+                    ..RequiredStateSpec::default()
+                }));
+            } else if !before.0.contains(s) {
+                out.add(s);
             }
-        })
+        }
+        out
+    }
+
+    /// Whether memberships are asked for without saying whose.
+    pub(super) fn asks_for_any_member(&self) -> bool {
+        self.0.iter().any(|s| s.asks_for_any_member())
+    }
+
+    /// The state that is asked for by its type and key, with `user`'s own membership where members
+    /// are loaded lazily; and whether other state than memberships is asked for in another way.
+    pub(super) fn by_key(&self, user: &UserId) -> (HashSet<(StateEventType, String)>, bool) {
+        let mut keys = HashSet::new();
+        let mut other = false;
+        for s in &self.0 {
+            if s.lazy_members {
+                keys.insert((StateEventType::RoomMember, user.to_string()));
+            }
+            for m in &s.include {
+                let key = match &m.key {
+                    KeyMatch::Exact(key) => key.as_str(),
+                    KeyMatch::Me => user.as_str(),
+                    KeyMatch::Any => {
+                        other |= !m.is_member_type();
+                        continue;
+                    }
+                };
+                other |= m.ty.is_none();
+                let ty = m.ty.as_deref().unwrap_or(MEMBER);
+                keys.insert((StateEventType::from(ty), key.to_owned()));
+            }
+        }
+        (keys, other)
     }
 }
 
@@ -367,16 +416,225 @@ mod tests {
         assert!(literal.matches("m.room.member", "$ME", &me, |_| false));
     }
 
+    /// A `/v4/sync` spec with patterns that leave out what is `None`.
+    fn v4(
+        include: &[(Option<&str>, Option<&str>)],
+        exclude: &[(Option<&str>, Option<&str>)],
+    ) -> RequiredStateSpec {
+        let matchers = |of: &[(Option<&str>, Option<&str>)]| {
+            of.iter()
+                .map(|(ty, key)| StateMatcher {
+                    ty: ty.map(str::to_owned),
+                    key: key.map_or(KeyMatch::Any, |k| KeyMatch::Exact(k.to_owned())),
+                })
+                .collect()
+        };
+        RequiredStateSpec {
+            include: matchers(include),
+            exclude: matchers(exclude),
+            lazy_members: false,
+            lazy_narrows_wildcards: true,
+        }
+    }
+
     #[test]
-    fn dropping_a_pattern_is_no_expansion_adding_one_is() {
+    fn only_what_was_not_asked_before_is_new() {
+        let nothing = RequiredState::default();
         let before = unstable(&[("m.room.name", ""), ("m.room.topic", "")]);
-        assert!(!unstable(&[("m.room.name", "")]).expands(&before));
-        assert!(unstable(&[("m.room.name", ""), ("m.room.avatar", "")]).expands(&before));
-        assert!(unstable(&[("m.room.name", ""), ("m.room.member", "$LAZY")]).expands(&before));
-        assert!(!RequiredState::default().expands(&before));
+        assert_eq!(unstable(&[("m.room.name", "")]).beyond(&before), nothing);
+        assert_eq!(nothing.beyond(&before), nothing);
+        assert_eq!(before.beyond(&nothing), before);
+        assert_eq!(
+            unstable(&[("m.room.name", ""), ("m.room.avatar", "")]).beyond(&before),
+            unstable(&[("m.room.avatar", "")])
+        );
+        let lazy = unstable(&[("m.room.name", ""), ("m.room.member", "$LAZY")]);
+        assert_eq!(
+            lazy.beyond(&before),
+            unstable(&[("m.room.member", "$LAZY")])
+        );
+        assert_eq!(before.beyond(&lazy), unstable(&[("m.room.topic", "")]));
         // The patterns count, not how they are spread over the specs.
         let mut spread = unstable(&[("m.room.name", "")]);
         spread.extend(&unstable(&[("m.room.topic", "")]));
-        assert!(!before.expands(&spread) && !spread.expands(&before));
+        assert_eq!(before.beyond(&spread), nothing);
+        assert_eq!(spread.beyond(&before), nothing);
+        // A spec of `/v4/sync` counts as a whole.
+        let one = Arc::new(v4(&[(Some("m.room.name"), Some(""))], &[]));
+        let two = Arc::new(v4(
+            &[(Some("m.room.name"), Some("")), (Some("org.x"), None)],
+            &[],
+        ));
+        let mut both = RequiredState::of(&one);
+        both.add(&two);
+        assert_eq!(
+            both.beyond(&RequiredState::of(&one)),
+            RequiredState::of(&two)
+        );
+        assert_eq!(RequiredState::of(&two).beyond(&both), nothing);
+    }
+
+    #[test]
+    fn what_to_read_for_what_is_asked() {
+        let me = user();
+        let read = |r: &RequiredState| {
+            let (keys, other) = r.by_key(&me);
+            let mut keys: Vec<String> =
+                keys.iter().map(|(ty, key)| format!("{ty}|{key}")).collect();
+            keys.sort();
+            (r.asks_for_any_member(), other, keys.join(" "))
+        };
+        let expected = |any: bool, other: bool, keys: &str| (any, other, keys.to_owned());
+        assert_eq!(
+            read(&unstable(&[
+                ("m.room.name", ""),
+                ("m.room.member", "$ME"),
+                ("m.room.member", "@b:x.test")
+            ])),
+            expected(
+                false,
+                false,
+                "m.room.member|@b:x.test m.room.member|@me:x.test m.room.name|"
+            )
+        );
+        assert_eq!(
+            read(&unstable(&[("m.room.member", "$LAZY"), ("org.x", "*")])),
+            expected(false, true, "m.room.member|@me:x.test")
+        );
+        assert_eq!(
+            read(&unstable(&[("m.room.member", "*")])),
+            expected(true, false, "")
+        );
+        assert!(read(&unstable(&[("*", "*"), ("m.room.member", "$LAZY")])).0);
+        // A key without a type can be that of a member as well.
+        assert_eq!(
+            read(&unstable(&[("*", "k")])),
+            expected(false, true, "m.room.member|k")
+        );
+        let of = |spec: RequiredStateSpec| read(&RequiredState::of(&Arc::new(spec)));
+        let lazy = |spec| RequiredStateSpec {
+            lazy_members: true,
+            ..spec
+        };
+        let member = Some("m.room.member");
+        assert_eq!(of(v4(&[(None, None)], &[])), expected(true, true, ""));
+        assert_eq!(
+            of(lazy(v4(&[(None, None)], &[]))),
+            expected(false, true, "m.room.member|@me:x.test")
+        );
+        assert!(of(lazy(v4(&[(None, None), (member, None)], &[]))).0);
+        assert_eq!(
+            of(v4(&[(None, None)], &[(member, None)])),
+            expected(false, true, "")
+        );
+        assert!(of(v4(&[(None, None)], &[(member, Some("@b:x.test"))])).0);
+    }
+
+    /// Specs of up to two patterns and perhaps one to exclude, for the tests below.
+    fn many_specs() -> Vec<Arc<RequiredStateSpec>> {
+        let pattern = |ty: Option<&str>, key: KeyMatch| StateMatcher {
+            ty: ty.map(str::to_owned),
+            key,
+        };
+        let exact = |key: &str| KeyMatch::Exact(key.to_owned());
+        let patterns = [
+            pattern(None, KeyMatch::Any),
+            pattern(None, exact("@b:x.test")),
+            pattern(Some(MEMBER), KeyMatch::Any),
+            pattern(Some(MEMBER), KeyMatch::Me),
+            pattern(Some(MEMBER), exact("@b:x.test")),
+            pattern(Some("org.x"), KeyMatch::Any),
+            pattern(Some("org.x"), exact("")),
+        ];
+        let some = |bits: usize| -> BTreeSet<StateMatcher> {
+            let chosen = patterns.iter().enumerate();
+            chosen
+                .filter(|(n, _)| bits >> n & 1 == 1)
+                .map(|(_, p)| p.clone())
+                .collect()
+        };
+        let mut specs = Vec::new();
+        for include in (0..1 << patterns.len()).filter(|bits: &usize| bits.count_ones() <= 2) {
+            for exclude in (0..1 << patterns.len()).filter(|bits: &usize| bits.count_ones() <= 1) {
+                for lazy_members in [false, true] {
+                    specs.push(Arc::new(RequiredStateSpec {
+                        include: some(include),
+                        exclude: some(exclude),
+                        lazy_members,
+                        lazy_narrows_wildcards: true,
+                    }));
+                    if exclude == 0 {
+                        specs.push(Arc::new(RequiredStateSpec {
+                            include: some(include),
+                            lazy_members,
+                            ..RequiredStateSpec::default()
+                        }));
+                    }
+                }
+            }
+        }
+        specs
+    }
+
+    /// State of a room in which `@lazy:x.test` is a member whom lazy loading wants.
+    const STATE: [(&str, &str); 8] = [
+        (MEMBER, "@me:x.test"),
+        (MEMBER, "@b:x.test"),
+        (MEMBER, "@lazy:x.test"),
+        (MEMBER, "@other:x.test"),
+        ("org.x", ""),
+        ("org.x", "@b:x.test"),
+        ("org.y", ""),
+        ("org.y", "@b:x.test"),
+    ];
+
+    #[test]
+    fn all_that_is_asked_for_is_read() {
+        let me = user();
+        let lazy = |u: &UserId| u.as_str() == "@lazy:x.test";
+        let mut few = 0;
+        for spec in many_specs() {
+            let asked = RequiredState::of(&spec);
+            let any = asked.asks_for_any_member();
+            let (keys, other) = asked.by_key(&me);
+            for (ty, key) in STATE {
+                // As `state_asked` reads it.
+                let read = any
+                    || (ty != MEMBER && other)
+                    || keys.contains(&(StateEventType::from(ty), key.to_owned()))
+                    || (asked.loads_members_lazily() && key == "@lazy:x.test");
+                let wanted = asked.matches(ty, key, &me, lazy);
+                assert!(read || !wanted, "{ty} {key} of {asked:?}");
+            }
+            // And nobody's membership without need.
+            let others = asked.matches(MEMBER, "@other:x.test", &me, lazy);
+            assert_eq!(any, others, "{asked:?}");
+            few += usize::from(!any);
+        }
+        assert!(few > 100);
+    }
+
+    #[test]
+    fn what_is_new_and_what_was_asked_before_are_all() {
+        let me = user();
+        let lazy = |u: &UserId| u.as_str() == "@lazy:x.test";
+        let specs = many_specs();
+        // Each with some of the others: pairs of all of them take too long.
+        for (n, spec) in specs.iter().enumerate() {
+            for other in specs.iter().skip(n % 37).step_by(37) {
+                let mut now = RequiredState::of(spec);
+                now.add(&specs[(n * 7 + 3) % specs.len()]);
+                let before = RequiredState::of(other);
+                let new = now.beyond(&before);
+                assert!(new.beyond(&now).is_empty(), "{new:?} of {now:?}");
+                for (ty, key) in STATE {
+                    let by = |r: &RequiredState| r.matches(ty, key, &me, lazy);
+                    assert!(
+                        !by(&now) || by(&before) || by(&new),
+                        "{ty} {key} of {now:?} after {before:?}"
+                    );
+                }
+            }
+        }
     }
 }
