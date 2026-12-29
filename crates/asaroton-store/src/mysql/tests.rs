@@ -495,8 +495,9 @@ async fn a_write_waits_for_its_own_row_only() {
             .unwrap();
         db.mark_media_accessed("one.test", "file", 9).await.unwrap();
         let held = db.quarantine_media("one.test", "file", Some("@op:one.test"));
-        assert!(held.await.unwrap());
-        assert!(db.quarantine_media("one.test", "file", None).await.unwrap());
+        assert_eq!(held.await.unwrap(), 1);
+        let lifted = db.quarantine_media("one.test", "file", None);
+        assert_eq!(lifted.await.unwrap(), 1);
         db.protect_media("one.test", "file", true).await.unwrap();
         db.delete_pushers_of_others(user, "app", "mine")
             .await

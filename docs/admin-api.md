@@ -72,11 +72,11 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | GET, DELETE | `media/{server}/{mediaId}` | Reads metadata or removes a stored media item. |
 | GET | `room/{room}/media` | Enumerates media references in locally retained room events. |
 | GET, DELETE | `users/{user}/media` | Inspects or removes that user's local uploads. |
-| POST | `media/quarantine/{server}/{mediaId}`, `media/unquarantine/{server}/{mediaId}` | Changes quarantine state. A file of another server can be quarantined before anybody here asked for it. |
+| POST | `media/quarantine/{server}/{mediaId}`, `media/unquarantine/{server}/{mediaId}` | Changes quarantine state. A file of another server can be quarantined before anybody here asked for it. The other files here with exactly the same content go with it, also those of other servers, except those that are protected. A file with that content that is uploaded or fetched later is in quarantine from the start: the upload is answered as always, and the log says it at `INFO`. Copies of what was quarantined before Asaroton did this are taken when the file is quarantined again. |
 | POST | `room/{room}/media/quarantine`, `quarantine_media/{room}`, `user/{user}/media/quarantine` | Applies quarantine to eligible items associated with a room or user. Of a room these are all files that its events name, wherever they do, and also those of other servers that are not here yet: they are not fetched any more. The profile pictures of its members show everywhere, so they are left out unless you add `?member_avatars=true`. What an event says in an encrypted room cannot be seen. |
 | POST | `/_asaroton/admin/v1/room/{room}/media/unquarantine` | Lifts the quarantine of the same files, also of those that were quarantined one by one, and tells how many in `num_unquarantined`. Add `?member_avatars=true` for the profile pictures of the members, which older versions quarantined with the rest. |
-| GET | `media/quarantine_changes` | Reads the local quarantine change stream. |
-| POST | `media/protect/{mediaId}`, `media/unprotect/{mediaId}` | Changes a local upload's protection. |
+| GET | `media/quarantine_changes` | Reads the local quarantine change stream. Each copy that goes along has its own entry. |
+| POST | `media/protect/{mediaId}`, `media/unprotect/{mediaId}` | Changes a local upload's protection. It is about that upload alone, not about others with the same content. |
 | POST | `media/delete`, `media/{server}/delete`, `purge_media_cache` | Removes eligible old uploads or cached remote media. |
 | GET | `event_reports`, `user_reports` | Lists stored reports. |
 | GET, DELETE | `event_reports/{id}`, `user_reports/{id}` | Reads or deletes one report. |

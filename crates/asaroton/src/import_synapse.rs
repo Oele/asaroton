@@ -1592,22 +1592,23 @@ impl Importer {
     /// Files of other servers are fetched anew when somebody asks for them, except those that an
     /// administrator put in quarantine: the record keeps them out.
     async fn quarantined_elsewhere(&self) -> anyhow::Result<()> {
-        let rows: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
-            "SELECT media_origin, media_id, quarantined_by, created_ts FROM remote_media_cache
+        let rows: Vec<(String, String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT media_origin, media_id, quarantined_by, created_ts, sha256 FROM remote_media_cache
               WHERE quarantined_by IS NOT NULL",
         )
         .fetch_all(&self.src)
         .await?;
         let mut n = 0u64;
-        for (server, media_id, actor, created) in &rows {
+        for (server, media_id, actor, created, sha256) in &rows {
             n += sqlx::query(
-                "INSERT INTO media (server_name, media_id, created_ts, uploaded_ts, quarantined, quarantine_actor)
-                 VALUES ($1, $2, $3, $3, TRUE, $4) ON CONFLICT DO NOTHING",
+                "INSERT INTO media (server_name, media_id, created_ts, uploaded_ts, quarantined, quarantine_actor, sha256)
+                 VALUES ($1, $2, $3, $3, TRUE, $4, $5) ON CONFLICT DO NOTHING",
             )
             .bind(server)
             .bind(media_id)
             .bind(created.unwrap_or(self.now))
             .bind(actor)
+            .bind(sha256)
             .execute(&self.dst)
             .await?
             .rows_affected();

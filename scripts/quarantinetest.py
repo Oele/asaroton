@@ -12,6 +12,9 @@ asked for yet. Those are not fetched afterwards. Without the quarantine they are
 should. The profile pictures of the members are left out unless they are asked for, and the
 quarantine of a room can be lifted (tracker #753).
 
+Files with the same content are in quarantine together, also one that is uploaded or fetched later,
+and come out of it together. One that is protected stays as it is (tracker #754).
+
     ASAROTON_BIN=target/debug/asaroton python3 scripts/quarantinetest.py
 """
 import json, struct, urllib.error, urllib.request, zlib
@@ -70,7 +73,7 @@ def run(hs, peers):
     check(st == 200 and body[:4] == b"\x89PNG", f"another image is not affected ({st})")
 
     # ---- the media of a room
-    _, operator = admin(hs)
+    operator_id, operator = admin(hs)
     elsewhere = Media(peers["mock"], give)
     far = peers["mock"].name
     api = "/_matrix/client/v3"
@@ -133,6 +136,41 @@ def run(hs, peers):
     st, body = fetched("unseen")
     kind = query("SELECT content_type FROM media WHERE media_id = 'unseen'")
     check(st == 200 and body == SMALL and kind == [["image/png"]], f"and has its type ({st}, {kind})")
+
+
+    # ---- the same content under other names
+    picture = png(64, 48, 11)
+    first, copy, kept = (upload(picture) for _ in range(3))
+    different = upload(png(64, 48, 12))
+    act = lambda what, mid, server=SERVER_NAME: request(hs, "POST", f"/_synapse/admin/v1/media/{what}/{server}/{mid}", {}, operator)
+    request(hs, "POST", f"/_synapse/admin/v1/media/protect/{kept}", {}, operator)
+    seen = lambda *mids: [download(mid)[0] for mid in mids]
+    changes = lambda after: request(hs, "GET", f"/_synapse/admin/v1/media/quarantine_changes?from={after}", None, operator)
+    start = changes(0)["next_batch"]
+    act("quarantine", first)
+    check(seen(first, copy, kept, different) == [404, 404, 200, 200],
+          f"a copy goes along, a protected one and another file do not ({seen(first, copy, kept, different)})")
+    late = upload(picture)
+    check(seen(late) == [404], f"one that is uploaded later is in quarantine from the start ({seen(late)})")
+    st, _ = thumb(late)
+    check(st == 404, f"and has no thumbnail ({st})")
+    asked = request(hs, "GET", f"/_synapse/admin/v1/media/{SERVER_NAME}/{late}", None, operator)["media_info"]
+    check(asked["quarantined_by"] == operator_id, f"it says by whom ({asked['quarantined_by']})")
+    listed = [(change["media_id"], change["quarantined"]) for change in changes(start)["changes"]]
+    check(listed == [(first, True), (copy, True), (late, True)], f"each has its entry in the list of changes ({listed})")
+    check(any(late in line for line in hs.log_lines("a new file is in quarantine")), "and the log says why")
+    status, _ = hs.req("POST", f"/_synapse/admin/v1/media/quarantine/{SERVER_NAME}/{kept}", {}, operator)
+    check(status == 400 and seen(kept) == [200], f"the protected one is refused ({status})")
+    act("unquarantine", copy)
+    check(seen(first, copy, kept, late) == [200] * 4, f"they come out of it together ({seen(first, copy, kept, late)})")
+
+    # One of another server with the content of a file here, and the reverse.
+    same = upload(SMALL)
+    act("quarantine", same)
+    answers = [fetched("other")[0], fetched("other")[0], fetched("smile")[0]]
+    check(answers == [404] * 3, f"what is fetched with that content is not shown either ({answers})")
+    act("unquarantine", "other", far)
+    check(seen(same) == [200] and fetched("other")[0] == 200, "until the quarantine is lifted from one of them")
 
 
 if __name__ == "__main__":

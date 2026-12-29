@@ -397,6 +397,7 @@ impl Services {
             remove_unrecorded(&self.store, &server, &media_id, &path).await;
             return Err(e.into());
         }
+        hold_known_content(&self.store, &info).await?;
         if let Some(day) = of_day {
             day.stored();
         }
@@ -431,12 +432,16 @@ impl Services {
                 Ok((size, sha256)) => {
                     info.size = Some(size);
                     info.sha256 = Some(sha256);
-                    match store.create_media(&info).await {
+                    let recorded = match store.create_media(&info).await {
                         // One whose file was gone, or that was fetched twice at once.
                         Err(asaroton_store::Error::AlreadyExists(_)) => {
                             record_new_file(&store, &info).await
                         }
                         created => created.map_err(Error::from),
+                    };
+                    match recorded {
+                        Ok(()) => hold_known_content(&store, &info).await,
+                        failed => failed,
                     }
                 }
                 Err(e) => Err(e),
@@ -909,6 +914,15 @@ impl Services {
                 tracing::warn!(%server_name, media_id, error = %e, "could not cache remote media");
             }
         }
+        let (bytes, content) = tokio::task::spawn_blocking(move || {
+            let content = hex::encode(Sha256::digest(&bytes));
+            (bytes, content)
+        })
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?;
+        if self.store.content_in_quarantine(&content).await? {
+            return Err(Error::not_found("Media not found."));
+        }
         let file = MediaFile {
             bytes,
             content_type,
@@ -1153,6 +1167,23 @@ fn is_whole(info: &MediaInfo, len: u64) -> bool {
         );
     }
     whole
+}
+
+/// A new file with the content of one that an administrator put in quarantine is there too, from
+/// the start.
+async fn hold_known_content(store: &asaroton_store::DynStore, file: &MediaInfo) -> Result<()> {
+    let (server, id) = (file.server_name.as_str(), file.media_id.as_str());
+    if let Some(content) = &file.sha256
+        && store.hold_known_content(server, id, content).await?
+    {
+        tracing::info!(
+            server_name = server,
+            media_id = id,
+            user_id = file.user_id.as_ref().map(tracing::field::display),
+            "a new file is in quarantine, since it has the content of one that is"
+        );
+    }
+    Ok(())
 }
 
 /// Records the size and the hash of a file that was fetched again, and its type and name when they

@@ -338,7 +338,7 @@ async fn change_quarantine(
         .store
         .quarantine_media(server, id, quarantine.then(|| sender.user_id.as_str()))
         .await?;
-    if !changed && media_info(s, server, id).await?.quarantined != quarantine {
+    if changed == 0 && media_info(s, server, id).await?.quarantined != quarantine {
         return Err(Error::invalid_param(
             "The requested quarantine state is blocked by media protection.",
         ));
@@ -471,12 +471,10 @@ async fn quarantine_user(
     )
     .await?
     {
-        if s.store
+        n += s
+            .store
             .quarantine_media(&m.origin, &m.id, Some(a.user_id.as_str()))
-            .await?
-        {
-            n += 1;
-        }
+            .await?;
     }
     Ok(Json(json!({"num_quarantined":n})))
 }
@@ -570,12 +568,10 @@ async fn quarantine_room(
     for mxc in links {
         if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts() {
             s.note_remote_media(o, m).await?;
-            if s.store
+            n += s
+                .store
                 .quarantine_media(o.as_str(), m, Some(a.user_id.as_str()))
-                .await?
-            {
-                n += 1;
-            }
+                .await?;
         }
     }
     Ok(Json(json!({"num_quarantined":n})))
@@ -589,10 +585,8 @@ async fn unquarantine_room(
     require_admin(&s, &h).await?;
     let mut n = 0;
     for mxc in room_files(&s, &parse_room(&id)?, which.member_avatars).await? {
-        if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts()
-            && s.store.quarantine_media(o.as_str(), m, None).await?
-        {
-            n += 1;
+        if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts() {
+            n += s.store.quarantine_media(o.as_str(), m, None).await?;
         }
     }
     Ok(Json(json!({"num_unquarantined":n})))
