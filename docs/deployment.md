@@ -641,6 +641,11 @@ administration API shows none and finds nobody by them: look them up in MAS.
   brings in those that wait. When none comes, Asaroton asks for them again by itself, at the times
   given above: for the last twenty that a server sent for a room, as these bring in the ones
   before them.
+  What was left out because its server does not answer for its keys is looked at again as after a
+  join (see below), for the last four gaps of a room. What can be checked then comes into the room
+  with an event of a user of this server that clients do not show, if it holds against what the
+  room has by then: a ban does, unless it was taken back, and a topic that is older than the one
+  that is there does not.
 - Once, from ten minutes after the first start of the version that brings it, Asaroton compares
   the state of each room that it shares with other servers with what one of them has: the state
   before an event which that server sent itself. It asks about one room at a time, with ten
