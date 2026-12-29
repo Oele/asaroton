@@ -209,7 +209,7 @@ fn interfaces() -> Vec<IpRange> {
         let v4 = of.as_sockaddr_in().map(|v4| IpAddr::V4(v4.ip()));
         v4.or_else(|| of.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
     };
-    found
+    let found = found
         .filter_map(|interface| {
             let network = address(interface.address)?;
             let prefix = match address(interface.netmask) {
@@ -222,7 +222,40 @@ fn interfaces() -> Vec<IpRange> {
             let prefix = if prefix == 0 { whole } else { prefix };
             Some(IpRange { network, prefix })
         })
-        .collect()
+        .collect();
+    // There is none without IPv6, and on another system than Linux.
+    let routes = std::fs::read_to_string("/proc/self/net/ipv6_route").unwrap_or_default();
+    on_their_links(found, &routes)
+}
+
+/// Gives each IPv6 address the network that it is in by the routes, if that is larger. `DHCPv6`
+/// hands out a single address, and who else is on the link is said by the router apart from it.
+/// `routes` is what Linux has in `/proc/net/ipv6_route`.
+fn on_their_links(mut addresses: Vec<IpRange>, routes: &str) -> Vec<IpRange> {
+    const UP: u32 = 0x1;
+    const GATEWAY: u32 = 0x2;
+    const REJECT: u32 = 0x200;
+    /// The size of a link's network. A larger one is no link: so a tunnel gets all there is.
+    const LINK: u32 = 64;
+    let links = routes.lines().filter_map(|route| {
+        let mut fields = route.split_ascii_whitespace();
+        let network = u128::from_str_radix(fields.next()?, 16).ok()?;
+        let prefix = u32::from_str_radix(fields.next()?, 16).ok()?;
+        let flags = u32::from_str_radix(fields.nth(6)?, 16).ok()?;
+        let on_link = flags & (UP | GATEWAY | REJECT) == UP && prefix >= LINK;
+        on_link.then(|| IpRange {
+            network: IpAddr::V6(network.into()),
+            prefix,
+        })
+    });
+    for link in links {
+        for own in &mut addresses {
+            if link.contains(own.network) {
+                own.prefix = own.prefix.min(link.prefix);
+            }
+        }
+    }
+    addresses
 }
 
 /// Whose web servers a URL may lead to among the public IPv6 addresses near this server.
@@ -741,6 +774,36 @@ mod tests {
             assert_eq!(none.refusal(to), None);
         }
         assert_eq!(refusal(&none, &url("http://93.184.217.1:8008/")), None);
+    }
+
+    #[test]
+    fn a_single_address_is_on_the_network_that_the_routes_say() {
+        const NO_HOP: &str = "00000000000000000000000000000000";
+        let route = |to: &str, prefix: &str, hop: &str, flags: &str| {
+            format!("{to} {prefix} {NO_HOP} 00 {hop} 00000400 00000001 00000000 {flags}     eth0\n")
+        };
+        let own = "2a001450400e00010000000000000025";
+        let alone = route(own, "80", NO_HOP, "00000001");
+        let there = |routes: String| {
+            let found = on_their_links(ranges(&["2a00:1450:400e:1::25/128", "::1"]), &routes);
+            found.iter().map(|own| own.prefix).collect::<Vec<_>>()
+        };
+        // What a router says of its link, beside the address that it gave out.
+        let link = |flags, hop| route("2a001450400e00010000000000000000", "40", hop, flags);
+        assert_eq!(there(alone.clone() + &link("00000001", NO_HOP)), [64, 128]);
+        for elsewhere in [
+            String::new(),
+            "nonsense\n".to_owned(),
+            alone,
+            // By way of a router, and closed.
+            link("00000003", "fe800000000000000000000000000001"),
+            link("00200200", NO_HOP),
+            // Another network, and all of the internet into a tunnel.
+            route("2a001450400e00020000000000000000", "40", NO_HOP, "00000001"),
+            route("20000000000000000000000000000000", "03", NO_HOP, "00000001"),
+        ] {
+            assert_eq!(there(elsewhere.clone()), [128, 128], "{elsewhere}");
+        }
     }
 
     #[test]

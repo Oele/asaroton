@@ -248,9 +248,10 @@ pub struct FederationConfig {
     /// exempt, for example a push gateway on the local network: `["192.168.2.0/24"]`. The
     /// servers in `insecure_http_servers` are exempt as well.
     ///
-    /// This host and others on the networks of its interfaces can have public addresses.
-    /// Previews, push gateways and media redirects reach ports 80 and 443 alone there, and
-    /// nothing at the IPv6 addresses of the others. A range here exempts from that too.
+    /// This host and others on the networks of its interfaces, as their addresses and the routes
+    /// have them, can have public addresses. Previews, push gateways and media redirects reach
+    /// ports 80 and 443 alone there, and nothing at the IPv6 addresses of the others. A range here
+    /// exempts from that too.
     #[serde(default)]
     pub allowed_internal_ranges: Vec<String>,
     /// Address ranges (CIDR) that none of these may lead to, other homeservers included: public

@@ -780,7 +780,9 @@ administration API shows none and finds nobody by them: look them up in MAS.
   listed in `federation.insecure_http_servers` (test servers) are exempt. Application
   services are configured by the operator and are not affected.
 - The host of the server can have public addresses, and so can its neighbours: the other hosts
-  on the networks of its interfaces, which are read for each request. URL previews, push
+  on the networks of its interfaces, which are read for each request. An address from DHCPv6 comes
+  without its network, and there the routes of Linux say what is on the same link. If they do not,
+  nobody counts as a neighbour; a range in `denied_ranges` closes it then. URL previews, push
   gateways and media redirects lead to the host itself only on ports 80 and 443, so that a site
   on it has its previews. The same goes for neighbours with a public IPv4 address, which with a
   hosting company are often the servers of other customers. They lead to no neighbour's IPv6
