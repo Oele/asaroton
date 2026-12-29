@@ -136,11 +136,11 @@ async fn device_grant_replacement_and_admin_refresh_follow_current_account_polic
     let user = device.user_id;
     let id = device.device_id;
     db.create_device(user, id, Some("Terminal")).await.unwrap();
-    db.create_oauth_device_session(session("old-a", "old-r"), client, "read", Some(0))
+    db.create_oauth_device_session(session("old-a", "old-r"), client, "read", 0)
         .await
         .unwrap();
     assert!(matches!(
-        db.create_oauth_device_session(session("wrong", "wrong-r"), client, "read", Some(1))
+        db.create_oauth_device_session(session("wrong", "wrong-r"), client, "read", 1)
             .await,
         Err(Error::StalePasswordCredential)
     ));
@@ -151,7 +151,7 @@ async fn device_grant_replacement_and_admin_refresh_follow_current_account_polic
             .unwrap()
     );
     assert_eq!(
-        db.create_admin_oauth_device_session(device, client, OAUTH_ADMIN_SCOPE, Some(0), &trusted)
+        db.create_admin_oauth_device_session(device, client, OAUTH_ADMIN_SCOPE, 0, &trusted)
             .await
             .unwrap(),
         ["old-a"]
@@ -279,4 +279,18 @@ async fn directly_issued_token_pairs_check_grants_expiry_and_account_state() {
         .await,
         Err(Error::AccountDeactivated)
     ));
+}
+
+#[path = "fixtures/credential_version.rs"]
+mod credential_version;
+
+#[tokio::test]
+async fn an_approval_holds_for_the_credentials_it_was_given_with() {
+    let (_dir, url, store) = open().await;
+    let other = SqliteStore::connect(&url).await.unwrap();
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    credential_version::check(&store, &other, async |sql| {
+        sqlx::raw_sql(sql).execute(&mut raw).await.unwrap();
+    })
+    .await;
 }

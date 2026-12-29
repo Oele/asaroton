@@ -67,12 +67,13 @@ impl MySqlStore {
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
     ) -> Result<Vec<String>> {
         if has_oauth_admin_scope(scope) {
             return Err(Error::AdminGrantDenied);
         }
-        self.issue_session(session, credential_version, None, Some((client_id, scope)))
+        let grant = Some((client_id, scope));
+        self.issue_session(session, Some(credential_version), None, grant)
             .await
     }
 
@@ -99,7 +100,7 @@ impl MySqlStore {
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
         trusted_clients: &[String],
     ) -> Result<Vec<String>> {
         if !trusted_client(client_id, trusted_clients)
@@ -108,7 +109,8 @@ impl MySqlStore {
         {
             return Err(Error::AdminGrantDenied);
         }
-        self.issue_session(session, credential_version, None, Some((client_id, scope)))
+        let grant = Some((client_id, scope));
+        self.issue_session(session, Some(credential_version), None, grant)
             .await
     }
 

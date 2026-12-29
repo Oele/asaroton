@@ -719,8 +719,8 @@ impl Services {
         self.finish_session(session, revoked)
     }
 
-    /// Issue the OAuth grant for a device and retire its previous tokens together.
-    /// A versioned grant carries the credential version recorded at sign-in.
+    /// Issue the OAuth grant for a device and retire its previous tokens together, if the account
+    /// still has the credential version recorded at sign-in.
     pub async fn create_oauth_session(
         &self,
         user_id: &UserId,
@@ -728,7 +728,7 @@ impl Services {
         display_name: Option<&str>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
     ) -> Result<Session> {
         self.refuse_servers_own(user_id).await?;
         self.auth.remaining_account_validity(user_id).await?;
@@ -754,7 +754,7 @@ impl Services {
         display_name: Option<&str>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
     ) -> Result<Session> {
         self.refuse_servers_own(user_id).await?;
         self.auth.remaining_account_validity(user_id).await?;
@@ -874,7 +874,7 @@ impl Services {
         Ok(())
     }
 
-    /// Invalidate every session of the user.
+    /// Invalidate every session of the user, those of the sign-in pages included.
     pub async fn logout_all(&self, user_id: &UserId) -> Result<()> {
         self.sign_out(user_id, SignOut::default()).await
     }

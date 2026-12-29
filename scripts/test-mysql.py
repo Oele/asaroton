@@ -66,6 +66,7 @@ STORE_TESTS = {
     "mysql::search::tests::event_search_survives_upgrade_and_restore": ("search", True),
     "mysql::search_index::tests::legacy_search_documents_and_backfill_survive_reopen": ("search_index", True),
     "mysql::session_refresh::tests::rotation_retries_and_acknowledgement_are_atomic": ("refresh", False),
+    "mysql::sessions::tests::an_approval_holds_for_the_credentials_it_was_given_with": ("credential_version", False),
     "mysql::sessions::tests::classic_sessions_are_atomic_and_survive_reopen": ("sessions", False),
     "mysql::sessions::tests::oauth_sessions_survive_reopen": ("oauth_sessions", True),
     "mysql::state::tests::a_whole_state_is_stored_as_it_was_row_by_row": ("whole_state", False),

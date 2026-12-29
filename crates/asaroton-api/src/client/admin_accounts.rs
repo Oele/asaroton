@@ -687,7 +687,7 @@ async fn external_id(
     respond(
         async {
             require_admin(&s, &h).await?;
-            let (user, _) = s
+            let (user, ..) = s
                 .store
                 .external_identity_owner(&provider, &subject, false)
                 .await?

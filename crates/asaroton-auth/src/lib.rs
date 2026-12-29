@@ -690,7 +690,7 @@ mod tests {
                 },
                 &clients[0],
                 &scope,
-                None,
+                0,
                 &clients,
             )
             .await

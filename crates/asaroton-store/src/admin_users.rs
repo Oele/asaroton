@@ -189,7 +189,7 @@ impl Listing {
         };
         format!("SELECT {id} AS user_id, {NAME} AS display_name, {AVATAR} AS avatar_url,
             u.is_admin, u.is_guest, u.is_deactivated, u.is_locked, u.is_suspended,
-            u.appservice_id, u.created_ts, u.profile_fields, t.kind AS user_type,
+            u.appservice_id, u.created_ts, u.credential_version, u.profile_fields, t.kind AS user_type,
             (SELECT MAX(d.last_seen_ts) FROM devices d WHERE {device} AND NOT d.hidden) AS last_seen_ts,
             CAST(CASE WHEN EXISTS (SELECT 1 FROM erased_users e WHERE {erased}) THEN 1 ELSE 0 END AS {integer}) AS erased,
             CAST(CASE WHEN EXISTS (SELECT 1 FROM admin_shadow_bans b WHERE {shadow}) THEN 1 ELSE 0 END AS {integer}) AS shadow_banned,

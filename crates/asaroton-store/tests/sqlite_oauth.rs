@@ -175,7 +175,7 @@ async fn identity_links_follow_the_exact_owner_account_and_credential_revision()
             .lookup_external_identity("Issuer", "subject")
             .await
             .unwrap(),
-        Some((owner.to_owned(), None))
+        Some((owner.to_owned(), None, 1))
     );
     assert_eq!(
         store.linked_external_identities(owner).await.unwrap(),

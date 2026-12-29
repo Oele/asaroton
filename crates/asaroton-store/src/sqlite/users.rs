@@ -308,7 +308,7 @@ impl UserStore for SqliteStore {
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
     ) -> Result<Vec<String>> {
         Self::create_oauth_device_session(self, session, client_id, scope, credential_version).await
     }
@@ -327,7 +327,7 @@ impl UserStore for SqliteStore {
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
         trusted_clients: &[String],
     ) -> Result<Vec<String>> {
         Self::create_admin_oauth_device_session(

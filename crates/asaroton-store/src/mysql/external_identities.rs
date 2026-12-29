@@ -38,13 +38,14 @@ impl ExternalIdentityStore for MySqlStore {
         issuer: &str,
         subject: &str,
         active_only: bool,
-    ) -> Result<Option<(OwnedUserId, Option<String>)>> {
+    ) -> Result<Option<(OwnedUserId, Option<String>, i64)>> {
         let issuer = issuer.as_bytes();
         let subject = subject.as_bytes();
-        let row: Option<(String, Option<String>)> = sqlx::query_as(concat!(
+        let row: Option<(String, Option<String>, i64)> = sqlx::query_as(concat!(
             "SELECT CONVERT(u.user_id USING utf8mb4),",
             name_sql!("u.display_name"),
-            " FROM external_oidc_identities i JOIN users u ON u.id=i.user_pk
+            ", u.credential_version
+             FROM external_oidc_identities i JOIN users u ON u.id=i.user_pk
              WHERE i.issuer_hash=UNHEX(SHA2(?,256)) AND i.issuer=?
                AND i.subject_hash=UNHEX(SHA2(?,256)) AND i.subject=?
                AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked))"
@@ -56,9 +57,9 @@ impl ExternalIdentityStore for MySqlStore {
         .bind(active_only)
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|(user, display_name)| {
+        row.map(|(user, display_name, version)| {
             let user = OwnedUserId::try_from(user).map_err(|e| Error::Corrupt(e.to_string()))?;
-            Ok((user, display_name))
+            Ok((user, display_name, version))
         })
         .transpose()
     }

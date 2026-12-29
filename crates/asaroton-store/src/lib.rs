@@ -291,7 +291,7 @@ pub trait UserStore:
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
     ) -> Result<Vec<String>>;
     /// Check consent eligibility for an active administrator and trusted OAuth client.
     async fn oauth_admin_client_allowed(
@@ -306,7 +306,7 @@ pub trait UserStore:
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
         trusted_clients: &[String],
     ) -> Result<Vec<String>>;
     /// Recheck the bearer and account in one snapshot. A matching session survives loss
@@ -2119,16 +2119,17 @@ pub trait ExternalIdentityStore: Send + Sync {
         &self,
         issuer: &str,
         subject: &str,
-    ) -> Result<Option<(OwnedUserId, Option<String>)>> {
+    ) -> Result<Option<(OwnedUserId, Option<String>, i64)>> {
         self.external_identity_owner(issuer, subject, true).await
     }
+    /// The account, its display name and its credential version, in one snapshot with the link.
     /// Operator inspection includes retained bindings of locked accounts.
     async fn external_identity_owner(
         &self,
         issuer: &str,
         subject: &str,
         active_only: bool,
-    ) -> Result<Option<(OwnedUserId, Option<String>)>>;
+    ) -> Result<Option<(OwnedUserId, Option<String>, i64)>>;
     async fn linked_external_identities(&self, user: &UserId) -> Result<Vec<(String, String)>> {
         self.external_identities_for(user, true).await
     }

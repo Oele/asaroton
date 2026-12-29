@@ -428,6 +428,7 @@ mod tests {
             is_suspended: false,
             appservice_id: None,
             created_ts: 0,
+            credential_version: 0,
             profile_fields: serde_json::Map::new(),
         };
         assert_eq!(profile_size(&user), r#"{"displayname":"Zoë \"Z\""}"#.len());

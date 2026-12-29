@@ -110,7 +110,7 @@ async fn competing(db: &MySqlStore, peer: &MySqlStore) -> Result<()> {
     assert!(db.link_external_identity(bob(), ISSUER, SHARED, 0).await?);
     assert_eq!(
         peer.lookup_external_identity(ISSUER, SHARED).await?,
-        Some((bob().to_owned(), None))
+        Some((bob().to_owned(), None, 0))
     );
     Ok(())
 }
@@ -145,7 +145,7 @@ async fn lifecycle(db: &MySqlStore, peer: &MySqlStore) -> Result<()> {
     );
     assert_eq!(
         peer.external_identity_owner(ISSUER, "old", false).await?,
-        Some((retired().to_owned(), None))
+        Some((retired().to_owned(), None, 1))
     );
     assert!(
         !peer
@@ -160,7 +160,7 @@ async fn lifecycle(db: &MySqlStore, peer: &MySqlStore) -> Result<()> {
     db.set_locked(retired(), false).await?;
     assert_eq!(
         peer.lookup_external_identity(ISSUER, "old").await?,
-        Some((retired().to_owned(), None))
+        Some((retired().to_owned(), None, 1))
     );
 
     // Both changes are legal in either order. Deactivation always frees the
@@ -191,7 +191,7 @@ async fn lifecycle(db: &MySqlStore, peer: &MySqlStore) -> Result<()> {
     tx.rollback().await?;
     assert_eq!(
         peer.lookup_external_identity(ISSUER, SHARED).await?,
-        Some((bob().to_owned(), None))
+        Some((bob().to_owned(), None, 0))
     );
     Ok(())
 }
@@ -233,7 +233,7 @@ async fn verify(db: &MySqlStore) -> Result<()> {
     for (issuer, subject) in expected {
         assert_eq!(
             db.lookup_external_identity(&issuer, &subject).await?,
-            Some((alice().to_owned(), Some("Alice 🌙".into())))
+            Some((alice().to_owned(), Some("Alice 🌙".into()), 0))
         );
     }
     assert_eq!(
@@ -242,7 +242,7 @@ async fn verify(db: &MySqlStore) -> Result<()> {
     );
     assert_eq!(
         db.lookup_external_identity(ISSUER, SHARED).await?,
-        Some((bob().to_owned(), None))
+        Some((bob().to_owned(), None, 0))
     );
     assert_eq!(db.linked_external_identities(retired()).await?, []);
     assert_eq!(

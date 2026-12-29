@@ -49,6 +49,9 @@ pub struct User {
     pub is_suspended: bool,
     pub appservice_id: Option<String>,
     pub created_ts: Ts,
+    /// Goes up with every new password, with a deactivation and with a sign-out of every device.
+    /// What was approved with an earlier one holds no longer.
+    pub credential_version: i64,
     /// Custom profile fields (anything besides `displayname` and `avatar_url`).
     pub profile_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -118,7 +121,8 @@ pub struct DeletedDevices {
     pub at: Option<i64>,
 }
 
-/// How a user is signed out of every device, or of every other one.
+/// How a user is signed out of every device, or of every other one. The credential version goes
+/// up with it, so that it ends the browser sessions of the sign-in pages too.
 #[derive(Clone, Debug, Default)]
 pub struct SignOut {
     /// It stays, with its sessions.

@@ -70,7 +70,7 @@ pub(super) async fn issue(db: &dyn UserStore) {
             ),
             CLIENT,
             "openid",
-            Some(0)
+            0
         )
         .await
         .unwrap(),
@@ -82,7 +82,7 @@ pub(super) async fn issue(db: &dyn UserStore) {
             session(user, device, None, "bogus", None),
             CLIENT,
             OAUTH_ADMIN_SCOPE,
-            None
+            0
         )
         .await,
         Err(Error::AdminGrantDenied)
@@ -102,7 +102,7 @@ pub(super) async fn issue(db: &dyn UserStore) {
             session(user, device, None, "no-refresh", None),
             CLIENT,
             OAUTH_ADMIN_SCOPE,
-            None,
+            0,
             &trusted
         )
         .await,
@@ -113,7 +113,7 @@ pub(super) async fn issue(db: &dyn UserStore) {
             session(user, device, Some("admin"), "admin-a", Some("admin-r")),
             CLIENT,
             OAUTH_ADMIN_SCOPE,
-            Some(0),
+            0,
             &trusted
         )
         .await
@@ -137,7 +137,7 @@ pub(super) async fn issue(db: &dyn UserStore) {
             session(user, device, Some("lost"), "occupied", Some("lost-r")),
             CLIENT,
             "openid",
-            None
+            0
         )
         .await
         .unwrap_err()

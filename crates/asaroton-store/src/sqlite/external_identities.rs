@@ -13,11 +13,12 @@ impl ExternalIdentityStore for SqliteStore {
         issuer: &str,
         subject: &str,
         active_only: bool,
-    ) -> Result<Option<(OwnedUserId, Option<String>)>> {
-        let row: Option<(String, Option<String>)> = sqlx::query_as(concat!(
+    ) -> Result<Option<(OwnedUserId, Option<String>, i64)>> {
+        let row: Option<(String, Option<String>, i64)> = sqlx::query_as(concat!(
             "SELECT u.user_id, ",
             name_sql!("u.display_name"),
-            " FROM external_oidc_identities i JOIN users u USING (user_id)
+            ", u.credential_version
+             FROM external_oidc_identities i JOIN users u USING (user_id)
              WHERE i.issuer = ? AND i.subject = ?
                AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked))"
         ))
@@ -26,9 +27,9 @@ impl ExternalIdentityStore for SqliteStore {
         .bind(active_only)
         .fetch_optional(&self.readers)
         .await?;
-        row.map(|(id, name)| {
+        row.map(|(id, name, version)| {
             let user = OwnedUserId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))?;
-            Ok((user, name))
+            Ok((user, name, version))
         })
         .transpose()
     }

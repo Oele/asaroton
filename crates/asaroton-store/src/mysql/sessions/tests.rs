@@ -263,3 +263,21 @@ async fn oauth_sessions_survive_reopen() {
     oauth::verify(&reader).await;
     reader.close().await;
 }
+
+#[path = "../../../tests/fixtures/credential_version.rs"]
+mod credential_version;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_credential_version_test"]
+async fn an_approval_holds_for_the_credentials_it_was_given_with() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    let other = MySqlStore::connect(&url, 2).await.unwrap();
+    let mut raw = MySqlConnection::connect(&url).await.unwrap();
+    credential_version::check(&db, &other, async |sql| {
+        sqlx::raw_sql(sql).execute(&mut raw).await.unwrap();
+    })
+    .await;
+    db.close().await;
+    other.close().await;
+}

@@ -1286,7 +1286,7 @@ mod external_identities {
         assert!(!unlink(bob, bob_revision).await.unwrap());
         assert_eq!(
             lookup().await.unwrap(),
-            Some((alice.to_owned(), Some("alice".to_owned())))
+            Some((alice.to_owned(), Some("alice".to_owned()), revision))
         );
 
         let other_issuer = "https://id.example.org/people";
@@ -1398,7 +1398,7 @@ mod external_identities {
         .unwrap();
         assert_ne!(a, b);
         let (winner, other) = if a { (alice, bob) } else { (bob, alice) };
-        let (user, _) = store
+        let (user, ..) = store
             .lookup_external_identity(ISSUER, SUBJECT)
             .await
             .unwrap()
@@ -4333,7 +4333,7 @@ async fn oauth_and_classic_grants_follow_their_own_tokens(pool: PgPool) {
             session(device_id!("TABLET"), "oauth-access", "oauth-refresh"),
             "reader",
             scope,
-            None,
+            0,
         )
         .await
         .unwrap();
@@ -4458,40 +4458,40 @@ mod trusted_admin_oauth {
         };
         assert!(!allow(CLIENT).await.unwrap());
         assert!(matches!(
-            issue(CLIENT, SCOPE, None).await,
+            issue(CLIENT, SCOPE, 0).await,
             Err(Error::AdminGrantDenied)
         ));
         store.set_admin(alice, true).await.unwrap();
         assert!(allow(CLIENT).await.unwrap());
         assert!(!allow("Operator").await.unwrap());
         assert!(matches!(
-            issue("other", SCOPE, None).await,
+            issue("other", SCOPE, 0).await,
             Err(Error::AdminGrantDenied)
         ));
         assert!(matches!(
-            issue(CLIENT, ORDINARY, None).await,
+            issue(CLIENT, ORDINARY, 0).await,
             Err(Error::AdminGrantDenied)
         ));
         assert!(matches!(
-            issue(CLIENT, SCOPE, Some(99)).await,
+            issue(CLIENT, SCOPE, 99).await,
             Err(Error::StalePasswordCredential)
         ));
         assert!(matches!(
             store
-                .create_oauth_device_session(session("other-a", "other-r"), CLIENT, SCOPE, None)
+                .create_oauth_device_session(session("other-a", "other-r"), CLIENT, SCOPE, 0)
                 .await,
             Err(Error::AdminGrantDenied)
         ));
         store.set_suspended(alice, true).await.unwrap();
         assert!(!allow(CLIENT).await.unwrap());
         assert!(matches!(
-            issue(CLIENT, SCOPE, None).await,
+            issue(CLIENT, SCOPE, 0).await,
             Err(Error::AdminGrantDenied)
         ));
         store.set_suspended(alice, false).await.unwrap();
         store.set_locked(alice, true).await.unwrap();
         assert!(matches!(
-            issue(CLIENT, SCOPE, None).await,
+            issue(CLIENT, SCOPE, 0).await,
             Err(Error::AdminGrantDenied)
         ));
         store.set_locked(alice, false).await.unwrap();
@@ -4515,7 +4515,7 @@ mod trusted_admin_oauth {
             Err(Error::AdminGrantDenied)
         ));
 
-        assert_eq!(issue(CLIENT, SCOPE, Some(0)).await.unwrap(), ["access0"]);
+        assert_eq!(issue(CLIENT, SCOPE, 0).await.unwrap(), ["access0"]);
         assert_token_pair_grant(&store, "admin-a", "admin-r", &grant).await;
         assert!(store.get_refresh_token("refresh0").await.unwrap().is_none());
     }
@@ -4552,7 +4552,7 @@ mod trusted_admin_oauth {
                 session("admin-a", "admin-r"),
                 CLIENT,
                 SCOPE,
-                None,
+                0,
                 &trusted,
             )
             .await
@@ -4712,7 +4712,7 @@ mod trusted_admin_oauth {
                 session("admin-a", "admin-r"),
                 CLIENT,
                 SCOPE,
-                None,
+                0,
                 &trusted,
             )
             .await
@@ -4806,7 +4806,7 @@ mod trusted_admin_oauth {
             session("admin-a", "admin-r"),
             CLIENT,
             SCOPE,
-            None,
+            0,
             &trusted,
         );
         tokio::select! {
@@ -5082,7 +5082,7 @@ async fn oauth_device_session_replaces_credentials_and_grant_together(pool: PgPo
             session(Some("Alice's tablet"), "first-access", "first-refresh"),
             "first-client",
             "read",
-            None,
+            0,
         )
         .await
         .unwrap();
@@ -5102,7 +5102,7 @@ async fn oauth_device_session_replaces_credentials_and_grant_together(pool: PgPo
                 session(Some("Renamed tablet"), "access0", "unused-refresh"),
                 "next-client",
                 "write",
-                None,
+                0,
             )
             .await
             .is_err()
@@ -5142,7 +5142,7 @@ async fn oauth_device_session_replaces_credentials_and_grant_together(pool: PgPo
             session(None, "next-access", "next-refresh"),
             "next-client",
             "write",
-            None,
+            0,
         )
         .await
         .unwrap();
@@ -5235,18 +5235,18 @@ async fn oauth_device_session_checks_version_for_passwordless_accounts(pool: PgP
     let current = version().await.unwrap();
     assert_ne!(current, previous);
     assert!(
-        grant(Some(current), "first-access", "first-refresh")
+        grant(current, "first-access", "first-refresh")
             .await
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
-        grant(Some(previous), "new-access", "new-refresh").await,
+        grant(previous, "new-access", "new-refresh").await,
         Err(Error::StalePasswordCredential)
     ));
     store.set_locked(alice, true).await.unwrap();
     assert!(matches!(
-        grant(None, "new-access", "new-refresh").await,
+        grant(current, "new-access", "new-refresh").await,
         Err(Error::AccountLocked)
     ));
     assert!(
@@ -5265,7 +5265,7 @@ async fn oauth_device_session_checks_version_for_passwordless_accounts(pool: PgP
     );
     store.deactivate_account(alice, false, &[]).await.unwrap();
     assert!(matches!(
-        grant(None, "new-access", "new-refresh").await,
+        grant(current, "new-access", "new-refresh").await,
         Err(Error::AccountDeactivated)
     ));
 }
@@ -5290,7 +5290,7 @@ async fn oauth_device_session_concurrent_grants_leave_one_matching_pair(pool: Pg
             },
             client,
             scope,
-            None,
+            0,
         )
     };
     let (a, b) = tokio::try_join!(
@@ -5935,6 +5935,22 @@ include!("fixtures/deactivation.rs");
 #[sqlx::test(migrations = "./migrations")]
 async fn a_deactivation_notes_what_is_left_to_do(pool: PgPool) {
     check_departures(&PostgresStore::from_pool(pool)).await;
+}
+
+#[path = "fixtures/credential_version.rs"]
+mod credential_version;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_approval_holds_for_the_credentials_it_was_given_with(pool: PgPool) {
+    use sqlx::{Connection, PgConnection};
+
+    let options = pool.connect_options();
+    let mut raw = PgConnection::connect_with(&options).await.unwrap();
+    let other = PostgresStore::from_pool(pool.clone());
+    credential_version::check(&PostgresStore::from_pool(pool), &other, async |sql| {
+        sqlx::raw_sql(sql).execute(&mut raw).await.unwrap();
+    })
+    .await;
 }
 
 include!("fixtures/discovery.rs");

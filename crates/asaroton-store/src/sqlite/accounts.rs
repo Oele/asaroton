@@ -401,6 +401,13 @@ impl SqliteStore {
             .bind(&password.keep_token)
             .execute(&mut *tx)
             .await?;
+        } else {
+            sqlx::query(
+                "UPDATE users SET credential_version = credential_version + 1 WHERE user_id = ?",
+            )
+            .bind(user.as_str())
+            .execute(&mut *tx)
+            .await?;
         }
         let gone = record_news_of_deleted(&mut tx, user, found, servers).await?;
         tx.commit().await?;

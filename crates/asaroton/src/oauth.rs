@@ -193,6 +193,15 @@ fn known_user(user_id: &str) -> Result<OwnedUserId, HostError> {
     parse_user(user_id).ok_or_else(|| fault("reading a user ID", "not a user ID".to_owned()))
 }
 
+/// An account whose owner may sign in, as one read of it has it.
+fn active_user(user: asaroton_store::User) -> User {
+    User {
+        user_id: user.user_id.to_string(),
+        display_name: user.display_name,
+        credential_version: user.credential_version.to_string(),
+    }
+}
+
 /// A hash to check a password against when the user does not exist, so that a refusal takes
 /// as long either way.
 static DUMMY_HASH: OnceLock<String> = OnceLock::new();
@@ -217,8 +226,8 @@ impl AsarotonHost {
         parse_user(user_id).filter(|user| self.services.is_local(user))
     }
 
-    fn identity_update_account(&self, user_id: &str, revision: &str) -> Option<(OwnedUserId, i64)> {
-        Some((self.local_account(user_id)?, credential_version(revision)?))
+    fn identity_update_account(&self, user_id: &str, version: &str) -> Option<(OwnedUserId, i64)> {
+        Some((self.local_account(user_id)?, parse_version(version)?))
     }
 
     fn registration_user_id(&self, localpart: &str) -> Result<OwnedUserId, HostError> {
@@ -230,24 +239,11 @@ impl AsarotonHost {
             .map_err(host_error("checking a username"))
     }
 
-    async fn password_user(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<Option<(User, i64)>, HostError> {
-        let begun = tokio::time::Instant::now();
-        let found = self.owner_of_password(username, password).await?;
-        if found.is_none() {
-            asaroton_service::account::refuse_sign_in(begun).await;
-        }
-        Ok(found)
-    }
-
     async fn owner_of_password(
         &self,
         username: &str,
         password: &str,
-    ) -> Result<Option<(User, i64)>, HostError> {
+    ) -> Result<Option<User>, HostError> {
         let user_id = match self.services.resolve_user_identifier(username.trim()).await {
             Ok(user_id) => user_id,
             Err(error @ asaroton_service::Error::Store(_)) => {
@@ -272,36 +268,12 @@ impl AsarotonHost {
         if let (Some((user, _)), Some(client)) = (&checked, &client) {
             self.services.signed_in_from(&user.user_id, client);
         }
-        Ok(checked.map(|(u, version)| {
-            (
-                User {
-                    user_id: u.user_id.to_string(),
-                    display_name: u.display_name,
-                },
-                version,
-            )
+        // The version is that of the password checked, not the one of now.
+        Ok(checked.map(|(u, version)| User {
+            user_id: u.user_id.to_string(),
+            display_name: u.display_name,
+            credential_version: version.to_string(),
         }))
-    }
-
-    async fn issue_session(
-        &self,
-        new: NewSession,
-        version: Option<i64>,
-    ) -> Result<Tokens, HostError> {
-        let user_id = known_user(&new.user_id)?;
-        let session = self
-            .services
-            .create_oauth_session(
-                &user_id,
-                new.device_id.into(),
-                new.client_name.as_deref(),
-                &new.client_id,
-                &new.scope,
-                version,
-            )
-            .await
-            .map_err(host_error("starting a session"))?;
-        tokens(session)
     }
 
     async fn has_password(&self, user_id: &UserId) -> Result<bool, HostError> {
@@ -361,9 +333,14 @@ fn tokens(session: asaroton_service::account::Session) -> Result<Tokens, HostErr
     })
 }
 
-fn credential_version(revision: &str) -> Option<i64> {
-    let version = revision.parse::<i64>().ok()?;
-    (version.to_string() == revision).then_some(version)
+fn parse_version(credential_version: &str) -> Option<i64> {
+    let version = credential_version.parse::<i64>().ok()?;
+    (version.to_string() == credential_version).then_some(version)
+}
+
+/// The version of the sign-in that approved a session.
+fn approved_with(new: &NewSession) -> Result<i64, HostError> {
+    parse_version(&new.credential_version).ok_or_else(|| refused("Sign in again."))
 }
 
 fn refreshed_tokens(
@@ -402,10 +379,11 @@ impl ExternalIdentities for AsarotonHost {
             .await
             .map_err(failed("looking up an external identity"))?;
         Ok(account
-            .filter(|(user, _)| self.services.is_local(user))
-            .map(|(user, display_name)| User {
+            .filter(|(user, ..)| self.services.is_local(user))
+            .map(|(user, display_name, version)| User {
                 user_id: user.to_string(),
                 display_name,
+                credential_version: version.to_string(),
             }))
     }
 
@@ -420,32 +398,19 @@ impl ExternalIdentities for AsarotonHost {
             .map_err(failed("listing the external identities of a user"))
     }
 
-    async fn account_revision(&self, user_id: &str) -> Result<Option<String>, HostError> {
-        let Some(user) = self.local_account(user_id) else {
-            return Ok(None);
-        };
-        Ok(self
-            .services
-            .store
-            .active_credential_version(&user)
-            .await
-            .map_err(failed("reading the version of the credentials"))?
-            .map(|v| v.to_string()))
-    }
-
     async fn link(
         &self,
         user_id: &str,
         identity: &VerifiedIdentity,
-        expected_revision: &str,
+        credential_version: &str,
     ) -> Result<bool, HostError> {
-        let Some((user, revision)) = self.identity_update_account(user_id, expected_revision)
+        let Some((user, version)) = self.identity_update_account(user_id, credential_version)
         else {
             return Ok(false);
         };
         self.services
             .store
-            .link_external_identity(&user, &identity.issuer, &identity.subject, revision)
+            .link_external_identity(&user, &identity.issuer, &identity.subject, version)
             .await
             .map_err(failed("linking an external identity"))
     }
@@ -455,15 +420,15 @@ impl ExternalIdentities for AsarotonHost {
         user_id: &str,
         issuer: &str,
         subject: &str,
-        expected_revision: &str,
+        credential_version: &str,
     ) -> Result<bool, HostError> {
-        let Some((user, revision)) = self.identity_update_account(user_id, expected_revision)
+        let Some((user, version)) = self.identity_update_account(user_id, credential_version)
         else {
             return Ok(false);
         };
         self.services
             .store
-            .unlink_external_identity(&user, issuer, subject, revision)
+            .unlink_external_identity(&user, issuer, subject, version)
             .await
             .map_err(failed("unlinking an external identity"))
     }
@@ -482,17 +447,11 @@ impl AdminAuthorization for AsarotonHost {
             .map_err(failed("checking administrator access"))
     }
 
-    async fn create_admin_session(
-        &self,
-        new: NewSession,
-        revision: Option<&str>,
-    ) -> Result<Tokens, HostError> {
+    async fn create_admin_session(&self, new: NewSession) -> Result<Tokens, HostError> {
         let user = self
             .local_account(&new.user_id)
             .ok_or_else(|| refused("Administrator access requires a local account."))?;
-        let version = revision
-            .map(|value| credential_version(value).ok_or_else(|| refused("Sign in again.")))
-            .transpose()?;
+        let version = approved_with(&new)?;
         let session = self
             .services
             .create_admin_oauth_session(
@@ -622,10 +581,7 @@ impl Host for AsarotonHost {
         if let Some(client) = asaroton_api::ratelimit::page_client() {
             self.services.signed_in_from(&user.user_id, &client);
         }
-        Ok(User {
-            user_id: user.user_id.to_string(),
-            display_name: user.display_name,
-        })
+        Ok(active_user(user))
     }
 
     async fn check_password(
@@ -633,10 +589,12 @@ impl Host for AsarotonHost {
         username: &str,
         password: &str,
     ) -> Result<Option<User>, HostError> {
-        Ok(self
-            .password_user(username, password)
-            .await?
-            .map(|(user, _)| user))
+        let begun = tokio::time::Instant::now();
+        let found = self.owner_of_password(username, password).await?;
+        if found.is_none() {
+            asaroton_service::account::refuse_sign_in(begun).await;
+        }
+        Ok(found)
     }
 
     async fn user(&self, user_id: &str) -> Result<Option<User>, HostError> {
@@ -654,14 +612,25 @@ impl Host for AsarotonHost {
             .map_err(failed("looking up a user"))?;
         Ok(user
             .filter(|u| !u.is_deactivated && !u.is_locked)
-            .map(|u| User {
-                user_id: u.user_id.to_string(),
-                display_name: u.display_name,
-            }))
+            .map(active_user))
     }
 
     async fn create_session(&self, new: NewSession) -> Result<Tokens, HostError> {
-        self.issue_session(new, None).await
+        let user_id = known_user(&new.user_id)?;
+        let version = approved_with(&new)?;
+        let session = self
+            .services
+            .create_oauth_session(
+                &user_id,
+                new.device_id.into(),
+                new.client_name.as_deref(),
+                &new.client_id,
+                &new.scope,
+                version,
+            )
+            .await
+            .map_err(host_error("starting a session"))?;
+        tokens(session)
     }
 
     async fn token_status(&self, token: &str) -> Result<TokenStatus, HostError> {

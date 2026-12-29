@@ -909,6 +909,11 @@ whether to erase their content. Deactivation signs out their devices. With erasu
 who join a room afterwards see the user's earlier events redacted. The pages, and the mails with
 codes that they send, are in English or Dutch, by the language that the browser asks for.
 
+A browser stays signed in to these pages for a week, or until the password changes (in whichever
+way) or the user signs out of every device (`POST /_matrix/client/v3/logout/all`). What it approved
+and no app has used yet ends with it. Apps that are signed in stay so after a new password, unless
+their sessions are signed out with it.
+
 ### Administrative sessions
 
 An administrator can use a classic Matrix password login for local administration.
@@ -1057,8 +1062,7 @@ address as it is on the account, not as it was typed. Use the spelling
 shown in the account's verified address list when removing an address. Classic account-management verification
 continues to send mail to the lower-case address it records. OAuth verification and recovery
 mail waits in a bounded in-memory queue for the configured transport. Users can request a
-fresh code if the server restarts before delivery or delivery fails. On first enabling these
-flows, existing OAuth browser sessions require a fresh sign-in.
+fresh code if the server restarts before delivery or delivery fails.
 
 ## Behind a reverse proxy on port 443
 

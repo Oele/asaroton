@@ -42,7 +42,7 @@ async fn seed_devices(db: &MySqlStore) -> Result<()> {
         },
         "Fixture-α",
         SCOPE,
-        Some(0),
+        0,
     )
     .await?;
     Ok(())

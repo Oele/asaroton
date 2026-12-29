@@ -20,7 +20,7 @@ pub(super) const USER_COLUMNS: &str = concat!(
     avatar_sql!("avatar_url"),
     " AS avatar_url,
      is_admin, is_guest, is_deactivated, is_locked, is_suspended,
-     appservice_id, created_ts, profile_fields"
+     appservice_id, created_ts, credential_version, profile_fields"
 );
 
 fn read_user_sql() -> sqlx::AssertSqlSafe<String> {

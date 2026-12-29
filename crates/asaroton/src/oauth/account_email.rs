@@ -3,11 +3,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use lithostroton::{
-    AccountEmail, EmailCode, EmailVerification, HostError, NewSession, Tokens, User,
-};
+use lithostroton::{AccountEmail, EmailCode, EmailVerification, HostError};
 
-use super::{AsarotonHost, failed, host_error, known_user, language::refused, mail, parse_user};
+use super::{AsarotonHost, failed, host_error, known_user, mail, parse_user};
 
 fn millis(time: SystemTime) -> i64 {
     let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -16,43 +14,6 @@ fn millis(time: SystemTime) -> i64 {
 
 #[async_trait]
 impl AccountEmail for AsarotonHost {
-    async fn check_password_versioned(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<Option<(User, String)>, HostError> {
-        Ok(self
-            .password_user(username, password)
-            .await?
-            .map(|(user, version)| (user, version.to_string())))
-    }
-
-    async fn credential_version(&self, user_id: &str) -> Result<Option<String>, HostError> {
-        let Some(user) = parse_user(user_id) else {
-            return Ok(None);
-        };
-        Ok(self
-            .services
-            .store
-            .active_credential_version(&user)
-            .await
-            .map_err(failed("reading the version of the credentials"))?
-            .map(|v| v.to_string()))
-    }
-
-    async fn create_session_versioned(
-        &self,
-        new: NewSession,
-        version: &str,
-    ) -> Result<Tokens, HostError> {
-        let version = version
-            .parse::<i64>()
-            .ok()
-            .filter(|v| v.to_string() == version)
-            .ok_or_else(|| refused("Sign in again."))?;
-        self.issue_session(new, Some(version)).await
-    }
-
     async fn addresses(&self, user_id: &str) -> Result<Vec<String>, HostError> {
         let user = known_user(user_id)?;
         self.services

@@ -997,6 +997,7 @@ async fn profile_of(
             is_suspended: false,
             appservice_id: None,
             created_ts: 0,
+            credential_version: 0,
             profile_fields: v
                 .as_object()
                 .map(|o| {

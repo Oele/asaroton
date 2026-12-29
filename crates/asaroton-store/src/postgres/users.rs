@@ -192,6 +192,7 @@ async fn insert_user(conn: &mut PgConnection, user: NewUser) -> Result<User> {
         is_suspended: false,
         appservice_id: user.appservice_id,
         created_ts: now,
+        credential_version: 0,
         profile_fields: serde_json::Map::new(),
     })
 }
@@ -1056,12 +1057,13 @@ impl UserStore for PostgresStore {
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
     ) -> Result<Vec<String>> {
         if has_oauth_admin_scope(scope) {
             return Err(Error::AdminGrantDenied);
         }
-        self.replace_device_session(session, Some((client_id, scope)), credential_version)
+        let grant = Some((client_id, scope));
+        self.replace_device_session(session, grant, Some(credential_version))
             .await
     }
 
@@ -1088,7 +1090,7 @@ impl UserStore for PostgresStore {
         session: NewDeviceSession<'_>,
         client_id: &str,
         scope: &str,
-        credential_version: Option<i64>,
+        credential_version: i64,
         trusted_clients: &[String],
     ) -> Result<Vec<String>> {
         if !trusted_oauth_client(client_id, trusted_clients)
@@ -1097,7 +1099,8 @@ impl UserStore for PostgresStore {
         {
             return Err(Error::AdminGrantDenied);
         }
-        self.replace_device_session(session, Some((client_id, scope)), credential_version)
+        let grant = Some((client_id, scope));
+        self.replace_device_session(session, grant, Some(credential_version))
             .await
     }
 
@@ -1287,6 +1290,13 @@ impl UserStore for PostgresStore {
                     .bind(user.as_str())
                     .bind(keep)
                     .bind(&password.keep_token)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE users SET credential_version = credential_version + 1 WHERE user_id = $1",
+                    )
+                    .bind(user.as_str())
                     .execute(&mut *tx)
                     .await?;
                 }

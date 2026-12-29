@@ -342,6 +342,11 @@ impl MySqlStore {
             .bind(keep)
             .execute(&mut *tx)
             .await?;
+        } else {
+            sqlx::query("UPDATE users SET credential_version=credential_version+1 WHERE id=?")
+                .bind(owner)
+                .execute(&mut *tx)
+                .await?;
         }
         let gone = record_news_of_deleted(&mut tx, user, devices, servers).await?;
         tx.commit().await?;

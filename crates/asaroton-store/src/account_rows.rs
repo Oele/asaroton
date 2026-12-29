@@ -19,6 +19,7 @@ pub(crate) struct UserRow {
     is_suspended: bool,
     appservice_id: Option<String>,
     created_ts: i64,
+    credential_version: i64,
     profile_fields: serde_json::Value,
 }
 
@@ -36,6 +37,7 @@ impl TryFrom<UserRow> for User {
             is_suspended: r.is_suspended,
             appservice_id: r.appservice_id,
             created_ts: r.created_ts,
+            credential_version: r.credential_version,
             profile_fields: match r.profile_fields {
                 serde_json::Value::Object(m) => m,
                 _ => serde_json::Map::new(),
@@ -154,7 +156,7 @@ pub(crate) const USER_COLUMNS: &str = concat!(
     name_sql!("display_name"),
     " AS display_name, ",
     avatar_sql!("avatar_url"),
-    " AS avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields"
+    " AS avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, credential_version, profile_fields"
 );
 pub(crate) const DEVICE_COLUMNS: &str = concat!(
     "user_id, device_id, ",
