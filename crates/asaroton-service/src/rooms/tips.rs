@@ -6,9 +6,8 @@
 //! member's server can add them without end. When there are more than one event can name, this
 //! server sends an event for no other reason than to tie them up (tracker #558).
 
-use std::collections::hash_map::Entry;
-
 use asaroton_core::Pdu;
+use asaroton_store::SyncStream;
 use ruma::{
     OwnedUserId, RoomId, UserId,
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
@@ -21,7 +20,7 @@ use super::{
     pipeline::{MAX_PREV_EVENTS, RoomContext},
     power,
 };
-use crate::{Error, Result, Services};
+use crate::{Error, Notification, Result, Services};
 
 /// The type of an event that only ties up others. Synapse sends the same.
 const TIE: &str = "org.matrix.dummy_event";
@@ -43,22 +42,28 @@ impl Services {
             self.send_tie(ctx, tips > 2 * MAX_PREV_EVENTS).await
         };
         match tied.await {
-            Ok(true) => {}
-            Ok(false) => tracing::debug!(%room_id, tips, "nobody here can tie up the tips"),
+            Ok(Some(_)) => {}
+            Ok(None) => tracing::debug!(%room_id, tips, "nobody here can tie up the tips"),
             Err(error) => {
                 tracing::info!(%room_id, tips, %error, "the tips of a room could not be tied up");
             }
         }
     }
 
-    /// Brings state into a room that it should have had here from the start: it was left out when
-    /// this server joined, as it could not be checked then. Of `found` only that counts which the
-    /// room has nothing in the place of now, for what it has came later.
+    /// Brings state into a room that it should have had here before: it was left out when this
+    /// server joined, or after a gap, as it could not be checked then. Unless it `replaces` what
+    /// the room has by now, only that counts of it which the room has nothing in the place of.
     ///
     /// An event of ours that ties up the tips carries it. So what is built on that has it too, and
-    /// the servers that are in the room by this state hear where the room is.
+    /// the servers that are in the room by this state hear where the room is. Gives whether there
+    /// was anything to bring in.
     /// Caller holds the room lock.
-    pub async fn bring_in_state(&self, room_id: &RoomId, found: &[Pdu]) -> Result<()> {
+    pub async fn bring_in_state(
+        &self,
+        room_id: &RoomId,
+        found: &[Pdu],
+        replaces: bool,
+    ) -> Result<bool> {
         let members: Vec<OwnedUserId> = (found.iter())
             .filter(|pdu| pdu.event_type() == &TimelineEventType::RoomMember)
             .filter_map(|pdu| UserId::parse(pdu.state_key()?).ok())
@@ -70,13 +75,18 @@ impl Services {
                 continue;
             };
             let key = (kind, key.to_owned());
-            if let Entry::Vacant(place) = ctx.state.entry(key.clone()) {
-                ctx.brought_in.push((key, pdu.event_id().to_owned()));
-                place.insert(pdu.clone());
+            let brings = match ctx.state.get(&key) {
+                Some(held) => replaces && held.event_id() != pdu.event_id(),
+                None => true,
+            };
+            if brings {
+                ctx.brought_in
+                    .push((key.clone(), pdu.event_id().to_owned()));
+                ctx.state.insert(key, pdu.clone());
             }
         }
         if ctx.brought_in.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // Where the state has no group yet, the event gets one with all of it.
         if let Some(group) = ctx.state_group {
@@ -84,19 +94,29 @@ impl Services {
             let group = store.create_state_group(room_id, Some(group), &ctx.brought_in);
             ctx.state_group = Some(group.await?);
         }
-        if !self.send_tie(ctx, true).await? {
+        let Some(position) = self.send_tie(ctx, true).await? else {
             return Err(Error::internal(format!(
                 "nobody here can bring state into {room_id}"
             )));
-        }
+        };
         self.recheck_guest_access(room_id);
-        Ok(())
+        // Who is not in the room any more by this hears nothing of the event itself.
+        let mut wake = Vec::new();
+        for user in members.into_iter().filter(|user| self.is_local(user)) {
+            self.unread_may_be_lower(user);
+            wake.push(Notification::User {
+                user_id: user.to_owned(),
+            });
+        }
+        self.wake_when_reportable(SyncStream::Events, position, wake);
+        Ok(true)
     }
 
-    /// `needed`: where nobody here may write, a membership goes out again.
-    async fn send_tie(&self, mut ctx: RoomContext, needed: bool) -> Result<bool> {
+    /// `needed`: where nobody here may write, a membership goes out again. Gives where the event is
+    /// in the stream.
+    async fn send_tie(&self, mut ctx: RoomContext, needed: bool) -> Result<Option<i64>> {
         let Some(sender) = self.strongest_local_member(&mut ctx).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let kind = TimelineEventType::from(TIE);
         let level = power::event_level(&ctx.state, &kind, false);
@@ -104,9 +124,10 @@ impl Services {
             // Clients have no use for it, so it is stored as one they do not get to see.
             let tie = LocalEvent::new(ctx.room_id.clone(), sender, kind);
             let pdu = self.build_local_event_locked(&mut ctx, tie).await?;
-            self.persist_own_event_locked(&mut ctx, pdu, None, true)
+            let sent = self
+                .persist_own_event_locked(&mut ctx, pdu, None, true)
                 .await?;
-            return Ok(true);
+            return Ok(Some(sent.stream_ordering));
         }
         // Nobody here may write. What a member may always send is their own membership, which
         // clients do get to see: only when it has to be.
@@ -114,7 +135,7 @@ impl Services {
         let Some(mut content) =
             member.and_then(|member| serde_json::from_str::<Value>(member.content().get()).ok())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if let Some(content) = content.as_object_mut() {
             content.retain(|field, _| !SERVER_SET_JOIN_FIELDS.contains(&field.as_str()));
@@ -126,8 +147,8 @@ impl Services {
         )
         .state_key(sender)
         .content(&content)?;
-        self.send_local_event_locked(&mut ctx, tie).await?;
-        Ok(true)
+        let sent = self.send_local_event_locked(&mut ctx, tie).await?;
+        Ok(Some(sent.stream_ordering))
     }
 
     /// The member of this server with the most power in the room.

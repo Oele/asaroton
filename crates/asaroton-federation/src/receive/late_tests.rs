@@ -1,0 +1,139 @@
+//! What was left out of the state after a gap comes into the room with an event of ours.
+
+use std::{collections::HashMap, time::Duration};
+
+use asaroton_core::Pdu;
+use ruma::{OwnedEventId, UserId, api::client::room::create_room::v3::RoomPreset, user_id};
+use serde_json::json;
+
+use super::{
+    Outcome,
+    beyond_gap_tests::{MEMBER, Room, gap, is},
+};
+use crate::{join::resident_tests::Remote, left_out::LeftOutEvent};
+
+/// A public room after a gap, with a moderator and a member of the other server. Returns what came
+/// first after the gap.
+async fn after_gap(pool: sqlx::PgPool, bob: &UserId, mal: &UserId) -> (Room, OwnedEventId) {
+    let mut room = Room::new(pool, RoomPreset::PublicChat).await;
+    let levels = json!({ "users": { room.alice.as_str(): 100, bob.as_str(): 50 } });
+    room.alice_sets("m.room.power_levels", levels).await;
+    for user in [bob, mal] {
+        (room.does(user, MEMBER, user.as_str(), &is("join"))).await;
+    }
+    let state = room.state().await;
+    let hello = json!({ "msgtype": "m.text", "body": "hello" });
+    let first = room.event((bob, "m.room.message", None), &hello, gap(), &state);
+    let outcome = room.after_gap(&first, &state).await;
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+    (room, first.event_id().to_owned())
+}
+
+impl Room {
+    /// These could not be checked, as the servers of their senders did not answer.
+    async fn lacks(&self, first: &OwnedEventId, events: &[&Pdu]) {
+        let events: HashMap<_, _> = (events.iter())
+            .map(|event| {
+                let silent = vec![event.sender().server_name().to_owned()];
+                let left_out = LeftOutEvent::new(event, true, silent);
+                (event.event_id().to_owned(), left_out)
+            })
+            .collect();
+        let kept = (self.fed).keep_left_out_of_gap(&self.id, first, &self.remote.name, events);
+        kept.await.unwrap();
+        assert!(self.fed.knows_left_out(&self.id, first));
+        assert_eq!(self.listed().await, std::slice::from_ref(first));
+    }
+
+    async fn listed(&self) -> Vec<OwnedEventId> {
+        let store = &self.fed.services.store;
+        store.set_aside_ids(&self.id).await.unwrap()
+    }
+
+    async fn tips(&self) -> Vec<OwnedEventId> {
+        let store = &self.fed.services.store;
+        store.forward_extremities(&self.id).await.unwrap()
+    }
+
+    /// A user of another server joins during the gap.
+    async fn joined_in_gap(&mut self, user: &UserId) -> Pdu {
+        let theirs = Remote::new(&self.fed.services, user.server_name().as_str()).await;
+        let state = self.state().await;
+        let ours = std::mem::replace(&mut self.remote, theirs);
+        let place = (user, MEMBER, Some(user.as_str()));
+        let join = self.event(place, &is("join"), gap(), &state);
+        self.remote = ours;
+        join
+    }
+
+    /// Waits until nothing of it is left out any more.
+    async fn has_all(&self, first: &OwnedEventId) {
+        for _ in 0..500 {
+            if !self.fed.knows_left_out(&self.id, first) && self.listed().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("something is still left out");
+    }
+}
+
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn a_late_ban_comes_in(pool: sqlx::PgPool) {
+    let (bob, mal) = (user_id!("@bob:remote.test"), user_id!("@mal:remote.test"));
+    let (mut room, first) = after_gap(pool, bob, mal).await;
+    let state = room.state().await;
+    let ban = room.event((bob, MEMBER, Some(mal.as_str())), &is("ban"), gap(), &state);
+    room.lacks(&first, &[&ban]).await;
+    room.fed.heard_from(&room.id, bob.server_name());
+    room.has_all(&first).await;
+    let id = ban.event_id().to_owned();
+    assert_eq!(room.holds(MEMBER, mal.as_str()).await, Some(id));
+    // An event of ours carries it, and ties up what came after the gap.
+    let tips = room.tips().await;
+    let tip = room.fed.services.store.get_event(&tips[0]).await;
+    assert_eq!(
+        (tips.len(), tip.unwrap().unwrap().pdu.sender()),
+        (1, &*room.alice)
+    );
+
+    // The next time the room has it already, and nothing is sent.
+    let hello = json!({ "msgtype": "m.text", "body": "hello" });
+    let state = room.state().await;
+    let next = room.event((bob, "m.room.message", None), &hello, &tips[0], &state);
+    let outcome = room.after_gap(&next, &state).await;
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+    let next = next.event_id().to_owned();
+    room.fed.late_state.clear();
+    room.lacks(&next, &[&ban]).await;
+    room.fed.heard_from(&room.id, bob.server_name());
+    room.has_all(&next).await;
+    assert_eq!(room.tips().await, [next]);
+}
+
+/// However many servers begin to answer, one after another.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn there_is_a_pause_between_our_events(pool: sqlx::PgPool) {
+    let (bob, mal) = (user_id!("@bob:remote.test"), user_id!("@mal:remote.test"));
+    let (one, two) = (user_id!("@one:one.test"), user_id!("@two:two.test"));
+    let (mut room, first) = after_gap(pool, bob, mal).await;
+    let joins = [room.joined_in_gap(one).await, room.joined_in_gap(two).await];
+    room.lacks(&first, &[&joins[0], &joins[1]]).await;
+    room.fed.heard_from(&room.id, one.server_name());
+    let came = async || room.holds(MEMBER, one.as_str()).await.is_some();
+    for _ in 0..500 {
+        if came().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(came().await);
+    let tips = room.tips().await;
+    room.fed.heard_from(&room.id, two.server_name());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(room.tips().await, tips);
+    assert_eq!(room.holds(MEMBER, two.as_str()).await, None);
+    // It waits for its time.
+    assert!(room.fed.knows_left_out(&room.id, &first));
+    assert_eq!(room.listed().await, [first]);
+}

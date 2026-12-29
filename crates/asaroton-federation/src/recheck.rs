@@ -16,7 +16,8 @@
 //! as it could not be judged: the server that pushed it is asked for it again, and it goes through
 //! everything as if it was pushed then.
 //!
-//! A join of ours on the list stands for what was left out of the room then (see `left_out`).
+//! A join of ours on the list stands for what was left out of the room then, and the first event
+//! after a gap for what was left out of the state there (see `left_out`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -56,7 +57,7 @@ const MAX_CHAIN: u32 = 8;
 /// How many rejected events of a room are looked at again after one acceptance.
 const MAX_CASCADE: usize = 500;
 
-fn millis(d: Duration) -> i64 {
+pub(crate) fn millis(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
@@ -177,7 +178,7 @@ impl Federation {
         let room_id = &row.room_id;
         let Some(room) = store.get_room(room_id).await? else {
             // The room has been purged.
-            self.left_out.remove(room_id);
+            self.forget_left_out(room_id);
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         };
         let Some(stored) = store.get_event(&row.event_id).await? else {
@@ -205,8 +206,14 @@ impl Federation {
             // It has been placed meanwhile: it came in once more, with a later event. Or a look at
             // what cites it was broken off: what was accepted in that is no longer rejected.
             if !stored.pdu.rejected() {
-                let _guard = services.lock_room(room_id).await;
-                self.recheck_rejected(room_id, &rules, row.first_ts).await?;
+                let left_out = self.knows_left_out(room_id, &row.event_id);
+                if !left_out {
+                    let _guard = services.lock_room(room_id).await;
+                    self.recheck_rejected(room_id, &rules, row.first_ts).await?;
+                }
+                if left_out || self.may_stand_for_left_out(row) {
+                    return self.look_again_at_left_out(row, stored).await;
+                }
             }
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         }
@@ -312,8 +319,18 @@ impl Federation {
                 tracing::info!(event_id = %row.event_id, %room_id, sender = %pdu.sender(), %via, "an event that had been set aside could be checked now, and is accepted");
                 self.recheck_rejected(room_id, &rules, row.first_ts).await?;
                 // Only now: until then the event is what leads back to those that cite it.
-                store.forget_awaiting_auth(&row.event_id).await?;
+                self.has_its_place(row).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Takes an event off the list that is in the room now, unless it goes on to stand for what was
+    /// left out of the state there.
+    async fn has_its_place(&self, row: &AwaitingAuth) -> Result<()> {
+        if !self.knows_left_out(&row.room_id, &row.event_id) {
+            let store = &self.services.store;
+            store.forget_awaiting_auth(&row.event_id).await?;
         }
         Ok(())
     }
@@ -358,7 +375,7 @@ impl Federation {
             Ok((_, Outcome::Rejected(reason))) if reason.starts_with(AUTH_UNAVAILABLE) => reason,
             Ok(_) => {
                 tracing::info!(event_id = %row.event_id, %room_id, origin = %row.origin, "what an event builds on could be had now, and it was taken in");
-                return Ok(store.forget_awaiting_auth(&row.event_id).await?);
+                return self.has_its_place(row).await;
             }
             Err(e) if e.is_local() => return Err(e),
             Err(e) if e.may_pass() => e.to_string(),

@@ -1,4 +1,4 @@
-//! What was left out of a room when this server joined it is looked at again.
+//! What was left out of the state of a room is looked at again.
 //!
 //! The state of a room that is joined comes from the server it is joined through, and each of its
 //! events counts by the signature of the server that sent it. Where that server does not answer
@@ -15,9 +15,14 @@
 //! What passes becomes part of the room's state (`Services::bring_in_state`), and what was
 //! rejected meanwhile for want of it is judged again. The events themselves are kept in memory.
 //! After a restart the server that the room was joined through is asked for them once more.
+//!
+//! The same goes for the state after a gap, which another server tells: there it can be a ban that
+//! could not be checked. But the room had a state here before, and has gone on since. So what is
+//! late is compared with what the room has by then, as if it was there on a branch that comes
+//! together with the room now (`Federation::late_that_hold`), and it may replace something.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,24 +32,41 @@ use asaroton_core::{
     state::{StateMap, state_map_from_pdus},
 };
 use asaroton_store::{AwaitingAuth, RoomInfo, StateGroupId, StoredEvent, now_ts};
+use futures::StreamExt;
 use ruma::{
-    CanonicalJsonObject, EventId, OwnedEventId, OwnedServerName, RoomId, ServerName,
-    api::federation::event::get_room_state, room_version_rules::RoomVersionRules,
+    CanonicalJsonObject, EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName,
+    api::federation::event::{get_room_state, get_room_state_ids},
+    events::TimelineEventType,
+    room_version_rules::RoomVersionRules,
 };
+use serde_json::Value;
 
 use crate::{
     Error, Federation, Result,
+    around::{Before, state_map},
     join::{MAX_ASKING, auth_events_first, is_join},
     keys::KeySource,
-    receive::{auth_event_ids, event_object, room_event_object},
-    recheck::delay_after,
+    receive::{STATE_FETCH_PARALLEL, auth_event_ids, event_object, room_event_object},
+    recheck::{delay_after, millis},
 };
 
 /// How often the servers are asked again. The pauses are four times as long each time: with the
 /// first after two minutes, the last is after almost three hours.
 const TRIES: i32 = 4;
-/// What the events of one room may take in memory.
+/// What the events of one room that was joined may take in memory.
 const MOST_KEPT: usize = 32 * 1024 * 1024;
+/// The same for one gap, for how many gaps of a room that goes, and for all rooms together: the
+/// other servers choose how many gaps there are.
+const MOST_KEPT_OF_GAP: usize = 4 * 1024 * 1024;
+const MOST_GAPS: usize = 4;
+const MOST_KEPT_OF_GAPS: usize = 32 * 1024 * 1024;
+/// What a gap counts for beside its events.
+const COST_OF_GAP: usize = 16 * 1024;
+/// How many events are asked for after a restart that the state after a gap lacks here.
+const MOST_ASKED: usize = 1_000;
+/// How many gaps are looked at at the same time, and how long other servers are asked for one.
+pub(crate) const LOOKS_AT_GAPS: usize = 4;
+const MAX_ASKING_FOR_GAP: Duration = Duration::from_mins(1);
 
 /// An event that could not be checked.
 #[derive(Clone)]
@@ -66,14 +88,16 @@ impl LeftOutEvent {
     }
 }
 
-/// What was left out of a room.
+/// What was left out of the state of a room at one point of it.
 pub(crate) struct LeftOut {
-    /// Our join, and where it is in the stream.
-    join: OwnedEventId,
-    joined_at: i64,
+    /// Our join, or the first event after a gap, and where that is in the stream.
+    at: OwnedEventId,
+    placed_at: i64,
     /// When that was.
     since: i64,
+    /// Who told the state there.
     via: OwnedServerName,
+    after_gap: bool,
     events: HashMap<OwnedEventId, LeftOutEvent>,
     /// All that did not answer for one of them.
     silent: HashSet<OwnedServerName>,
@@ -93,22 +117,30 @@ struct Heard {
 
 impl LeftOut {
     fn new(
-        join: &StoredEvent,
+        at: &StoredEvent,
         via: &ServerName,
-        mut events: HashMap<OwnedEventId, LeftOutEvent>,
+        after_gap: bool,
+        events: HashMap<OwnedEventId, LeftOutEvent>,
     ) -> Self {
-        let mut left = MOST_KEPT;
-        events.retain(|_, event| {
-            let fits = event.text.len() <= left;
-            left = left.saturating_sub(event.text.len());
-            fits
+        let mut left = if after_gap {
+            MOST_KEPT_OF_GAP
+        } else {
+            MOST_KEPT
+        };
+        // The smallest first: who writes much pushes out their own.
+        let mut events: Vec<_> = events.into_iter().collect();
+        events.sort_by_key(|(_, event)| event.text.len());
+        let fit = events.into_iter().map_while(|(id, event)| {
+            left = left.checked_sub(event.text.len())?;
+            Some((id, event))
         });
         let mut left_out = Self {
-            join: join.event_id().to_owned(),
-            joined_at: join.stream_ordering,
-            since: join.received_ts,
+            at: at.event_id().to_owned(),
+            placed_at: at.stream_ordering,
+            since: at.received_ts,
             via: via.to_owned(),
-            events,
+            after_gap,
+            events: fit.collect(),
             silent: HashSet::new(),
             heard: HashMap::new(),
             turn: Arc::default(),
@@ -149,6 +181,51 @@ impl LeftOut {
     }
 }
 
+/// What a gap takes.
+struct Gap {
+    room_id: OwnedRoomId,
+    at: OwnedEventId,
+    since: i64,
+    via: OwnedServerName,
+    cost: usize,
+}
+
+impl Gap {
+    fn of(room_id: &RoomId, left_out: &LeftOut) -> Option<Self> {
+        let texts = left_out.events.values().map(|event| event.text.len());
+        left_out.after_gap.then(|| Self {
+            room_id: room_id.to_owned(),
+            at: left_out.at.clone(),
+            since: left_out.since,
+            via: left_out.via.clone(),
+            cost: COST_OF_GAP + texts.sum::<usize>(),
+        })
+    }
+
+    /// The one to forget when these are too many: the oldest of the server whose gaps take the
+    /// most, so that a server that tells of many pushes out its own.
+    fn to_forget(gaps: Vec<Self>) -> Option<Self> {
+        let mut by_server: HashMap<OwnedServerName, (usize, Self)> = HashMap::new();
+        for gap in gaps {
+            let cost = gap.cost;
+            match by_server.entry(gap.via.clone()) {
+                Entry::Vacant(first) => {
+                    first.insert((cost, gap));
+                }
+                Entry::Occupied(mut held) => {
+                    let (sum, oldest) = held.get_mut();
+                    *sum += cost;
+                    if gap.since < oldest.since {
+                        *oldest = gap;
+                    }
+                }
+            }
+        }
+        let most = by_server.into_values().max_by_key(|(sum, _)| *sum);
+        most.map(|(_, oldest)| oldest)
+    }
+}
+
 /// One look at what was left out of a room.
 #[derive(Default)]
 struct Look {
@@ -160,14 +237,32 @@ struct Look {
     refused: HashSet<OwnedEventId>,
 }
 
-/// State of a room that came after the join it belongs to: the events in between are stored with a
+/// State of a room that came later than what goes with it: the events in between are stored with a
 /// state that lacks it.
-pub(crate) struct LateState {
-    joined_at: i64,
+#[derive(Default)]
+pub(crate) struct LateStates {
+    /// In the order of the stream.
+    of: Vec<LateState>,
+    /// How often the room got state after a gap, and when it got some last.
+    times: i32,
+    pub(crate) since: Option<Instant>,
+}
+
+struct LateState {
+    at: OwnedEventId,
+    placed_at: i64,
+    after_gap: bool,
     state: Arc<StateMap>,
     /// Their state groups, each with the one that has all of it.
     whole: HashMap<StateGroupId, StateGroupId>,
-    pub(crate) since: Instant,
+}
+
+/// Whether the event takes somebody out of the room.
+fn puts_out(event: &Pdu) -> bool {
+    let content = event.content_as::<Value>().ok();
+    let membership = content.as_ref().and_then(|c| c["membership"].as_str());
+    event.event_type() == &TimelineEventType::RoomMember
+        && matches!(membership, Some("leave" | "ban"))
 }
 
 impl Federation {
@@ -181,8 +276,10 @@ impl Federation {
         events: HashMap<OwnedEventId, LeftOutEvent>,
     ) -> Result<()> {
         let store = &self.services.store;
-        // What an earlier join lacked no longer matters: this one brought the state afresh.
-        self.left_out.remove(room_id);
+        // What the room lacked before no longer matters: this join brought the state afresh.
+        for left_out in self.forget_left_out(room_id) {
+            store.forget_awaiting_auth(&left_out).await?;
+        }
         self.late_state.remove(room_id);
         let mut set_aside = self.one_by_one(store.set_aside_ids(room_id).await?).await?;
         while let Some(listed) = set_aside.next().await? {
@@ -196,14 +293,117 @@ impl Federation {
         let Some(join) = store.get_event(join.event_id()).await? else {
             return Ok(());
         };
-        let left_out = LeftOut::new(&join, via, events);
+        let left_out = LeftOut::new(&join, via, false, events);
         tracing::info!(%room_id, events = left_out.events.len(), servers = left_out.silent.len(), "part of a joined room could not be checked, as servers do not answer. They are asked again later");
-        let first = self.next_recheck_ts(0);
-        store
-            .await_auth(&left_out.join, room_id, via, now_ts(), first)
-            .await?;
-        self.left_out.insert(room_id.to_owned(), left_out);
+        self.list_left_out(room_id, left_out).await
+    }
+
+    /// The same for the state that `via` told of a room after a gap. `first` is the first event
+    /// after it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "`fetch_state_before` is to tell")
+    )]
+    pub(crate) async fn keep_left_out_of_gap(
+        &self,
+        room_id: &RoomId,
+        first: &EventId,
+        via: &ServerName,
+        events: HashMap<OwnedEventId, LeftOutEvent>,
+    ) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let Some(first) = self.services.store.get_event(first).await? else {
+            return Ok(());
+        };
+        let left_out = LeftOut::new(&first, via, true, events);
+        tracing::info!(%room_id, events = left_out.events.len(), servers = left_out.silent.len(), "part of the state after a gap could not be checked, as servers do not answer. They are asked again later");
+        self.list_left_out(room_id, left_out).await
+    }
+
+    /// On the list of events that wait, the join or the first event after the gap stands for it.
+    async fn list_left_out(&self, room_id: &RoomId, left_out: LeftOut) -> Result<()> {
+        let store = &self.services.store;
+        let (at, via) = (left_out.at.clone(), left_out.via.clone());
+        self.add_left_out(room_id, left_out).await?;
+        // It may have waited there for something else.
+        store.forget_awaiting_auth(&at).await?;
+        if self.knows_left_out(room_id, &at) {
+            let first = self.next_recheck_ts(0);
+            store
+                .await_auth(&at, room_id, &via, now_ts(), first)
+                .await?;
+        }
         Ok(())
+    }
+
+    async fn add_left_out(&self, room_id: &RoomId, left_out: LeftOut) -> Result<()> {
+        for forgotten in self.make_place_for(room_id, left_out) {
+            let store = &self.services.store;
+            store.forget_awaiting_auth(&forgotten).await?;
+        }
+        Ok(())
+    }
+
+    /// Adds it to those of the room. Gives what had to go for it, which can be itself.
+    fn make_place_for(&self, room_id: &RoomId, left_out: LeftOut) -> Vec<OwnedEventId> {
+        let mut forgotten = Vec::new();
+        {
+            let mut here = self.left_out.entry(room_id.to_owned()).or_default();
+            here.retain(|other| other.at != left_out.at);
+            here.push(left_out);
+            let gaps: Vec<Gap> = here.iter().filter_map(|l| Gap::of(room_id, l)).collect();
+            if gaps.len() > MOST_GAPS
+                && let Some(gap) = Gap::to_forget(gaps)
+            {
+                here.retain(|other| other.at != gap.at);
+                forgotten.push(gap.at);
+            }
+        }
+        loop {
+            let mut gaps = Vec::new();
+            for room in &self.left_out {
+                gaps.extend(room.iter().filter_map(|l| Gap::of(room.key(), l)));
+            }
+            if gaps.iter().map(|gap| gap.cost).sum::<usize>() <= MOST_KEPT_OF_GAPS {
+                return forgotten;
+            }
+            let Some(gap) = Gap::to_forget(gaps) else {
+                return forgotten;
+            };
+            tracing::info!(room_id = %gap.room_id, via = %gap.via, "part of the state after a gap stays out: too much waits for servers that do not answer");
+            self.take_left_out(&gap.room_id, &gap.at);
+            forgotten.push(gap.at);
+        }
+    }
+
+    /// Takes one off the list of a room.
+    fn take_left_out(&self, room_id: &RoomId, at: &EventId) -> Option<LeftOut> {
+        let mut here = self.left_out.get_mut(room_id)?;
+        let index = here.iter().position(|left_out| left_out.at == *at)?;
+        let left_out = here.remove(index);
+        drop(here);
+        (self.left_out).remove_if(room_id, |_, here| here.is_empty());
+        Some(left_out)
+    }
+
+    /// Nothing that was left out of this room matters any more. Gives what stands for it on the
+    /// list of events that wait.
+    pub(crate) fn forget_left_out(&self, room_id: &RoomId) -> Vec<OwnedEventId> {
+        let here = self.left_out.remove(room_id);
+        let here = here.into_iter().flat_map(|(_, here)| here);
+        here.map(|left_out| left_out.at).collect()
+    }
+
+    fn with_left_out<T>(
+        &self,
+        room_id: &RoomId,
+        at: &EventId,
+        f: impl FnOnce(&mut LeftOut) -> T,
+    ) -> Option<T> {
+        let mut here = self.left_out.get_mut(room_id)?;
+        here.iter_mut().find(|l| l.at == *at).map(f)
     }
 
     /// Whether this is with what a user of this server came into the room. On the list of events
@@ -212,16 +412,27 @@ impl Federation {
         !event.outlier && self.services.is_local(event.pdu.sender()) && is_join(&event.pdu)
     }
 
-    /// The next try for what was left out at `join` is due.
+    /// Whether an event stands for what was left out of the state there.
+    pub(crate) fn knows_left_out(&self, room_id: &RoomId, at: &EventId) -> bool {
+        self.with_left_out(room_id, at, |_| ()).is_some()
+    }
+
+    /// Whether an event was listed before this process started. Then it is not known any more
+    /// whether it stands for something that was left out.
+    pub(crate) fn may_stand_for_left_out(&self, row: &AwaitingAuth) -> bool {
+        row.first_ts < now_ts() - millis(self.services.started_at.elapsed())
+    }
+
+    /// The next try for what was left out at `at` is due.
     pub(crate) async fn look_again_at_left_out(
         &self,
         row: &AwaitingAuth,
-        join: StoredEvent,
+        at: StoredEvent,
     ) -> Result<()> {
         let store = &self.services.store;
         if !self.we_are_in_room(&row.room_id).await? {
             // Whoever joins again gets the state afresh.
-            self.left_out.remove(&row.room_id);
+            self.take_left_out(&row.room_id, &row.event_id);
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         }
         let tried = row.tries + 1;
@@ -235,64 +446,94 @@ impl Federation {
         // Thousands of servers that do not answer take their time, one room after the other.
         let (fed, via) = (self.self_arc(), row.origin.clone());
         tokio::spawn(async move {
-            let _turn = fed.left_out_turn.lock().await;
-            let room_id = join.pdu.room_id();
+            let (room_id, id) = (at.pdu.room_id(), at.event_id());
+            let after_gap = !fed.is_join_of_ours(&at);
+            let turns = if after_gap {
+                &fed.gap_turns
+            } else {
+                &fed.left_out_turn
+            };
+            let _turn = turns.acquire().await;
             let looked = async {
-                if !fed.left_out.contains_key(room_id) {
-                    let left_out = fed.ask_for_left_out(&join, &via).await?;
-                    fed.left_out.insert(room_id.to_owned(), left_out);
+                if !fed.knows_left_out(room_id, id) {
+                    let left_out = if after_gap {
+                        fed.ask_for_left_out_of_gap(&at, &via).await?
+                    } else {
+                        fed.ask_for_left_out(&at, &via).await?
+                    };
+                    fed.add_left_out(room_id, left_out).await?;
                 }
-                fed.take_in_left_out(room_id, None).await
+                if after_gap && !last && !fed.may_bring_in(room_id) {
+                    return Ok(());
+                }
+                fed.take_in_left_out(room_id, id, None).await
             };
             if let Err(error) = looked.await {
-                tracing::warn!(%room_id, %error, "looking again at what was left out of a joined room failed");
+                tracing::warn!(%room_id, %error, after_gap, "looking again at what was left out of a room failed");
             }
-            if last && let Some((_, left_out)) = fed.left_out.remove(room_id) {
-                tracing::info!(%room_id, events = left_out.events.len(), servers = left_out.silent.len(), "part of a joined room stays out: its servers do not answer");
+            if last && let Some(left_out) = fed.take_left_out(room_id, id) {
+                let (events, servers) = (left_out.events.len(), left_out.silent.len());
+                if after_gap {
+                    tracing::info!(%room_id, events, servers, "part of the state after a gap stays out: its servers do not answer");
+                } else {
+                    tracing::info!(%room_id, events, servers, "part of a joined room stays out: its servers do not answer");
+                }
             }
         });
         Ok(())
     }
 
-    /// A server sent something in a room. If it did not answer when we joined that room, what was
-    /// left out for that is looked at now, and what it sent is judged again.
+    /// A server sent something in a room. If it did not answer when we joined that room, or after a
+    /// gap, what was left out for that is looked at now, and what it sent is judged again.
     pub(crate) fn heard_from(&self, room_id: &RoomId, server: &ServerName) {
         // Mostly nothing waits, and this is asked for every event.
         if !self.left_out.contains_key(room_id) {
             return;
         }
-        let join = {
-            let Some(mut left_out) = self.left_out.get_mut(room_id) else {
-                return;
-            };
-            if !left_out.begin_look(server, Instant::now()) {
-                return;
+        let may_bring_in = self.may_bring_in(room_id);
+        let mut looks = Vec::new();
+        if let Some(mut here) = self.left_out.get_mut(room_id) {
+            for left_out in here.iter_mut() {
+                if (may_bring_in || !left_out.after_gap)
+                    && left_out.begin_look(server, Instant::now())
+                {
+                    looks.push(left_out.at.clone());
+                }
             }
-            left_out.join.clone()
-        };
-        tracing::debug!(%room_id, %server, "looking again at what was left out of a joined room, as its server sent something");
+        }
+        if looks.is_empty() {
+            return;
+        }
+        tracing::debug!(%room_id, %server, "looking again at what was left out of a room, as its server sent something");
         let (fed, room_id, server) = (self.self_arc(), room_id.to_owned(), server.to_owned());
         tokio::spawn(async move {
-            if let Err(error) = fed.take_in_left_out(&room_id, Some(&server)).await {
-                tracing::warn!(%room_id, %server, %error, "looking again at what was left out of a joined room failed");
-            }
-            let first = fed.first_recheck_delay();
-            if let Some(mut left_out) = fed.left_out.get_mut(&room_id)
-                && left_out.join == join
-            {
-                left_out.end_look(&server, first, Instant::now());
+            for at in looks {
+                if let Err(error) = fed.take_in_left_out(&room_id, &at, Some(&server)).await {
+                    tracing::warn!(%room_id, %server, %error, "looking again at what was left out of a room failed");
+                }
+                let first = fed.first_recheck_delay();
+                fed.with_left_out(&room_id, &at, |left_out| {
+                    left_out.end_look(&server, first, Instant::now());
+                });
             }
         });
+    }
+
+    /// Whether a room may get state after a gap now. An event of ours carries it each time. However
+    /// many servers begin to answer, one after another, there is a pause in between, which gets
+    /// longer.
+    fn may_bring_in(&self, room_id: &RoomId) -> bool {
+        self.late_state.get(room_id).is_none_or(|late| {
+            let pause = delay_after(self.first_recheck_delay(), 2 * (late.times - 1));
+            late.times == 0 || late.since.is_none_or(|since| since.elapsed() >= pause)
+        })
     }
 
     /// What this server lacks of the state at our join, from the server we joined through.
     async fn ask_for_left_out(&self, join: &StoredEvent, via: &ServerName) -> Result<LeftOut> {
         let store = &self.services.store;
         let room_id = join.pdu.room_id();
-        let Some(room) = store.get_room(room_id).await? else {
-            return Err(Error::Rejected("the room is gone".into()));
-        };
-        let rules = room_version::rules(&room.room_version)?;
+        let rules = self.rules_of(room_id).await?;
         let ask = get_room_state::v1::Request::new(join.event_id().to_owned(), room_id.to_owned());
         let given = self.client.send_long(via, ask).await?;
         let mut events = HashMap::new();
@@ -315,27 +556,78 @@ impl Federation {
         for id in store.have_events(&ids).await? {
             events.remove(&id);
         }
-        Ok(LeftOut::new(join, via, events))
+        Ok(LeftOut::new(join, via, false, events))
     }
 
-    /// Checks what was left out of a room as far as that can be done now, and brings what passes
-    /// into the room. With `from` nobody but that server is asked for anything.
-    async fn take_in_left_out(&self, room_id: &RoomId, from: Option<&ServerName>) -> Result<()> {
+    /// The same for the state after a gap, from the server that told it. `first` is the first event
+    /// after it.
+    async fn ask_for_left_out_of_gap(
+        &self,
+        first: &StoredEvent,
+        via: &ServerName,
+    ) -> Result<LeftOut> {
+        let room_id = first.pdu.room_id();
+        let rules = &self.rules_of(room_id).await?;
+        let ask =
+            get_room_state_ids::v1::Request::new(first.event_id().to_owned(), room_id.to_owned());
+        let given = self.client.send_long(via, ask).await?;
+        let in_state: HashSet<OwnedEventId> = given.pdu_ids.into_iter().collect();
+        let mut ids = given.auth_chain_ids;
+        ids.extend(in_state.iter().cloned());
+        let mut lacking: Vec<OwnedEventId> = self.not_stored(&ids).await?.into_iter().collect();
+        lacking.sort_unstable();
+        lacking.truncate(MOST_ASKED);
+        let mut given = futures::stream::iter(lacking)
+            .map(|id: OwnedEventId| async move {
+                let event = self.ask_for_event(via, &id, rules).await;
+                let event = event.and_then(|event| Ok(Pdu::from_canonical(event, rules)?));
+                (id, event)
+            })
+            .buffer_unordered(STATE_FETCH_PARALLEL);
+        let mut events = HashMap::new();
+        let mut memory = 0;
+        while let Some((id, event)) = given.next().await {
+            if let Ok(event) = event
+                && *event.event_id() == *id
+            {
+                let left_out = LeftOutEvent::new(&event, in_state.contains(&id), Vec::new());
+                memory += left_out.text.len();
+                events.insert(id, left_out);
+            }
+            if memory > MOST_KEPT_OF_GAP {
+                break;
+            }
+        }
+        drop(given);
+        Ok(LeftOut::new(first, via, true, events))
+    }
+
+    async fn rules_of(&self, room_id: &RoomId) -> Result<RoomVersionRules> {
+        let room = self.services.store.get_room(room_id).await?;
+        let room = room.ok_or_else(|| Error::Rejected("the room is gone".into()))?;
+        Ok(room_version::rules(&room.room_version)?)
+    }
+
+    /// Checks what was left out of a room at `at` as far as that can be done now, and brings what
+    /// passes into the room. With `from` nobody but that server is asked for anything.
+    async fn take_in_left_out(
+        &self,
+        room_id: &RoomId,
+        at: &EventId,
+        from: Option<&ServerName>,
+    ) -> Result<()> {
         let store = &self.services.store;
         let Some(room) = store.get_room(room_id).await? else {
             self.left_out.remove(room_id);
             return Ok(());
         };
         let rules = room_version::rules(&room.room_version)?;
-        let Some(turn) = self.left_out.get(room_id).map(|l| Arc::clone(&l.turn)) else {
+        let Some(turn) = self.with_left_out(room_id, at, |l| Arc::clone(&l.turn)) else {
             return Ok(());
         };
         let _turn = turn.lock().await;
         let mut look = Look::default();
-        let (join, via) = {
-            let Some(left_out) = self.left_out.get(room_id) else {
-                return Ok(());
-            };
+        let begun = self.with_left_out(room_id, at, |left_out| {
             for (id, event) in &left_out.events {
                 if from.is_none_or(|from| event.silent.iter().all(|server| server == from)) {
                     look.events.insert(id.clone(), event.clone());
@@ -343,10 +635,22 @@ impl Federation {
                     look.waiting.insert(id.clone());
                 }
             }
-            (left_out.join.clone(), left_out.via.clone())
+            (left_out.via.clone(), left_out.after_gap)
+        });
+        let Some((via, after_gap)) = begun else {
+            return Ok(());
         };
+        // Another gap of the room may have been looked at just now.
+        if after_gap && from.is_some() && !self.may_bring_in(room_id) {
+            return Ok(());
+        }
 
-        let until = Instant::now() + MAX_ASKING;
+        let until = Instant::now()
+            + if after_gap {
+                MAX_ASKING_FOR_GAP
+            } else {
+                MAX_ASKING
+            };
         let checked = self
             .check_left_out(&room, &rules, &via, &mut look, until)
             .await?;
@@ -365,20 +669,55 @@ impl Federation {
             });
 
             let _guard = self.services.lock_room(room_id).await;
-            let since = match self.left_out.get(room_id) {
-                Some(left_out) if left_out.join == join => left_out.since,
+            let noted = self.with_left_out(room_id, at, |left_out| {
+                self.note_late_state(room_id, left_out, &state);
+                left_out.since
+            });
+            let Some(since) = noted else {
                 // The room was joined anew, or left.
-                _ => return Ok(()),
+                return Ok(());
             };
-            self.note_late_state(room_id, &state);
-            self.services.bring_in_state(room_id, &state).await?;
+            if after_gap {
+                state = self.late_that_hold_now(room_id, &rules, state).await?;
+            }
+            let brought_in = (self.services)
+                .bring_in_state(room_id, &state, after_gap)
+                .await?;
+            if brought_in
+                && after_gap
+                && let Some(mut late) = self.late_state.get_mut(room_id)
+            {
+                late.times += 1;
+            }
             self.recheck_rejected(room_id, &rules, since).await?;
-            tracing::info!(%room_id, accepted, state = state.len(), waiting = look.waiting.len(), "what was left out of a joined room could be checked now");
+            tracing::info!(%room_id, accepted, state = state.len(), waiting = look.waiting.len(), after_gap, "what was left out of a room could be checked now");
         }
-        if self.note_looked_at(room_id, &join, look) {
-            store.forget_awaiting_auth(&join).await?;
+        if self.note_looked_at(room_id, at, look) {
+            store.forget_awaiting_auth(at).await?;
         }
         Ok(())
+    }
+
+    /// Which of these state events, which came late, the room gets. Caller holds the room lock.
+    async fn late_that_hold_now(
+        &self,
+        room_id: &RoomId,
+        rules: &RoomVersionRules,
+        late: Vec<Pdu>,
+    ) -> Result<Vec<Pdu>> {
+        if late.is_empty() {
+            return Ok(late);
+        }
+        let ctx = self.services.room_context(room_id, &[]).await?;
+        if let Some(group) = ctx.state_group {
+            return self
+                .late_that_hold(room_id, rules, &Before::Group(group), &late)
+                .await;
+        }
+        let _place = self.services.state_place_for_branches(room_id, 2).await?;
+        let now = state_map(self.services.store.current_state(room_id).await?);
+        self.late_that_hold(room_id, rules, &Before::Whole(now), &late)
+            .await
     }
 
     /// Verifies the events of `look`, with the keys that can be had until then. Gives those that
@@ -439,7 +778,7 @@ impl Federation {
                 _ => {
                     let silent = self.gave_no_answer(&keys, &event, rules);
                     if silent.is_empty() {
-                        tracing::info!(%room_id, event_id = %id, sender = %event.sender(), "an event that was left out of a joined room stays out: it is not valid");
+                        tracing::info!(%room_id, event_id = %id, sender = %event.sender(), "an event that was left out of a room stays out: it is not valid");
                         look.refused.insert(id.to_owned());
                     } else {
                         look.waiting.insert(id.to_owned());
@@ -497,7 +836,7 @@ impl Federation {
                     look.waiting.insert(id);
                 }
                 Err(e) => {
-                    tracing::info!(%room_id, event_id = %id, error = %e, "an event that was left out of a joined room stays out");
+                    tracing::info!(%room_id, event_id = %id, error = %e, "an event that was left out of a room stays out");
                     look.refused.insert(id);
                 }
             }
@@ -506,80 +845,135 @@ impl Federation {
     }
 
     /// Keeps what waits on after a look at it. Whether that is nothing.
-    fn note_looked_at(&self, room_id: &RoomId, join: &EventId, look: Look) -> bool {
-        let Some(mut left_out) = self.left_out.get_mut(room_id) else {
-            return false;
-        };
-        if left_out.join != *join {
-            return false;
-        }
-        for (id, event) in look.events {
-            if !look.waiting.contains(&id) {
-                left_out.events.remove(&id);
-            } else if let Some(kept) = left_out.events.get_mut(&id) {
-                *kept = event;
+    fn note_looked_at(&self, room_id: &RoomId, at: &EventId, look: Look) -> bool {
+        let done = self.with_left_out(room_id, at, |left_out| {
+            for (id, event) in look.events {
+                if !look.waiting.contains(&id) {
+                    left_out.events.remove(&id);
+                } else if let Some(kept) = left_out.events.get_mut(&id) {
+                    *kept = event;
+                }
             }
-        }
-        left_out.note_silent();
-        let done = left_out.events.is_empty();
-        drop(left_out);
+            left_out.note_silent();
+            left_out.events.is_empty()
+        });
+        let done = done == Some(true);
         if done {
-            self.left_out.remove(room_id);
+            self.take_left_out(room_id, at);
         }
         done
     }
 
-    fn note_late_state(&self, room_id: &RoomId, found: &[Pdu]) {
-        let Some(joined_at) = self.left_out.get(room_id).map(|l| l.joined_at) else {
+    fn note_late_state(&self, room_id: &RoomId, left_out: &LeftOut, found: &[Pdu]) {
+        let after_gap = left_out.after_gap;
+        // Nobody is put out of what they were let into meanwhile.
+        let found = (found.iter()).filter(|event| !after_gap || !puts_out(event));
+        let found = state_map_from_pdus(found);
+        let mut late = self.late_state.entry(room_id.to_owned()).or_default();
+        late.since = Some(Instant::now());
+        if let Some(earlier) = late.of.iter_mut().find(|late| late.at == left_out.at) {
+            let mut state = (*earlier.state).clone();
+            state.extend(found);
+            earlier.state = Arc::new(state);
+            earlier.whole.clear();
             return;
-        };
-        let earlier = self.late_state.get(room_id).map(|l| Arc::clone(&l.state));
-        let mut state = earlier.map_or_else(StateMap::new, |state| (*state).clone());
-        state.extend(state_map_from_pdus(found));
-        let late = LateState {
-            joined_at,
-            state: Arc::new(state),
+        }
+        let place = late
+            .of
+            .partition_point(|l| l.placed_at < left_out.placed_at);
+        let new = LateState {
+            at: left_out.at.clone(),
+            placed_at: left_out.placed_at,
+            after_gap,
+            state: Arc::new(found),
             whole: HashMap::new(),
-            since: Instant::now(),
         };
-        self.late_state.insert(room_id.to_owned(), late);
+        late.of.insert(place, new);
+        let gaps = late.of.iter().filter(|late| late.after_gap).count();
+        if gaps > MOST_GAPS
+            && let Some(oldest) = late.of.iter().position(|late| late.after_gap)
+        {
+            late.of.remove(oldest);
+        }
     }
 
     /// The state after the event at `at` in the stream, which is stored with `group`: with what was
-    /// left out when we joined and came since, if the event is from after that.
+    /// left out before that, when we joined or after a gap, and came since.
     pub(crate) async fn with_late_state(
         &self,
         room_id: &RoomId,
+        rules: &RoomVersionRules,
         group: StateGroupId,
         at: i64,
     ) -> Result<StateGroupId> {
-        let state = match self.late_state.get(room_id) {
-            Some(late) if at >= late.joined_at => match late.whole.get(&group) {
-                Some(whole) => return Ok(*whole),
-                None => Arc::clone(&late.state),
-            },
-            _ => return Ok(group),
+        let late: Vec<_> = match self.late_state.get(room_id) {
+            Some(late) => (late.of.iter())
+                .filter(|late| at >= late.placed_at)
+                .map(|late| (late.at.clone(), late.after_gap, Arc::clone(&late.state)))
+                .collect(),
+            None => return Ok(group),
         };
-        let store = &self.services.store;
+        let mut group = group;
+        for (at, after_gap, state) in late {
+            let known = self.late_state.get(room_id).and_then(|late| {
+                let late = late.of.iter().find(|late| late.at == at)?;
+                late.whole.get(&group).copied()
+            });
+            if let Some(whole) = known {
+                group = whole;
+                continue;
+            }
+            let lacking = if after_gap {
+                self.lacking_after_gap(room_id, rules, group, &state)
+                    .await?
+            } else {
+                self.lacking_since_join(group, &state).await?
+            };
+            let whole = if lacking.is_empty() {
+                group
+            } else {
+                let lacking = lacking.into_iter().collect();
+                let store = &self.services.store;
+                store
+                    .create_state_group(room_id, Some(group), &lacking)
+                    .await?
+            };
+            if let Some(mut late) = self.late_state.get_mut(room_id)
+                && let Some(late) = late.of.iter_mut().find(|late| late.at == at)
+                && Arc::ptr_eq(&late.state, &state)
+            {
+                late.whole.insert(group, whole);
+            }
+            group = whole;
+        }
+        Ok(group)
+    }
+
+    /// What was left out when we joined, but for the places in which something came since.
+    async fn lacking_since_join(&self, group: StateGroupId, state: &StateMap) -> Result<StateMap> {
         let keys: Vec<_> = state.keys().cloned().collect();
-        let mut lacking = (*state).clone();
+        let mut lacking = state.clone();
+        let store = &self.services.store;
         for entry in store.state_at_group_filtered(group, &keys).await? {
             lacking.remove(&(entry.event_type, entry.state_key));
         }
-        let whole = if lacking.is_empty() {
-            group
-        } else {
-            let lacking = lacking.into_iter().collect();
-            store
-                .create_state_group(room_id, Some(group), &lacking)
-                .await?
-        };
-        if let Some(mut late) = self.late_state.get_mut(room_id)
-            && Arc::ptr_eq(&late.state, &state)
-        {
-            late.whole.insert(group, whole);
-        }
-        Ok(whole)
+        Ok(lacking)
+    }
+
+    /// What was left out after a gap, as far as it holds in the state of this group.
+    async fn lacking_after_gap(
+        &self,
+        room_id: &RoomId,
+        rules: &RoomVersionRules,
+        group: StateGroupId,
+        state: &StateMap,
+    ) -> Result<StateMap> {
+        let ids: Vec<OwnedEventId> = state.values().cloned().collect();
+        let late: Vec<Pdu> = self.events_by_id(&ids).await?.into_values().collect();
+        let hold = self
+            .late_that_hold(room_id, rules, &Before::Group(group), &late)
+            .await?;
+        Ok(state_map_from_pdus(&hold))
     }
 }
 
@@ -659,6 +1053,26 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_tells_of_many_gaps_pushes_out_its_own() {
+        let gap = |at: &str, since, via: &str, cost| Gap {
+            room_id: ruma::room_id!("!room").to_owned(),
+            at: EventId::parse(at).unwrap(),
+            since,
+            via: ServerName::parse(via).unwrap(),
+            cost,
+        };
+        let gaps = vec![
+            gap("$first", 1, "one.test", 50),
+            gap("$second", 2, "many.test", 20),
+            gap("$third", 3, "many.test", 20),
+            gap("$fourth", 4, "many.test", 20),
+        ];
+        let forgotten = Gap::to_forget(gaps).unwrap();
+        assert_eq!(forgotten.at, *event_id!("$second"));
+        assert!(Gap::to_forget(Vec::new()).is_none());
+    }
+
+    #[test]
     fn a_server_that_sends_much_is_looked_at_with_pauses() {
         let (server, other) = (server_name!("talks.test"), server_name!("other.test"));
         let event = LeftOutEvent {
@@ -667,10 +1081,11 @@ mod tests {
             silent: vec![server.to_owned()],
         };
         let mut left_out = LeftOut {
-            join: event_id!("$join").to_owned(),
-            joined_at: 1,
+            at: event_id!("$join").to_owned(),
+            placed_at: 1,
             since: 1,
             via: other.to_owned(),
+            after_gap: false,
             events: HashMap::from([(event_id!("$left-out").to_owned(), event)]),
             silent: HashSet::new(),
             heard: HashMap::new(),

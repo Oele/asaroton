@@ -85,7 +85,7 @@ const MAX_PRESENCE_LOOKUPS: usize = 100;
 const STATE_CACHE_ENTRIES: usize = 500_000;
 /// Events of a fetched state that are fetched at once (`fetch_state_before`). Synapse, for one,
 /// queues a peer's requests beyond a few at a time and refuses beyond fifty.
-const STATE_FETCH_PARALLEL: usize = 10;
+pub(crate) const STATE_FETCH_PARALLEL: usize = 10;
 /// How many events of one state are fetched at most, and how many requests for them may go without
 /// an answer before the state is given up.
 const MAX_STATE_FETCHED: usize = 50_000;
@@ -2179,7 +2179,7 @@ impl Federation {
         if let Some(groups) = self.groups_before(pdu).await? {
             let mut different = HashSet::new();
             for (group, at) in groups {
-                different.insert(self.with_late_state(room_id, group, at).await?);
+                different.insert(self.with_late_state(room_id, rules, group, at).await?);
             }
             if different.len() == 1
                 && let Some(&group) = different.iter().next()
@@ -2203,7 +2203,7 @@ impl Federation {
                     stream_ordering,
                     ..
                 }) => After::Group(
-                    self.with_late_state(room_id, group, stream_ordering)
+                    self.with_late_state(room_id, rules, group, stream_ordering)
                         .await?,
                 ),
                 stored => {
@@ -2286,7 +2286,7 @@ impl Federation {
                 After::Outlier(event, groups) => {
                     let mut before = States::default();
                     for (group, at) in groups {
-                        let group = self.with_late_state(room_id, group, at).await?;
+                        let group = self.with_late_state(room_id, rules, group, at).await?;
                         self.add_state(&place, &mut before, group).await?;
                     }
                     let state = self.resolve_all(room_id, rules, &before, &[]).await?;
@@ -3606,6 +3606,8 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
 mod beyond_gap_tests;
 #[cfg(test)]
 mod known_state_tests;
+#[cfg(test)]
+mod late_tests;
 #[cfg(test)]
 mod meeting_tests;
 #[cfg(test)]

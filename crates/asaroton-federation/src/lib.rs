@@ -138,11 +138,13 @@ pub struct Federation {
     silent_servers: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
     /// Servers that did not answer when they were last asked for a file, and when that was.
     media_failures: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
-    /// What was left out of rooms that this server joined, as it could not be checked then, whose
-    /// turn it is to be looked at again, and what came of it (see `left_out`).
-    left_out: dashmap::DashMap<ruma::OwnedRoomId, left_out::LeftOut>,
-    left_out_turn: tokio::sync::Mutex<()>,
-    late_state: dashmap::DashMap<ruma::OwnedRoomId, left_out::LateState>,
+    /// What was left out of the state of rooms that this server joined, and of others after a gap,
+    /// as it could not be checked then, whose turn it is to be looked at again, and what came of it
+    /// (see `left_out`).
+    left_out: dashmap::DashMap<ruma::OwnedRoomId, Vec<left_out::LeftOut>>,
+    left_out_turn: tokio::sync::Semaphore,
+    gap_turns: tokio::sync::Semaphore,
+    late_state: dashmap::DashMap<ruma::OwnedRoomId, left_out::LateStates>,
     /// The keys of servers that sent a request and are not known otherwise.
     visitors: visitors::Visitors,
     /// Servers that were asked for their keys on behalf of others.
@@ -220,7 +222,8 @@ impl Federation {
             silent_servers: dashmap::DashMap::new(),
             media_failures: dashmap::DashMap::new(),
             left_out: dashmap::DashMap::new(),
-            left_out_turn: tokio::sync::Mutex::default(),
+            left_out_turn: tokio::sync::Semaphore::new(1),
+            gap_turns: tokio::sync::Semaphore::new(left_out::LOOKS_AT_GAPS),
             late_state: dashmap::DashMap::new(),
             visitors: visitors::Visitors::default(),
             notary: notary::Notary::default(),
@@ -278,7 +281,8 @@ impl Federation {
                         .media_failures
                         .retain(|_, at| at.elapsed() < hooks::MEDIA_FAILURE_TTL);
                     cache_owner.late_state.retain(|_, late| {
-                        late.since.elapsed() < std::time::Duration::from_hours(24)
+                        let day = std::time::Duration::from_hours(24);
+                        late.since.is_some_and(|since| since.elapsed() < day)
                     });
                     cache_owner.visitors.prune();
                     cache_owner.discovery.prune();
