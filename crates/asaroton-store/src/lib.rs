@@ -1236,7 +1236,8 @@ pub trait AccountDataStore: Send + Sync {
     async fn max_account_data_stream_id(&self) -> Result<i64>;
     /// Removes all of a user's account data, global and per room, their push rules and their
     /// filters, their key backups, their cross-signing keys and the signatures by and on their
-    /// keys, for good (account erasure; nobody syncs as the user any more, so nothing is
+    /// keys, their receipts and thread subscriptions, and what an administrator asked them for
+    /// support, for good (account erasure; nobody syncs as the user any more, so nothing is
     /// left behind to report the deletion).
     async fn erase_account_data(&self, user_id: &UserId) -> Result<()>;
     async fn create_filter(&self, user_id: &UserId, filter: &serde_json::Value) -> Result<i64>;

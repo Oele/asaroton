@@ -1,7 +1,10 @@
 // What a deactivation leaves to be done, and what an erasure deletes, on every database alike.
 async fn check_departures(db: &dyn asaroton_store::Store) {
-    use asaroton_store::{BackupKey, NewPassword, NewUser, Pusher, SignOut, UnfinishedDeparture};
-    use ruma::{DeviceId, UserId, device_id, room_id, server_name, user_id};
+    use asaroton_store::{
+        BackupKey, NewPassword, NewUser, Pusher, Receipt, SignOut, SupportRead, SupportRequest,
+        SupportUpdate, UnfinishedDeparture,
+    };
+    use ruma::{DeviceId, UserId, device_id, event_id, room_id, server_name, user_id};
     use serde_json::json;
 
     let (ann, bob) = (user_id!("@ann:here.test"), user_id!("@bob:here.test"));
@@ -93,7 +96,59 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
         db.put_backup_keys(user, &version, &[key]).await.unwrap();
         db.set_cross_signing_key(user, "master", &json!({"keys": {}})).await.unwrap();
         db.set_account_data(user, None, "m.direct", &json!({})).await.unwrap();
+        for receipt_type in ["m.read", "m.read.private"] {
+            db.set_receipt(Receipt {
+                room_id: room.to_owned(),
+                user_id: user.to_owned(),
+                receipt_type: receipt_type.into(),
+                thread_id: None,
+                event_id: event_id!("$read").to_owned(),
+                data: json!({"ts": 1}),
+                stream_id: 0,
+            })
+            .await
+            .unwrap();
+        }
+        db.subscribe_thread(user, room, event_id!("$thread"), false).await.unwrap();
+        // The one is asked by the other.
+        let operator = if user == ann { bob } else { ann };
+        db.create_support_request(&SupportRequest {
+            request_id: format!("for {user}"),
+            account_id: user.to_string(),
+            operator_id: operator.to_string(),
+            operator_session: "session".into(),
+            reason: "no messages".into(),
+            phase: "pending".into(),
+            requested_ts: 1,
+            expires_ts: 100,
+            decided_ts: None,
+            issued_ts: None,
+            closed_ts: None,
+            closed_by: None,
+        })
+        .await
+        .unwrap();
+        let request = format!("for {user}");
+        for change in [SupportUpdate::Approve, SupportUpdate::Issue("digest")] {
+            assert!(db.update_support_request(&request, change, 2).await.unwrap());
+        }
+        let read = SupportRead {
+            read_ts: 3,
+            operation: "devices".into(),
+            room_id: None,
+        };
+        assert!(db.record_support_read(&request, "digest", &read).await.unwrap());
     }
+    // Receipts, whether there is a subscription, requests for support and what was read for them.
+    let traces = async |user: &UserId| {
+        let subscription = db.get_thread_subscription(user, room, event_id!("$thread"));
+        (
+            db.user_receipts(room, user).await.unwrap().len(),
+            subscription.await.unwrap().is_some(),
+            db.account_support_requests(user.as_str()).await.unwrap().len(),
+            db.support_reads(&format!("for {user}")).await.unwrap().len(),
+        )
+    };
     for (target, signer) in [(ann, bob), (bob, ann), (bob, bob)] {
         db.add_key_signature(target, "master", signer, "key", "signature").await.unwrap();
     }
@@ -128,7 +183,10 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
     assert!(last[0].erase);
     assert_eq!(db.erased_users().await.unwrap(), marked);
 
+    assert_eq!(traces(ann).await, (2, true, 1, 1));
     db.erase_account_data(ann).await.unwrap();
+    assert_eq!(traces(ann).await, (0, false, 0, 0));
+    assert_eq!(traces(bob).await, (2, true, 1, 1));
     assert!(db.get_backup_version(ann, None).await.unwrap().is_none());
     assert!(db.get_cross_signing_key(ann, "master").await.unwrap().is_none());
     assert_eq!(db.account_data_since(ann, 0).await.unwrap().len(), 0);

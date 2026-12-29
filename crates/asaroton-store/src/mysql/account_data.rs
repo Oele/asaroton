@@ -213,6 +213,11 @@ impl AccountDataStore for MySqlStore {
             "DELETE FROM cross_signing_keys WHERE user_hash=UNHEX(SHA2(?,256))",
             "DELETE FROM key_signatures WHERE target_user_hash=UNHEX(SHA2(?,256))",
             "DELETE FROM key_signatures WHERE signing_user_hash=UNHEX(SHA2(?,256))",
+            "DELETE FROM receipts WHERE user_hash=UNHEX(SHA2(?,256))",
+            "DELETE FROM thread_subscriptions WHERE user_hash=UNHEX(SHA2(?,256))",
+            "DELETE r FROM support_reads r JOIN support_requests q ON q.request_id=r.request_id
+             WHERE q.account_id=?",
+            "DELETE FROM support_requests WHERE account_id=?",
         ] {
             sqlx::query(statement).bind(user).execute(&mut *tx).await?;
         }

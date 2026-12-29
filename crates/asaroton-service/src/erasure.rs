@@ -471,8 +471,8 @@ impl Services {
     }
 
     /// The rest of an erasure: the account's other data goes (account data with push rules,
-    /// filters, key backups, cross-signing keys, profile). Its pushers and email addresses went
-    /// with the deactivation.
+    /// filters, key backups, cross-signing keys, receipts, thread subscriptions, requests for
+    /// support, profile). Its pushers and email addresses went with the deactivation.
     pub(crate) async fn erase_data(&self, user_id: &UserId) -> Result<()> {
         self.store.erase_account_data(user_id).await?;
         self.push_rules_cache.remove(user_id);

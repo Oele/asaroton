@@ -18,7 +18,8 @@ Then she deactivates with `erase: true`, and:
   redacted in `prev_content`, Alice's old membership without her display name; `/search` does
   not find them, and her sticky event is not in Carol's sticky section. The room's name, set by
   Alice and still the room's state, stays.
-- Alice's account data, push rules, filters, email addresses and profile are gone.
+- Alice's account data, push rules, filters, receipts, thread subscriptions, email addresses and
+  profile are gone.
 - On `/event`, `/backfill` and `/get_missing_events`, the server `early` still sees both
   sticky messages. The server `mock` joins after erasure and gets a redacted copy of
   Alice's message even while it is sticky. Only Bob's sticky message is pushed to it.
@@ -163,6 +164,9 @@ def run(hs, peers):
     ok(*hs.req("PUT", "/_matrix/client/v3/pushrules/global/override/net.example.rule",
                {"actions": [], "conditions": [{"kind": "event_match", "key": "content.body", "pattern": "secret"}]}, a), "push rule")
     ok(*hs.req("POST", f"/_matrix/client/v3/user/{q(alice)}/filter", {"room": {"timeline": {"limit": 5}}}, a), "filter")
+    for kind in ("m.read", "m.read.private"):
+        ok(*hs.req("POST", f"/_matrix/client/v3/rooms/{q(room)}/receipt/{kind}/{q(last_before)}", {}, a), kind)
+    ok(*hs.req("PUT", f"/_matrix/client/unstable/io.element.msc4306/rooms/{q(room)}/thread/{q(second)}/subscription", {}, a), "thread subscription")
     user = ("user_pk", f"(SELECT id FROM {base('users')} WHERE user_id = '{alice}')") if BACKEND == "mysql" else ("user_id", f"'{alice}'")
     query(f"INSERT INTO {base('user_threepids')} ({user[0]}, medium, address, validated_at, added_at)"
           f" VALUES ({user[1]}, 'email', 'alice@example.org', 0, 0)")
@@ -189,11 +193,12 @@ def run(hs, peers):
 
     def alice_rows():
         return {t: query(f"SELECT count(*) FROM {t} WHERE user_id = '{alice}'")[0][0]
-                for t in ("account_data", "push_rules", "filters", "user_threepids", "pushers")}
+                for t in ("account_data", "push_rules", "filters", "receipts", "thread_subscriptions", "user_threepids", "pushers")}
 
     before = alice_rows()
-    check(before["account_data"] != "0" and before["push_rules"] == "1" and before["filters"] != "0",
-          f"Alice has account data, a push rule and a filter before ({before})")
+    check(before["account_data"] != "0" and before["push_rules"] == "1" and before["filters"] != "0"
+          and before["receipts"] == "2" and before["thread_subscriptions"] == "1",
+          f"Alice has account data, a push rule, a filter, receipts and a thread subscription before ({before})")
 
     # ---------------------------------------------------------------- the erasure
     marks = {p: p.count() for p in (mock, early)}
@@ -207,7 +212,7 @@ def run(hs, peers):
 
     after = alice_rows()
     check(all(n == "0" for n in after.values()),
-          f"Alice's account data, push rules, filters, email addresses and pushers are gone ({after})")
+          f"Alice's account data, push rules, filters, receipts, thread subscriptions, email addresses and pushers are gone ({after})")
     st, r = hs.req("GET", f"/_matrix/client/v3/profile/{q(alice)}", None, b)
     check("displayname" not in r and "avatar_url" not in r and "m.tz" not in r, f"her profile is empty ({st}, {r})")
 
