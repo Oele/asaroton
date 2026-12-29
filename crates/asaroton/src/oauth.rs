@@ -202,6 +202,21 @@ fn active_user(user: asaroton_store::User) -> User {
     }
 }
 
+fn shown_device(d: asaroton_store::OauthDevice) -> Device {
+    Device {
+        device_id: d.device.device_id.to_string(),
+        display_name: d.device.display_name,
+        last_seen: d
+            .device
+            .last_seen_ts
+            .and_then(|ms| u64::try_from(ms).ok())
+            .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
+        last_seen_ip: d.device.last_seen_ip,
+        client_id: d.client_id,
+        dehydrated: d.dehydrated,
+    }
+}
+
 /// A hash to check a password against when the user does not exist, so that a refusal takes
 /// as long either way.
 static DUMMY_HASH: OnceLock<String> = OnceLock::new();
@@ -718,30 +733,13 @@ impl Host for AsarotonHost {
         let Some(user_id) = parse_user(user_id) else {
             return Ok(Vec::new());
         };
-        let store = &self.services.store;
-        let mut out = Vec::new();
-        for d in store
-            .list_devices(&user_id)
+        let devices = self
+            .services
+            .store
+            .oauth_devices(&user_id)
             .await
-            .map_err(failed("listing the devices of a user"))?
-        {
-            let client_id = store
-                .device_oauth(&user_id, &d.device_id)
-                .await
-                .map_err(failed("looking up a device"))?
-                .and_then(|(client, _)| client);
-            out.push(Device {
-                device_id: d.device_id.to_string(),
-                display_name: d.display_name,
-                last_seen: d
-                    .last_seen_ts
-                    .and_then(|ms| u64::try_from(ms).ok())
-                    .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
-                last_seen_ip: d.last_seen_ip,
-                client_id,
-            });
-        }
-        Ok(out)
+            .map_err(failed("listing the devices of a user"))?;
+        Ok(devices.into_iter().map(shown_device).collect())
     }
 
     async fn set_display_name(

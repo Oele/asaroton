@@ -1,7 +1,7 @@
 use ruma::{DeviceId, UserId};
 use sqlx::{MySql, Transaction};
 
-use super::{DEVICE_SELECT, MySqlStore, lock_account_id, lock_login_account};
+use super::{DEVICE_COLUMNS, DEVICES_OF_USER, MySqlStore, lock_account_id, lock_login_account};
 use crate::{
     AccessToken, Device, Error, RefreshToken, Result, account_rows::DeviceRow,
     has_oauth_admin_scope, now_ts,
@@ -70,7 +70,7 @@ impl MySqlStore {
         let name = user.as_str().as_bytes();
         let key = device.as_str().as_bytes();
         let row: DeviceRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{DEVICE_SELECT} AND d.device_hash=UNHEX(SHA2(?,256)) AND d.device_id=?"
+            "SELECT {DEVICE_COLUMNS} {DEVICES_OF_USER} AND d.device_hash=UNHEX(SHA2(?,256)) AND d.device_id=?"
         )))
         .bind(name)
         .bind(name)

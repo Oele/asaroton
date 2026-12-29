@@ -203,3 +203,13 @@ async fn identity_links_follow_the_exact_owner_account_and_credential_revision()
             .unwrap()
     );
 }
+
+#[path = "fixtures/oauth_devices.rs"]
+mod oauth_devices;
+
+#[tokio::test]
+async fn the_devices_of_an_account_come_with_their_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("devices.db").display());
+    oauth_devices::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

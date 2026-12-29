@@ -47,6 +47,7 @@ STORE_TESTS = {
     "mysql::memberships::tests::memberships_and_changes_survive_reopen": ("memberships", True),
     "mysql::memberships::tests::who_is_put_out_of_a_room_has_left_it": ("departures", False),
     "mysql::oauth::tests::oauth_entries_survive_reopen": ("oauth_kv", True),
+    "mysql::oauth::tests::the_devices_of_an_account_come_with_their_apps": ("oauth_devices", False),
     "mysql::one_time_keys::tests::claims_and_fallback_survive_reopen": ("", False),
     "mysql::receipts::tests::a_receipt_only_goes_forward": ("receipts_forward", False),
     "mysql::receipts::tests::receipt_publication_and_reads_survive_reopen": ("receipts", True),

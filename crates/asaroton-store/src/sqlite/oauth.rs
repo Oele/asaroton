@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use ruma::{DeviceId, UserId};
 
 use super::SqliteStore;
-use crate::{Error, OauthStore, Result};
+use crate::account_rows::{DEVICE_COLUMNS, OauthDeviceRow};
+use crate::{Error, OauthDevice, OauthStore, Result};
 
 // SQLite encodes NaN as SQL NULL, which would turn an invalid deadline into a permanent record.
 fn validate_expiry(deadline: Option<f64>) -> Result<()> {
@@ -13,6 +14,12 @@ fn validate_expiry(deadline: Option<f64>) -> Result<()> {
     }
     Ok(())
 }
+
+/// The dehydrated device of the user `?1`. A sign-in with its ID leaves it in that table, and
+/// gives it tokens.
+const DEHYDRATED: &str = "SELECT h.device_id FROM dehydrated_devices h WHERE h.user_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM access_tokens t WHERE t.user_id = h.user_id AND t.device_id = h.device_id)
+    AND NOT EXISTS (SELECT 1 FROM refresh_tokens t WHERE t.user_id = h.user_id AND t.device_id = h.device_id)";
 
 #[async_trait]
 impl OauthStore for SqliteStore {
@@ -28,6 +35,17 @@ impl OauthStore for SqliteStore {
         .bind(device_id.as_str())
         .fetch_optional(&self.readers)
         .await?)
+    }
+
+    async fn oauth_devices(&self, user_id: &UserId) -> Result<Vec<OauthDevice>> {
+        let rows: Vec<OauthDeviceRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {DEVICE_COLUMNS}, oauth_client_id, device_id IS ({DEHYDRATED}) AS dehydrated
+               FROM devices WHERE user_id = ?1 AND NOT hidden ORDER BY created_ts, device_id"
+        )))
+        .bind(user_id.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(OauthDevice::try_from).collect()
     }
 
     async fn oauth_kv_insert(

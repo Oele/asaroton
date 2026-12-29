@@ -131,10 +131,19 @@ class Scene:
         else:
             say(status == 200 and self.device_of(tokens["access_token"]) == f"FRESH{n}",
                 f"a code from before the move is exchanged ({status}, {age:.0f} s old)")
+        page, _, _ = self.consent(f"AGAIN{n}")
+        say('name="password"' not in page and f"AGAIN{n}" in page,
+            "the client is still registered and the browser still signed in: straight to consent")
+        status, answer = self.device_token(self.waiting)
+        say(status == 400 and answer.get("error") == "authorization_pending",
+            f"a device that was waiting still waits ({answer.get('error')})")
+        approved = self.approve(self.waiting)
         status, answer = self.token(**self.used)
         say(status == 400 and answer.get("error") == "invalid_grant", f"a code that was used is refused ({status})")
         if age < CODE_LIFE - 5:
             say(self.device_of(self.used_tokens["access_token"]) == 401, "and using it again ends its session")
+            page, _, _ = self.consent(f"AFTER{n}")
+            say('name="password"' in page, "and the browser that let it in is signed out")
 
         say(self.device_of(self.long["access_token"]) == "LONG", "the access token from before the move works")
         status, tokens = self.refresh(self.long["refresh_token"])
@@ -152,16 +161,9 @@ class Scene:
         status, answer = self.refresh(self.revoked["refresh_token"])
         say(self.device_of(self.revoked["access_token"]) == 401 and status == 400, "a revoked session stays ended")
 
-        page, _, _ = self.consent(f"AGAIN{n}")
-        say('name="password"' not in page and f"AGAIN{n}" in page,
-            "the client is still registered and the browser still signed in: straight to consent")
         status, tokens = self.device_token(self.approved)
         say(status == 200 and self.device_of(tokens["access_token"]) == f"APPROVED{n}",
             f"a device that was approved before the move gets its tokens ({status}, {tokens.get('error')})")
-        status, answer = self.device_token(self.waiting)
-        say(status == 400 and answer.get("error") == "authorization_pending",
-            f"a device that was waiting still waits ({answer.get('error')})")
-        approved = self.approve(self.waiting)
         time.sleep(self.waiting.get("interval", 1) + 0.5)
         status, tokens = self.device_token(self.waiting)
         say(approved and status == 200 and self.device_of(tokens["access_token"]) == f"WAITING{n}",
@@ -172,7 +174,7 @@ class Scene:
         say({"LONG", f"LOST{n}", f"REPLACED{n}"} <= devices and f"REVOKED{n}" not in devices,
             "the device list has the OAuth devices, without the revoked one")
         try:
-            _, tokens = self.sign_in(f"NEW{n}")
+            self.browser, tokens = self.sign_in(f"NEW{n}")
             say(self.device_of(tokens["access_token"]) == f"NEW{n}", "a new sign-in works with the same client ID")
         except AssertionError as error:
             say(False, f"a new sign-in works with the same client ID ({error})")

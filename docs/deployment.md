@@ -909,10 +909,12 @@ whether to erase their content. Deactivation signs out their devices. With erasu
 who join a room afterwards see the user's earlier events redacted. The pages, and the mails with
 codes that they send, are in English or Dutch, by the language that the browser asks for.
 
-A browser stays signed in to these pages for a week, or until the password changes (in whichever
-way) or the user signs out of every device (`POST /_matrix/client/v3/logout/all`). What it approved
-and no app has used yet ends with it. Apps that are signed in stay so after a new password, unless
-their sessions are signed out with it.
+A browser stays signed in to these pages for a week as long as an app that it let in is signed in,
+and for an hour without one. It is signed out before that when an app of the user that it knows of
+signs out, wherever that app is, when the password changes (in whichever way) and when the user
+signs out of every device (`POST /_matrix/client/v3/logout/all`). After the last two, what it
+approved and no app has used yet has ended too. Apps that are signed in stay so after a new
+password, unless their sessions are signed out with it.
 
 ### Administrative sessions
 

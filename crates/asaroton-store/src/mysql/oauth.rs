@@ -4,8 +4,13 @@ use async_trait::async_trait;
 use ruma::{DeviceId, UserId};
 use sqlx::{AssertSqlSafe, MySql, Transaction, types::Json};
 
-use super::{MySqlStore, registration::NOW_MS};
-use crate::{Error, OauthStore, Result};
+use super::{
+    MySqlStore,
+    registration::NOW_MS,
+    sessions::{DEVICE_COLUMNS, DEVICES_OF_USER},
+};
+use crate::account_rows::OauthDeviceRow;
+use crate::{Error, OauthDevice, OauthStore, Result};
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +20,13 @@ mod tests;
 const NOW_SECS: &str = "TIMESTAMPDIFF(MICROSECOND,'1970-01-01',UTC_TIMESTAMP(6)) * 0.000001";
 const KEY: &str =
     "kind_hash=UNHEX(SHA2(?,256)) AND key_hash=UNHEX(SHA2(?,256)) AND kind=? AND `key`=?";
+
+/// The dehydrated device of the user `u`. A sign-in with its ID leaves it in that table, and gives
+/// it tokens.
+const DEHYDRATED: &str =
+    "SELECT o.id FROM dehydrated_devices h JOIN devices o ON o.id=h.device_pk WHERE h.user_pk=u.id
+     AND NOT EXISTS (SELECT 1 FROM access_tokens t WHERE t.user_pk=o.user_pk AND t.device_hash=o.device_hash)
+     AND NOT EXISTS (SELECT 1 FROM refresh_tokens t WHERE t.user_pk=o.user_pk AND t.device_hash=o.device_hash)";
 
 fn deadline(expires_at: Option<f64>) -> Result<Option<f64>> {
     if expires_at.is_some_and(f64::is_nan) {
@@ -70,6 +82,21 @@ impl OauthStore for MySqlStore {
         .bind(device)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    async fn oauth_devices(&self, user: &UserId) -> Result<Vec<OauthDevice>> {
+        let user = user.as_str().as_bytes();
+        sqlx::query_as::<_, OauthDeviceRow>(AssertSqlSafe(format!(
+            "SELECT {DEVICE_COLUMNS}, d.oauth_client_id, d.id <=> ({DEHYDRATED}) AS dehydrated
+             {DEVICES_OF_USER} AND NOT d.hidden ORDER BY d.created_ts, d.device_id"
+        )))
+        .bind(user)
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(OauthDevice::try_from)
+        .collect()
     }
 
     async fn oauth_kv_insert(

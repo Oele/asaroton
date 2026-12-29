@@ -3,7 +3,7 @@
 use ruma::{OwnedDeviceId, OwnedUserId, UserId};
 
 use crate::{
-    AccessToken, Device, Erasure, Error, Result, StreamOrdering, TokenGrant, Ts,
+    AccessToken, Device, Erasure, Error, OauthDevice, Result, StreamOrdering, TokenGrant, Ts,
     UnfinishedDeparture, UnfinishedProfile, User,
 };
 
@@ -68,6 +68,25 @@ impl TryFrom<DeviceRow> for Device {
             last_seen_ts: r.last_seen_ts,
             last_seen_ip: r.last_seen_ip,
             last_seen_user_agent: r.last_seen_user_agent,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct OauthDeviceRow {
+    #[sqlx(flatten)]
+    device: DeviceRow,
+    oauth_client_id: Option<String>,
+    dehydrated: bool,
+}
+
+impl TryFrom<OauthDeviceRow> for OauthDevice {
+    type Error = Error;
+    fn try_from(r: OauthDeviceRow) -> Result<Self> {
+        Ok(OauthDevice {
+            device: r.device.try_into()?,
+            client_id: r.oauth_client_id,
+            dehydrated: r.dehydrated,
         })
     }
 }

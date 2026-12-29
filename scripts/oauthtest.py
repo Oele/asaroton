@@ -174,6 +174,15 @@ def check_deactivation(hs, meta, owner_token):
               f"the original room member keeps the message for erase={erase} ({st})")
 
 
+def sign_in_again(browser, response, after):
+    """Alice's browser asked for a page and got the login page: the page that it asked for, after her
+    sign-in."""
+    st, url, page = response
+    check(st == 200 and 'name="password"' in page, f"after {after} the page asks Alice to sign in ({st})")
+    action, fields = Browser.form(page, url)
+    return browser.open(action, {**fields, "username": "alice", "password": "pwpwpwpw"})
+
+
 def run(hs, peers):
     alice, a_token = hs.register("alice")
 
@@ -262,19 +271,19 @@ def run(hs, peers):
     check(st == 200 and DEVICE not in [d["device_id"] for d in devices.get("devices", [])], "and the device is gone")
 
     # A code that comes back a second time: refused, and what it was exchanged for ends
-    # (someone else may hold it). The browser is still signed in, so consent comes at once.
+    # (someone else may hold it).
     verifier3 = b64(os.urandom(32))
     authorize3 = meta["authorization_endpoint"] + "?" + urllib.parse.urlencode({
         "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT,
         "scope": "urn:matrix:client:api:* urn:matrix:client:device:OAUTHDEV3", "state": "s3",
         "code_challenge": b64(hashlib.sha256(verifier3.encode()).digest()), "code_challenge_method": "S256"})
-    st, url, page = browser.open(authorize3)
+    st, url, page = sign_in_again(browser, browser.open(authorize3), "the revocation")
     action, fields = Browser.form(page, url, {"action": "allow"})
     st, location, _ = browser.open(action, fields)
     code3 = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query)).get("code")
     exchange = {"grant_type": "authorization_code", "code": code3, "redirect_uri": REDIRECT, "client_id": client_id, "code_verifier": verifier3}
     st, t3 = post_form(meta["token_endpoint"], exchange)
-    check(st == 200, f"a signed-in browser goes straight to consent, and its code works ({st})")
+    check(st == 200, f"consent comes after that, and its code works ({st})")
     st, again = post_form(meta["token_endpoint"], exchange)
     check(st == 400 and again.get("error") == "invalid_grant", f"the same code a second time is refused ({st}, {again.get('error')})")
     st, who = hs.req("GET", "/_matrix/client/v3/account/whoami", None, t3.get("access_token"))
@@ -287,7 +296,7 @@ def run(hs, peers):
     st, pending = post_form(meta["token_endpoint"], {"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                                                     "device_code": grant["device_code"], "client_id": client_id})
     check(st == 400 and pending.get("error") == "authorization_pending", f"until someone approves, it waits ({pending.get('error')})")
-    st, url, page = browser.open(grant["verification_uri_complete"])
+    st, url, page = sign_in_again(browser, browser.open(grant["verification_uri_complete"]), "the code that came twice")
     check(st == 200 and "OAUTHDEV2" in page, f"the signed-in browser opens the device's link and sees what it would allow ({st})")
     action, fields = Browser.form(page, url, {"action": "allow"})
     st, url, page = browser.open(action, fields)
@@ -304,10 +313,10 @@ def run(hs, peers):
     # in standard base64, with '+', '/' and '='. Everything that names a device has to cope.
     odd = "l9ib+4uuYRsOD0pQS/q8xMz3uvJJ5ihdxS4NdaLL4h="
     verifier4 = b64(os.urandom(32))
-    st, url, page = browser.open(meta["authorization_endpoint"] + "?" + urllib.parse.urlencode({
+    st, url, page = sign_in_again(browser, browser.open(meta["authorization_endpoint"] + "?" + urllib.parse.urlencode({
         "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT,
         "scope": f"urn:matrix:client:api:* urn:matrix:client:device:{odd}", "state": "s4",
-        "code_challenge": b64(hashlib.sha256(verifier4.encode()).digest()), "code_challenge_method": "S256"}))
+        "code_challenge": b64(hashlib.sha256(verifier4.encode()).digest()), "code_challenge_method": "S256"})), "a sign-in for that device alone")
     action, fields = Browser.form(page, url, {"action": "allow"})
     st, location, _ = browser.open(action, fields)
     code4 = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query)).get("code")
@@ -402,7 +411,7 @@ def run(hs, peers):
     # stage of /keys/device_signing/upload) for clients that signed in through OAuth.
     account = meta.get("account_management_uri")
     check(bool(account) and account.startswith(meta["issuer"]), f"the metadata names the account page ({account})")
-    st, url, page = browser.open(account + "?action=org.matrix.devices_list")
+    st, url, page = sign_in_again(browser, browser.open(account + "?action=org.matrix.devices_list"), "the revocation of the last app")
     check(st == 200 and "OAUTHDEV2" in page, f"the signed-in browser lists Alice's sessions on the account page ({st})")
 
     def master(seed):

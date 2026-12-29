@@ -302,3 +302,15 @@ async fn oauth_entries_survive_reopen() -> Result<()> {
     db.close().await;
     Ok(())
 }
+
+#[path = "../../../tests/fixtures/oauth_devices.rs"]
+mod oauth_devices;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_oauth_devices_test"]
+async fn the_devices_of_an_account_come_with_their_apps() -> Result<()> {
+    let db = MySqlStore::connect(&std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap(), 2).await?;
+    oauth_devices::check(&db).await;
+    db.close().await;
+    Ok(())
+}

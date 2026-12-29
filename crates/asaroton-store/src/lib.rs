@@ -1982,6 +1982,8 @@ pub trait OauthStore: Send + Sync {
         user_id: &UserId,
         device_id: &DeviceId,
     ) -> Result<Option<(Option<String>, Option<String>)>>;
+    /// The user's devices, as [`UserStore::list_devices`] has them, in one read.
+    async fn oauth_devices(&self, user_id: &UserId) -> Result<Vec<OauthDevice>>;
     /// Add an entry unless a live one exists; whether it was added.
     async fn oauth_kv_insert(
         &self,

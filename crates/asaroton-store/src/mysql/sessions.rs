@@ -22,13 +22,13 @@ mod oauth;
 pub(super) use devices::upsert as upsert_device;
 pub(super) use oauth::trusted_client;
 
-const DEVICE_SELECT: &str = concat!(
-    "SELECT CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(d.device_id USING utf8mb4) AS device_id, ",
+pub(super) const DEVICE_COLUMNS: &str = concat!(
+    "CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(d.device_id USING utf8mb4) AS device_id, ",
     name_sql!("d.display_name"),
-    " AS display_name, d.created_ts, d.last_seen_ts, d.last_seen_ip, d.last_seen_user_agent
-     FROM devices d JOIN users u ON u.id = d.user_pk
-     WHERE u.user_hash = UNHEX(SHA2(?, 256)) AND u.user_id = ?"
+    " AS display_name, d.created_ts, d.last_seen_ts, d.last_seen_ip, d.last_seen_user_agent"
 );
+pub(super) const DEVICES_OF_USER: &str = "FROM devices d JOIN users u ON u.id = d.user_pk
+     WHERE u.user_hash = UNHEX(SHA2(?, 256)) AND u.user_id = ?";
 
 const ACCESS_SELECT: &str =
     "SELECT CONVERT(a.token USING utf8mb4) AS token, CONVERT(u.user_id USING utf8mb4) AS user_id,
@@ -127,7 +127,7 @@ impl MySqlStore {
         let key = device.as_str().as_bytes();
         let user = user.as_str().as_bytes();
         sqlx::query_as::<_, DeviceRow>(sqlx::AssertSqlSafe(format!(
-            "{DEVICE_SELECT} AND d.device_hash = UNHEX(SHA2(?, 256)) AND d.device_id = ?"
+            "SELECT {DEVICE_COLUMNS} {DEVICES_OF_USER} AND d.device_hash = UNHEX(SHA2(?, 256)) AND d.device_id = ?"
         )))
         .bind(user)
         .bind(user)
@@ -142,7 +142,7 @@ impl MySqlStore {
     pub async fn list_devices(&self, user: &UserId) -> Result<Vec<Device>> {
         let user = user.as_str().as_bytes();
         sqlx::query_as::<_, DeviceRow>(sqlx::AssertSqlSafe(format!(
-            "{DEVICE_SELECT} AND NOT d.hidden ORDER BY d.created_ts, d.device_id"
+            "SELECT {DEVICE_COLUMNS} {DEVICES_OF_USER} AND NOT d.hidden ORDER BY d.created_ts, d.device_id"
         )))
         .bind(user)
         .bind(user)

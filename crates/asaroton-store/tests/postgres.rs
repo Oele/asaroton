@@ -5937,6 +5937,14 @@ async fn a_deactivation_notes_what_is_left_to_do(pool: PgPool) {
     check_departures(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/oauth_devices.rs"]
+mod oauth_devices;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_devices_of_an_account_come_with_their_apps(pool: PgPool) {
+    oauth_devices::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/credential_version.rs"]
 mod credential_version;
 

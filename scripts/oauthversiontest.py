@@ -10,7 +10,8 @@ the consent page that was open approves nothing. An app that was signed in stays
 signed it out, and the browser in which the password was changed stays signed in too.
 
 Then both come at once: a code is exchanged, or the old password is given to the login page, while
-the password changes or every device is signed out. Whichever is first, nothing of it is left.
+the password changes or every device is signed out. Whichever is first, nothing of it is left. And
+two browsers change the password at the same moment: only that of the password that holds goes on.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -47,6 +48,13 @@ class Alice(Scene):
         assert status == 200, (status, answer)
         return answer["access_token"]
 
+    def has_password(self, password):
+        status, answer = self.hs.req("POST", API + "/login", {
+            "type": "m.login.password", "identifier": {"type": "m.id.user", "user": self.user},
+            "password": password, "device_id": "WHICH"})
+        assert status in (200, 403), (status, answer)
+        return status == 200
+
     def next_password(self):
         self.passwords += 1
         return f"password number {self.passwords}"
@@ -63,11 +71,15 @@ class Alice(Scene):
         assert status == 200, (status, answer)
         self.password = new
 
-    def on_the_page(self, browser):
-        new, page = self.next_password(), self.meta["issuer"] + "account/password"
-        status, url, text = browser.open(page)
+    def password_form(self, browser, new):
+        """The filled in form of the account page for a new password."""
+        status, url, text = browser.open(self.meta["issuer"] + "account/password")
         action, fields = Browser.form_with(text, url, 'name="new2"')
-        status, _, text = browser.open(action, {**fields, "current": self.password, "new": new, "new2": new})
+        return action, {**fields, "current": self.password, "new": new, "new2": new}
+
+    def on_the_page(self, browser):
+        new = self.next_password()
+        status, _, text = browser.open(*self.password_form(browser, new))
         assert status == 200 and "Your password is changed" in text, (status, text[:400])
         self.password = new
 
@@ -182,6 +194,26 @@ def both_at_once(alice):
         if alice.account_page(browser):
             left.append(n)
     check(left == [], f"a browser that signs in with the old password during the change of it is not signed in after it ({left})")
+
+    wrong, changed = [], 0
+    for n in range(16):
+        browsers, new = [Browser(), Browser()], [alice.next_password(), alice.next_password()]
+        for browser in browsers:
+            submit(browser, browser.open(alice.meta["issuer"] + "account/password"),
+                   {"username": alice.user, "password": alice.password})
+        forms = [alice.password_form(*one) for one in zip(browsers, new)]
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(browsers[0].open, *forms[0])
+            time.sleep(0.001 * n)
+            pages = [pool.submit(browsers[1].open, *forms[1]).result(), first.result()]
+        changed += sum("Your password is changed" in page for _, _, page in pages)
+        holds = [alice.has_password(password) for password in new]
+        assert sum(holds) == 1, (holds, pages)
+        alice.password = new[holds.index(True)]
+        signed_in = [alice.account_page(browser) for browser in browsers]
+        if any(there and not mine for there, mine in zip(signed_in, holds)):
+            wrong.append((n, holds, signed_in))
+    check(wrong == [], f"of two browsers that change the password at once, only the one whose password holds stays signed in ({changed} of 32 changed it, {wrong})")
 
 
 def run(hs, peers):

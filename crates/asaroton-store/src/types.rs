@@ -102,6 +102,17 @@ pub struct Device {
     pub last_seen_user_agent: Option<String>,
 }
 
+/// A device with what the sign-in through OAuth 2.0 asks of it besides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OauthDevice {
+    pub device: Device,
+    /// The OAuth client that it was let in for.
+    pub client_id: Option<String>,
+    /// It is the user's dehydrated device (MSC3814), which a client left here, and nobody signed in
+    /// with its ID.
+    pub dehydrated: bool,
+}
+
 /// A new Matrix device session. Its device and both credentials are issued together.
 #[derive(Clone, Debug)]
 pub struct NewDeviceSession<'a> {
