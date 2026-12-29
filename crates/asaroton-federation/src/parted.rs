@@ -14,7 +14,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use asaroton_core::{Pdu, state::StateMap};
+use asaroton_core::{
+    Pdu,
+    state::{StateMap, needs_state_res_v1, state_map_from_pdus},
+};
 use asaroton_service::whole_states::StatePlace;
 use asaroton_store::{Branches, CurrentStateEntry, StateGroupId, StoredEvent};
 use async_trait::async_trait;
@@ -244,6 +247,53 @@ impl Federation {
             }
         }
         Ok(found)
+    }
+
+    /// Which of these state events, which came late, belong in a state and are not there: those that
+    /// win where it meets a branch that has them. In rooms of version 1 the last branch counts,
+    /// whatever it has, so there they only fill places that are empty.
+    pub(crate) async fn late_that_hold(
+        &self,
+        room_id: &RoomId,
+        rules: &RoomVersionRules,
+        state: &Before,
+        late: &[Pdu],
+    ) -> Result<Vec<Pdu>> {
+        let mut hold = state_map_from_pdus(late);
+        let places: Vec<Place> = hold.keys().cloned().collect();
+        let (there, shared) = match state {
+            Before::Group(group) => {
+                let shared = Common::new(self, room_id, *group);
+                (shared.at(&places).await?, Some(shared))
+            }
+            Before::Whole(all) => (all.clone(), None),
+        };
+        hold.retain(|place, id| there.get(place) != Some(id));
+        if needs_state_res_v1(rules) {
+            hold.retain(|place, _| !there.contains_key(place));
+        } else if !hold.is_empty() {
+            let mut states = States::default();
+            let mut with_late = there.clone();
+            with_late.extend(hold.clone());
+            states.push(state.group(), there);
+            states.push(None, with_late);
+            let resolved = match shared {
+                Some(shared) => {
+                    let from = vec![shared.group; 2];
+                    let parted = Parted {
+                        states,
+                        from,
+                        shared,
+                    };
+                    self.resolve_parted(room_id, rules, &parted, late).await?.0
+                }
+                None => self.resolve_all(room_id, rules, &states, late).await?,
+            };
+            hold.retain(|place, id| resolved.get(place) == Some(id));
+        }
+        let mut late = late.to_vec();
+        late.retain(|event| hold.values().any(|id| id == event.event_id()));
+        Ok(late)
     }
 
     /// The labs look for this line (`scripts/fedlab.py`).

@@ -22,11 +22,11 @@ use crate::{
 };
 
 /// An event that is missing here.
-fn gap() -> &'static EventId {
+pub(super) fn gap() -> &'static EventId {
     event_id!("$c29tZXRoaW5nLXRoYXQtaXMtbm90LWhlcmUtYXQtYWxsISE")
 }
 
-const JOIN_RULES: &str = "m.room.join_rules";
+pub(super) const JOIN_RULES: &str = "m.room.join_rules";
 pub(super) const MEMBER: &str = "m.room.member";
 
 /// A room of alice, who is an admin, with users of another server.
@@ -181,7 +181,7 @@ impl Room {
     }
 
     /// Something that happened in the gap, as part of the `state` that the other server gives.
-    async fn in_gap(&self, event: Pdu, state: &mut StateMap) {
+    pub(super) async fn in_gap(&self, event: Pdu, state: &mut StateMap) {
         let (kind, key) = event.state_tuple().unwrap();
         state.insert((kind, key.to_owned()), event.event_id().to_owned());
         let event = PersistEvent {

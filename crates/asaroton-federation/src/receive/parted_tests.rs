@@ -3,17 +3,20 @@
 
 use std::{collections::HashSet, sync::atomic::Ordering};
 
-use asaroton_core::state::StateMap;
+use asaroton_core::{Pdu, state::StateMap};
+use asaroton_store::StoredEvent;
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::IndexedRandom};
 use ruma::{
-    OwnedEventId, OwnedUserId, RoomVersionId, api::client::room::create_room::v3::RoomPreset,
+    OwnedEventId, OwnedUserId, RoomVersionId, UserId,
+    api::client::room::create_room::v3::RoomPreset, user_id,
 };
 use serde_json::{Value, json};
 
 use super::{
     After, Outcome,
-    beyond_gap_tests::{MEMBER, Room, is},
+    beyond_gap_tests::{JOIN_RULES, MEMBER, Room, gap, is},
 };
+use crate::{around::Before, join::resident_tests::create_room};
 
 const LEVELS: &str = "m.room.power_levels";
 
@@ -163,4 +166,198 @@ async fn many_branches_of_version_11(pool: sqlx::PgPool) {
 #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
 async fn many_branches_of_version_12(pool: sqlx::PgPool) {
     many_branches(RoomVersionId::V12, pool).await;
+}
+
+const TOPIC: &str = "m.room.topic";
+
+type Written<'a> = (&'a UserId, &'a str, &'a str);
+
+/// A room to which some state came late.
+struct Late {
+    room: Room,
+    version: RoomVersionId,
+    /// The state after the events that are missing here, with what came late.
+    there: StateMap,
+}
+
+impl Late {
+    /// A new public room of alice with a topic, a moderator of the other server, and one more
+    /// member.
+    async fn next_room(&mut self, moderator: &UserId, member: &UserId) {
+        let room = &mut self.room;
+        let (services, version) = (&room.fed.services, self.version.clone());
+        room.id = create_room(services, &room.alice, version, RoomPreset::PublicChat).await;
+        room.alice_sets(TOPIC, json!({ "topic": "first" })).await;
+        self.moderator_has(moderator, 50).await;
+        for user in [moderator, member] {
+            let join = (user, MEMBER, user.as_str());
+            self.now(join, &is("join")).await;
+        }
+        self.there = self.room.state().await;
+    }
+
+    async fn moderator_has(&mut self, moderator: &UserId, power: i64) {
+        let levels = self.room.holds(LEVELS, "").await.unwrap();
+        let mut levels = self.room.content(&levels).await;
+        levels["users"][moderator.as_str()] = json!(power);
+        self.room.alice_sets(LEVELS, levels).await;
+    }
+
+    async fn alice_closes(&mut self) {
+        let rule = json!({ "join_rule": "invite" });
+        self.room.alice_sets(JOIN_RULES, rule).await;
+    }
+
+    /// Something that happened in the gap.
+    async fn missed(&mut self, (sender, kind, key): Written<'_>, content: &Value) -> Pdu {
+        let place = (sender, kind, Some(key));
+        let event = self.room.event(place, content, gap(), &self.there);
+        self.room.in_gap(event.clone(), &mut self.there).await;
+        event
+    }
+
+    /// Something that came since.
+    async fn now(&mut self, (sender, kind, key): Written<'_>, content: &Value) {
+        self.room.does(sender, kind, key, content).await;
+    }
+
+    /// The one event that no other builds on yet.
+    async fn last(&self) -> StoredEvent {
+        let store = &self.room.fed.services.store;
+        let tips = store.forward_extremities(&self.room.id).await.unwrap();
+        assert_eq!(tips.len(), 1);
+        store.get_event(&tips[0]).await.unwrap().unwrap()
+    }
+
+    /// Whether the state of the room gets these, now that they come: `all` of them, or none.
+    async fn gets(&self, late: &[&Pdu], all: bool, what: &str) {
+        let Room { fed, id, rules, .. } = &self.room;
+        let state = Before::Group(self.last().await.state_group.unwrap());
+        let late: Vec<Pdu> = late.iter().copied().cloned().collect();
+        let hold = fed.late_that_hold(id, rules, &state, &late).await.unwrap();
+        let hold: Vec<_> = hold.iter().map(Pdu::event_id).collect();
+        let mut wanted: Vec<_> = late.iter().map(Pdu::event_id).collect();
+        wanted.retain(|_| all);
+        assert_eq!(hold, wanted, "{what}, in version {}", self.version);
+    }
+}
+
+/// What came late against what the room has by then, which had not seen it.
+async fn what_came_late(version: RoomVersionId, pool: sqlx::PgPool) {
+    let (bob, mal, new) = (
+        user_id!("@bob:remote.test"),
+        user_id!("@mal:remote.test"),
+        user_id!("@new:remote.test"),
+    );
+    // There nothing is replaced.
+    let replaces = version != RoomVersionId::V1;
+    // There an event is judged by what it cites, also where that was replaced since.
+    let of_version_12 = version == RoomVersionId::V12;
+    let mut late = Late {
+        room: Room::of_version(version.clone(), pool, RoomPreset::PublicChat).await,
+        version,
+        there: StateMap::new(),
+    };
+    let own = |user: &'static UserId| (user, MEMBER, user.as_str());
+    let to_mal = (bob, MEMBER, mal.as_str());
+
+    late.next_room(bob, mal).await;
+    let ban = late.missed(to_mal, &is("ban")).await;
+    let state = late.room.state().await;
+    let hello = json!({ "msgtype": "m.text", "body": "hello" });
+    let last = late.last().await.pdu;
+    let place = (mal, "m.room.message", None);
+    let said = late.room.event(place, &hello, last.event_id(), &state);
+    let outcome = late.room.after_gap(&said, &state).await;
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+    let what = "a ban of somebody who only talked since";
+    late.gets(&[&ban], replaces, what).await;
+
+    late.next_room(bob, mal).await;
+    let ban = late.missed(to_mal, &is("ban")).await;
+    // Who takes it back knows it.
+    let last = late.last().await.pdu;
+    let place = (bob, MEMBER, Some(mal.as_str()));
+    let back = late
+        .room
+        .event(place, &is("leave"), last.event_id(), &late.there);
+    let outcome = late.room.after_gap(&back, &late.there).await;
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+    late.now(own(mal), &is("join")).await;
+    let what = "a ban that was taken back since";
+    late.gets(&[&ban], false, what).await;
+
+    late.next_room(bob, mal).await;
+    late.alice_closes().await;
+    late.there = late.room.state().await;
+    let kick = late.missed(to_mal, &is("leave")).await;
+    late.now(own(mal), &is("leave")).await;
+    late.now(to_mal, &is("invite")).await;
+    late.now(own(mal), &is("join")).await;
+    let what = "a leave of somebody who came back on an invitation";
+    late.gets(&[&kick], false, what).await;
+
+    late.next_room(bob, mal).await;
+    late.alice_closes().await;
+    late.there = late.room.state().await;
+    let kick = late.missed(to_mal, &is("leave")).await;
+    let renamed = json!({ "membership": "join", "displayname": "mal" });
+    late.now(own(mal), &renamed).await;
+    let what = "a leave of somebody who joined once more without one";
+    late.gets(&[&kick], replaces, what).await;
+
+    late.next_room(bob, mal).await;
+    let kick = late.missed(to_mal, &is("leave")).await;
+    late.now(own(mal), &is("leave")).await;
+    late.now(own(mal), &is("join")).await;
+    let what = "a leave of somebody who came back to a public room";
+    late.gets(&[&kick], false, what).await;
+
+    late.next_room(bob, mal).await;
+    let topic = json!({ "topic": "in the gap" });
+    let topic = late.missed((bob, TOPIC, ""), &topic).await;
+    let what = "a topic that is newer than the one that is there";
+    late.gets(&[&topic], replaces, what).await;
+    let since = json!({ "topic": "since" });
+    late.room.alice_sets(TOPIC, since).await;
+    late.gets(&[&topic], false, "a topic that is older").await;
+
+    late.next_room(bob, mal).await;
+    let topic = json!({ "topic": "in the gap" });
+    let topic = late.missed((bob, TOPIC, ""), &topic).await;
+    let ban = late.missed(to_mal, &is("ban")).await;
+    late.moderator_has(bob, 0).await;
+    let both = [&topic, &ban];
+    let what = "what somebody did who lost their power since";
+    late.gets(&both, of_version_12, what).await;
+
+    late.next_room(bob, mal).await;
+    let join = late.missed(own(new), &is("join")).await;
+    late.gets(&[&join], true, "a join").await;
+    late.alice_closes().await;
+    let what = "a join in a room that was closed since";
+    late.gets(&[&join], !replaces || of_version_12, what).await;
+
+    late.next_room(bob, mal).await;
+    late.now(to_mal, &is("ban")).await;
+    let ban = late.room.holds(MEMBER, mal.as_str()).await.unwrap();
+    let ban = late.room.fed.services.store.get_event(&ban).await;
+    let ban = ban.unwrap().unwrap().pdu;
+    late.gets(&[&ban], false, "what is there already").await;
+}
+
+/// There the last branch counts, whatever it has.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn what_came_late_in_version_1(pool: sqlx::PgPool) {
+    what_came_late(RoomVersionId::V1, pool).await;
+}
+
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn what_came_late_in_version_10(pool: sqlx::PgPool) {
+    what_came_late(RoomVersionId::V10, pool).await;
+}
+
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn what_came_late_in_version_12(pool: sqlx::PgPool) {
+    what_came_late(RoomVersionId::V12, pool).await;
 }
