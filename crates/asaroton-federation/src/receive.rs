@@ -34,7 +34,10 @@ use ruma::{
     RoomVersionId, ServerName,
     api::federation::{
         event::{get_event, get_room_state_ids},
-        transactions::{edu::Edu, send_transaction_message},
+        transactions::{
+            edu::{Edu, PresenceContent},
+            send_transaction_message,
+        },
     },
     events::room::member::MembershipState,
     events::{StateEventType, TimelineEventType},
@@ -3256,6 +3259,43 @@ impl Federation {
 
     // ------------------------------------------------------------------ EDUs
 
+    /// Takes in what another server says of the presence of its users. Those for whom it is new are
+    /// added to `changed`, also when it fails halfway.
+    async fn take_presence(
+        &self,
+        origin: &ServerName,
+        presence: PresenceContent,
+        changed: &mut Vec<OwnedUserId>,
+    ) -> Result<()> {
+        let services = &self.services;
+        let mut lookups = 0;
+        for update in presence.push {
+            let user = &update.user_id;
+            if user.server_name() != origin
+                || user.as_str().len() > MAX_ID_BYTES
+                || update.presence.as_str().len() > MAX_ID_BYTES
+            {
+                continue;
+            }
+            // With many users known, only those that somebody here can see are added.
+            if !services.presence.has_room_for(user) {
+                lookups += 1;
+                if lookups > MAX_PRESENCE_LOOKUPS
+                    || (services.store.rooms_for_user(user, "join").await?).is_empty()
+                {
+                    continue;
+                }
+            }
+            if services
+                .presence
+                .set_remote(user, update.presence, update.status_msg)
+            {
+                changed.push(user.clone());
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_edu(&self, origin: &ServerName, edu: Edu) -> Result<()> {
         let services: &Services = &self.services;
         match edu {
@@ -3338,26 +3378,10 @@ impl Federation {
                 }
             }
             Edu::Presence(p) => {
-                let mut lookups = 0;
-                for update in p.push {
-                    let user = &update.user_id;
-                    if user.server_name() != origin
-                        || user.as_str().len() > MAX_ID_BYTES
-                        || update.presence.as_str().len() > MAX_ID_BYTES
-                    {
-                        continue;
-                    }
-                    // With many users known, only those that somebody here can see are added.
-                    if !services.presence.has_room_for(user) {
-                        lookups += 1;
-                        if lookups > MAX_PRESENCE_LOOKUPS
-                            || (services.store.rooms_for_user(user, "join").await?).is_empty()
-                        {
-                            continue;
-                        }
-                    }
-                    services.set_remote_presence(user, update.presence, update.status_msg);
-                }
+                let mut changed = Vec::new();
+                let taken = self.take_presence(origin, p, &mut changed).await;
+                services.remote_presence_changed(changed);
+                taken?;
             }
             Edu::DeviceListUpdate(d) => self.device_list_update(origin, d).await?,
             Edu::SigningKeyUpdate(s) => self.signing_key_update(origin, s).await?,

@@ -1071,6 +1071,26 @@ impl RoomStore for PostgresStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn sharing_rooms_with_on(
+        &self,
+        users: &[OwnedUserId],
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        let sharing = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT user_id FROM room_memberships
+              WHERE room_id IN (SELECT room_id FROM room_memberships
+                                 WHERE user_id = ANY($1) AND membership = 'join')
+                AND membership = 'join' AND {SERVER} = $2 LIMIT $3"
+        )))
+        .bind(super::strings(users))
+        .bind(server.as_str())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(parse_ids(sharing))
+    }
+
     async fn joined_to_any(
         &self,
         users: &[OwnedUserId],

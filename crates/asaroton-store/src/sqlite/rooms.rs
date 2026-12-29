@@ -187,6 +187,28 @@ impl RoomStore for SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn sharing_rooms_with_on(
+        &self,
+        users: &[OwnedUserId],
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        // The index for the reason given at `members_of_server`.
+        let sharing = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT user_id FROM room_memberships INDEXED BY room_memberships_server_idx
+              WHERE room_id IN (SELECT room_id FROM room_memberships
+                                 WHERE user_id IN (SELECT value FROM json_each(?1))
+                                   AND membership = 'join')
+                AND membership = 'join' AND {SERVER} = ?2 LIMIT ?3"
+        )))
+        .bind(serde_json::to_string(users)?)
+        .bind(server.as_str())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(crate::parse_ids(sharing))
+    }
+
     async fn joined_to_any(
         &self,
         users: &[OwnedUserId],

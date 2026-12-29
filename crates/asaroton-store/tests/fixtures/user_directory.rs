@@ -268,6 +268,20 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
     assert_eq!(among(&[far, ben], &all).await, [ben, far]);
     assert_eq!(among(&[far], &["!read:here.test"]).await.len(), 0);
     assert_eq!(among(&[], &all).await.len() + among(&[far], &[]).await.len(), 0);
+    // Who of a server shares a room with somebody, once for each room.
+    let near = async |users: &[&ruma::UserId], server: &ruma::ServerName, limit| {
+        let users: Vec<_> = users.iter().map(|&user| user.to_owned()).collect();
+        let mut found = db.sharing_rooms_with_on(&users, server, limit).await.unwrap();
+        found.sort();
+        found
+    };
+    let (here, there) = (server_name!("here.test"), server_name!("there.test"));
+    assert_eq!(near(&[far], here, 9).await, [ann, ann]);
+    assert_eq!(near(&[far], here, 1).await, [ann]);
+    assert_eq!(near(&[ann, far], there, 9).await, [far, far, far]);
+    assert_eq!(near(&[far, ben], here, 9).await, [ben, ann, ann]);
+    assert_eq!(near(&[ben, user_id!("@no:x")], there, 9).await.len(), 0);
+    assert_eq!(near(&[], here, 9).await.len(), 0);
 
     // Ben is a guest: in one room, and no longer in another.
     for (room, found) in [

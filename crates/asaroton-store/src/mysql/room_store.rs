@@ -309,6 +309,15 @@ impl RoomStore for MySqlStore {
         Self::joined_memberships_of(self, users).await
     }
 
+    async fn sharing_rooms_with_on(
+        &self,
+        users: &[OwnedUserId],
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        Self::sharing_rooms_with_on(self, users, server, limit).await
+    }
+
     async fn joined_to_any(
         &self,
         users: &[OwnedUserId],

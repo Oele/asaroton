@@ -682,8 +682,7 @@ impl Services {
     /// Wakes the syncs and servers that hear of a change to the keys of `user_id`. It was stored
     /// with its news, the last at `at`.
     pub(crate) fn wake_for_keys(&self, user_id: &UserId, at: i64, servers: &[OwnedServerName]) {
-        let user_id = user_id.to_owned();
-        let followers = vec![Notification::DeviceLists { user_id }];
+        let followers = vec![Notification::DeviceLists(user_id.to_owned().into())];
         self.wake_when_reportable(SyncStream::DeviceLists, at, followers);
         let hooks = self.federation();
         for server in servers {

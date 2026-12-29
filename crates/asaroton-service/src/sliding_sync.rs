@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result, Services,
-    notifier::{self, Notification},
+    notifier::Notification,
     push::UnreadRules,
     rooms::timeline::{StreamToken, sent_by_ignored},
     sync::{IgnoreList, SyncToken, receipts_content},
@@ -1248,21 +1248,13 @@ impl Services {
                 // Device-list changes show only through the e2ee extension, and only those of
                 // the user and of people sharing a joined room; presence is never part of a
                 // sliding sync answer. Anybody's woke every waiting connection on a busy server,
-                // up to the 20 wake-ups and an early empty answer (tracker #133). Asked again
-                // after each wake-up, as a join may have added someone.
-                let of_interest = if req.extensions.e2ee {
-                    Some(self.users_of_interest(&user_id).await?)
-                } else {
-                    None
-                };
-                let news = notifier::wait_for(&mut rx, remaining, |n| match n {
+                // up to the 20 wake-ups and an early empty answer (tracker #133).
+                let news = self.wait_for_news(&mut rx, remaining, &user_id, |n| match n {
                     Notification::RoomEvent { room_id, .. }
                     | Notification::RoomEphemeral { room_id } => rooms.contains(room_id),
                     Notification::User { user_id: u } => *u == user_id,
-                    Notification::DeviceLists { user_id: u } => {
-                        of_interest.as_ref().is_some_and(|users| users.contains(u))
-                    }
-                    Notification::Presence { .. } => false,
+                    Notification::DeviceLists(_) => req.extensions.e2ee,
+                    Notification::Presence(_) => false,
                     // A profile change matters to a connection that hands out that user's
                     // profile (MSC4262).
                     Notification::Profile { user_id: u } => base
@@ -2250,8 +2242,7 @@ impl Services {
     )> {
         let mut users: BTreeSet<OwnedUserId> = BTreeSet::new();
         if p.scope.lists.is_none() && p.scope.rooms.is_none() {
-            users.extend(self.store.users_sharing_rooms_with(user).await?);
-            users.insert(user.to_owned());
+            users.extend(self.local_users_sharing_with(user).await?);
         } else {
             for (room_id, sel) in selections {
                 if sel.membership.membership != MembershipState::Join || !p.scope.applies(sel) {

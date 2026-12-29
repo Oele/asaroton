@@ -519,11 +519,9 @@ impl Federation {
 
     /// Wake the syncs that have to tell of these changes to device lists.
     fn report(&self, changes: impl IntoIterator<Item = (i64, OwnedUserId)>) {
-        let (positions, wake): (Vec<i64>, Vec<Notification>) = changes
-            .into_iter()
-            .map(|(at, user_id)| (at, Notification::DeviceLists { user_id }))
-            .unzip();
+        let (positions, users): (Vec<i64>, Vec<OwnedUserId>) = changes.into_iter().unzip();
         if let Some(newest) = positions.into_iter().max() {
+            let wake = vec![Notification::DeviceLists(users.into())];
             self.services
                 .wake_when_reportable(SyncStream::DeviceLists, newest, wake);
         }

@@ -535,36 +535,25 @@ impl Services {
         }
     }
 
-    /// Another server reports one of its users' presence.
-    pub fn set_remote_presence(
-        &self,
-        user: &UserId,
-        state: PresenceState,
-        status_msg: Option<String>,
-    ) {
-        if self.presence.set_remote(user, state, status_msg) {
-            self.notifier.notify(Notification::Presence {
-                user_id: user.to_owned(),
-            });
+    /// The presence of these users of other servers changed: wakes the syncs that hear of it.
+    pub fn remote_presence_changed(&self, users: Vec<OwnedUserId>) {
+        if !users.is_empty() {
+            self.notifier.notify(Notification::Presence(users.into()));
         }
     }
 
     /// Takes offline the users of other servers whose servers went silent about them (see
     /// [`REMOTE_TIMEOUT_MS`]), telling the clients that see them.
     fn expire_remote_presence(&self) {
-        for user in self
+        let silent = self
             .presence
-            .expire_remote_at(now_ts(), |u| self.is_local(u))
-        {
-            self.notifier
-                .notify(Notification::Presence { user_id: user });
-        }
+            .expire_remote_at(now_ts(), |u| self.is_local(u));
+        self.remote_presence_changed(silent);
     }
 
     async fn presence_changed(&self, user: &UserId) {
-        self.notifier.notify(Notification::Presence {
-            user_id: user.to_owned(),
-        });
+        self.notifier
+            .notify(Notification::Presence(user.to_owned().into()));
         if !self.is_local(user) {
             return;
         }

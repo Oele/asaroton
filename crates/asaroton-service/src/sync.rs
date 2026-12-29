@@ -18,7 +18,7 @@ use ruma::{
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Notification, Result, Services, glob_match, notifier,
+    Error, Notification, Result, Services, glob_match,
     presence::presence_event,
     push::UnreadRules,
     rooms::timeline::{membership_of, sent_by_ignored},
@@ -485,14 +485,11 @@ impl Services {
                 // Presence and device lists are reported only of the user and of those
                 // sharing a joined room; anybody else's woke every waiting sync on a busy
                 // server, up to the 20 wake-ups and an early empty answer (tracker #133).
-                // Asked again after each wake-up, as a join may have added someone.
-                let of_interest = self.users_of_interest(&user_id).await?;
-                let news = notifier::wait_for(&mut rx, remaining, |n| match n {
+                let news = self.wait_for_news(&mut rx, remaining, &user_id, |n| match n {
                     Notification::RoomEvent { room_id, .. }
                     | Notification::RoomEphemeral { room_id } => rooms.contains(room_id),
                     Notification::User { user_id: u } => *u == user_id,
-                    Notification::DeviceLists { user_id: u }
-                    | Notification::Presence { user_id: u } => of_interest.contains(u),
+                    Notification::DeviceLists(_) | Notification::Presence(_) => true,
                     Notification::Profile { .. } => !req.filter.profile_fields.is_empty(),
                 });
                 // A server that stops answers with what it has: nothing.
@@ -542,19 +539,6 @@ impl Services {
             }
         }
         Ok(())
-    }
-
-    /// The users whose presence or device-list changes a sync can report to `user`: the user
-    /// and everyone sharing a joined room with them (tracker #133).
-    pub(crate) async fn users_of_interest(&self, user: &UserId) -> Result<HashSet<OwnedUserId>> {
-        let mut users: HashSet<OwnedUserId> = self
-            .store
-            .users_sharing_rooms_with(user)
-            .await?
-            .into_iter()
-            .collect();
-        users.insert(user.to_owned());
-        Ok(users)
     }
 
     /// The token a client should continue from: ours parsed, or Synapse's mapped (see
@@ -1102,13 +1086,15 @@ impl Services {
     }
 
     /// The local users who share a joined room with `user`, and `user`.
-    async fn local_users_sharing_with(&self, user: &UserId) -> Result<HashSet<OwnedUserId>> {
+    pub(crate) async fn local_users_sharing_with(
+        &self,
+        user: &UserId,
+    ) -> Result<HashSet<OwnedUserId>> {
         let mut sharing: HashSet<OwnedUserId> = self
             .store
-            .users_sharing_rooms_with(user)
+            .sharing_rooms_with_on(&[user.to_owned()], &self.config.server_name, i64::MAX)
             .await?
             .into_iter()
-            .filter(|u| self.is_local(u))
             .collect();
         sharing.insert(user.to_owned());
         Ok(sharing)

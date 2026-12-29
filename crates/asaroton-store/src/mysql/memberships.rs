@@ -292,6 +292,38 @@ impl MySqlStore {
         .collect()
     }
 
+    pub async fn sharing_rooms_with_on(
+        &self,
+        users: &[OwnedUserId],
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        if users.is_empty() {
+            return Ok(Vec::new());
+        }
+        let server = server.as_str().as_bytes();
+        let sharing = sqlx::query_scalar::<_, String>(
+            "SELECT CONVERT(near.user_id USING utf8mb4) FROM (
+               SELECT DISTINCT m.room_pk
+               FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) users
+               STRAIGHT_JOIN room_memberships m FORCE INDEX (memberships_by_user)
+                 ON m.user_hash=UNHEX(SHA2(CAST(users.id AS BINARY),256))
+                AND m.user_id=CAST(users.id AS BINARY)
+               WHERE CAST(m.membership AS BINARY)=_binary'join'
+             ) of_users
+             STRAIGHT_JOIN room_memberships near FORCE INDEX (room_memberships_server_idx)
+               ON near.room_pk=of_users.room_pk AND near.joined_server=LEFT(?,512)
+              AND SUBSTRING(near.user_id, LOCATE(':', near.user_id)+1)=? LIMIT ?",
+        )
+        .bind(Json(users))
+        .bind(server)
+        .bind(server)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(crate::parse_ids(sharing))
+    }
+
     pub async fn joined_to_any(
         &self,
         users: &[OwnedUserId],
