@@ -19,7 +19,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::{
     Federation, Result,
     keys::KeySource,
-    missing::oldest_first,
+    missing::{Allowance, oldest_first},
     receive::{Arrival, of_room, room_event_object},
     sender::servers_except_self,
 };
@@ -325,10 +325,15 @@ impl Federation {
         let ids: Vec<OwnedEventId> = new.iter().map(|p| p.event_id().to_owned()).collect();
         let placed = self.placed(&ids).await?;
         new.retain(|p| !placed.contains(p.event_id()));
-        if !new.is_empty() && !new.iter().any(|p| reached.contains(p.event_id())) {
+        let connects = |p: &Pdu| reached.contains(p.event_id());
+        let deepest = new.iter().filter(|p| connects(p)).map(Pdu::depth).max();
+        if !new.is_empty() && deepest.is_none() {
             tracing::debug!(%server, %room_id, "backfill answer does not reach back from where we asked");
             return Ok(0);
         }
+        // What does not connect can be older than an event that the answer lacks. If not, it is no
+        // history but something new, which is to come in as that.
+        new.retain(|p| connects(p) || Some(p.depth()) < deepest);
         // Oldest first for processing, whatever depth their servers wrote; the reserved
         // orderings run the other way so the oldest event ends up earliest in the stream.
         let new = oldest_first(new);
@@ -439,13 +444,36 @@ impl Federation {
             Some(stored) if !stored.outlier => return Ok(Some((event_id, t))),
             _ => {}
         }
-        // Store the event as history so the client can fetch it afterwards.
+        // Store the event so the client can fetch it afterwards.
         let pdu = self
             .fetch_event(&server, &event_id, &rules)
             .await
             .map_err(asaroton_service::Error::from)?;
         if pdu.room_id() != room_id {
             return Ok(None);
+        }
+        // As history, when something here builds on it or it is from further back.
+        if !services.store.has_accepted_child(&event_id).await? {
+            let tips = services.store.forward_extremities(room_id).await?;
+            let tips = services.store.get_events(&tips).await?;
+            if tips.iter().all(|tip| tip.pdu.depth() < pdu.depth()) {
+                // Newer than all that is here: it is on its way to us, and comes in as if it
+                // had been pushed.
+                let (event, mut allowance) = (pdu.raw().clone(), Allowance::default());
+                let taken = self.handle_incoming_pdu(&server, room_id, event, &mut allowance);
+                return match Box::pin(taken).await {
+                    Ok(_) => Ok(Some((event_id, t))),
+                    Err(e) => {
+                        tracing::warn!(%event_id, error = %e, "could not take in a new event that was found by its time");
+                        Ok(None)
+                    }
+                };
+            }
+            if !self.placed(pdu.prev_events()).await?.is_empty() {
+                // The first of a gap, or a new one on a branch of its own: that shows when what
+                // comes after it is here, or when it is pushed.
+                return Ok(None);
+            }
         }
         let ordering = services.store.reserve_backfill_orderings(1).await?.pop();
         match self

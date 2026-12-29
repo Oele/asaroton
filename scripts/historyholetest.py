@@ -13,11 +13,15 @@ server with mock servers, a client reads all that is good on both sides of:
 
 An answer that has nothing to do with what was asked for is still not taken.
 
+What is new is not taken for history. A message or a topic that is on its way comes in as that,
+at the end of the room and in /sync, also when an answer with history has it or it is found by its
+time first. The first event of a gap that is found by its time comes with the rest of the gap later.
+
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/historyholetest.py
 """
-import time
+import re, time, urllib.parse
 
 from fedlab import RoomThere, check, run_lab, signed_event
 
@@ -97,6 +101,68 @@ def run(hs, peers):
     there.instead["backfill"] = lambda handler: handler.answer(200, {"origin": far.name, "origin_server_ts": 1, "pdus": [there.events[aside]]})
     check(there.said() == ["just after the gap", "pushed"], "it is not taken for the history that was asked for")
     there.instead.clear()
+
+    print("-- a new event is no history")
+    named = {}
+    far.routes.insert(0, (re.compile(r"/_matrix/federation/v1/timestamp_to_event/"), lambda handler, _m: handler.answer(200, named)))
+
+    def jump(there, event_id):
+        """The event nearest to the time of this one, when the other server names this one."""
+        ts = there.events[event_id]["origin_server_ts"]
+        named.update(event_id=event_id, origin_server_ts=ts)
+        room = urllib.parse.quote(there.room_id, safe="")
+        return hs.req("GET", f"/_matrix/client/v1/rooms/{room}/timestamp_to_event?dir=b&ts={ts}", None, a)[1].get("event_id")
+
+    def sync(since=None):
+        st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0" + (f"&since={since}" if since else ""), None, a)
+        assert st == 200, r
+        return r
+
+    def came(there, since):
+        room = sync(since)["rooms"].get("join", {}).get(there.room_id, {})
+        return [e["event_id"] for e in room.get("timeline", {}).get("events", [])]
+
+    there, bob = RoomThere.made(far, hs, a, "bob")
+    gap = there.say(bob, "in the gap")
+    there.after_gap(bob)
+    new = there.say(bob, "new")
+    since = sync()["next_batch"]
+    there.instead["backfill"] = lambda handler: handler.answer(200, {"origin": far.name, "origin_server_ts": 1, "pdus": [there.events[i] for i in (new, gap)]})
+    said = there.said()
+    check(said == ["in the gap", "just after the gap", "pushed"], f"of an answer with a new message in it the history is taken ({said})")
+    took, said = there.push(new), there.said()
+    check(took == {} and said == ["in the gap", "just after the gap", "pushed", "new"], f"the message is the newest when it comes ({took}, {said})")
+    check(came(there, since) == [new], "and /sync gives it")
+
+    there, bob = RoomThere.made(far, hs, a, "bob")
+    there.push(there.say(bob, "here"))
+    since = sync()["next_batch"]
+    new = there.say(bob, "new")
+    found = jump(there, new)
+    check(found == new, f"a new message is found by its time ({found})")
+    took, said = there.push(new), there.said()
+    check(took == {} and said == ["here", "new"], f"it is the newest ({took}, {said})")
+    check(came(there, since) == [new], "and /sync gives it")
+    topic = there.write(bob, "m.room.topic", {"topic": "new"}, state_key="")
+    jump(there, topic)
+    there.push(topic)
+    check(there.here()[("m.room.topic", "")] == topic, "a new topic that is found by its time holds")
+    there.say(bob, "not here either")
+    last = there.say(bob, "two further")
+    jump(there, last)
+    there.push(last)
+    said = there.said()
+    check(said == ["here", "new", "not here either", "two further"], f"what is before a new message comes along ({said})")
+
+    first = there.say(bob, "first of the gap")
+    there.say(bob, "second of the gap")
+    there.after_gap(bob)
+    found = jump(there, first)
+    there.most = 20
+    said = there.said()
+    # What fills a gap comes before all that was here, as history does.
+    expected = ["first of the gap", "second of the gap", "here", "new", "not here either", "two further", "just after the gap", "pushed"]
+    check(said == expected, f"the first of a gap comes with the rest of it after it was asked for by its time ({found == first}, {said})")
     check(hs.proc.poll() is None, "the server is still running")
 
 
