@@ -89,10 +89,11 @@ stay where they are, in `data_dir/media`.
    are satisfied. What people do after the start is only in the new one.
 
 The old database is only read. The command stops if something else still uses it
-or if it changed in the meantime. If a conversion is interrupted, Asaroton refuses to start on
-the unfinished database: remove it, create an empty one and start again. Links to events that
-the database does not hold are possible in PostgreSQL and SQLite but not in MySQL; if there
-are any, the command names them before it writes anything.
+or if it changed in the meantime. A new database with something in it is refused and stays as
+it is. If a conversion is interrupted, Asaroton refuses to start on the unfinished database:
+remove it, create an empty one and start again. Links to events that the database does not hold
+are possible in PostgreSQL and SQLite but not in MySQL; if there are any, the command names them
+before it writes anything.
 
 ### PostgreSQL systemd deployments
 
@@ -207,7 +208,12 @@ client traffic, federation and outbound push traffic isolated during the rehears
    create an empty PostgreSQL database besides, for use during the import only.
    Leave the Asaroton service stopped. Give the import process read access to the
    source tables, signing key and local media. If an import stops partway through,
-   retry with a fresh destination database and data directory.
+   retry with a fresh destination database and data directory. An import writes over the
+   accounts, keys and settings that are there, and takes away nothing that a later copy of
+   Synapse's database has no longer, such as a session that was signed out. So it refuses a
+   database that Asaroton has served, and one with an import from another copy, also with
+   `--force`: that goes over an import of the same copy again. For the final copy use a fresh
+   database, not that of a rehearsal.
 3. **Import and compare.** In this example the two URLs refer to local databases.
    Substitute your connection settings and paths. The destination URL passed to the
    comparison script must refer to the database configured in `asaroton.toml`.

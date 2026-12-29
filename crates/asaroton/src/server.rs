@@ -619,6 +619,7 @@ pub async fn serve(
     // is no server with more than one of these messages in each millisecond.
     (store.go_on_to_device_after(asaroton_store::now_ts()).await)
         .context("numbering the messages between devices")?;
+    (store.put_to_use().await).context("noting that a server uses the database")?;
     let services = Services::new(service_config(&config, legacy_media)?, store).await?;
     let fan_out_saver = keep_fan_outs(&services, &config.data_dir).await?;
     services.recover_admin_tasks().await?;

@@ -160,8 +160,17 @@ async fn open(url: &str) -> Result<Box<dyn Engine>> {
 }
 
 /// Bring the target's schema up to date with the store's own code, which also refuses a target
-/// that an earlier conversion left unfinished.
+/// that an earlier conversion left unfinished. One with something in it, which may be of an older
+/// version, stays as it is.
 async fn prepare(url: &str) -> Result<()> {
+    let mut found = open(url).await?;
+    if found.migrations().await.is_ok() {
+        if let Ok(marks) = found.number(&unfinished_marks()).await {
+            crate::check_conversion_finished(marks)?;
+        }
+        check_empty(found.as_mut(), false).await?;
+    }
+    found.close().await?;
     match backend_of(url)? {
         #[cfg(feature = "sqlite")]
         Backend::Sqlite => {
@@ -215,7 +224,7 @@ pub async fn convert(from: &str, to: &str, report: &(dyn Fn(Progress<'_>) + Sync
 
     prepare(to).await?;
     let mut target = open(to).await?;
-    check_empty(target.as_mut()).await?;
+    check_empty(target.as_mut(), true).await?;
     target
         .run(&format!(
             "INSERT INTO server_settings (name,value) VALUES ('{UNFINISHED_CONVERSION}','{}')",
@@ -259,7 +268,7 @@ pub async fn convert(from: &str, to: &str, report: &(dyn Fn(Progress<'_>) + Sync
 pub async fn check_target(url: &str) -> Result<()> {
     prepare(url).await?;
     let mut target = open(url).await?;
-    check_empty(target.as_mut()).await?;
+    check_empty(target.as_mut(), true).await?;
     target.close().await
 }
 
@@ -268,6 +277,10 @@ fn in_table<T>(table: &Table, result: Result<T>) -> Result<T> {
         table: table.name,
         error: Box::new(error),
     })
+}
+
+fn unfinished_marks() -> String {
+    format!("SELECT COUNT(*) FROM server_settings WHERE name='{UNFINISHED_CONVERSION}'")
 }
 
 async fn check_source(source: &mut dyn Engine) -> Result<()> {
@@ -288,12 +301,7 @@ async fn check_source(source: &mut dyn Engine) -> Result<()> {
                 .into(),
         ));
     }
-    let unfinished = source
-        .number(&format!(
-            "SELECT COUNT(*) FROM server_settings WHERE name='{UNFINISHED_CONVERSION}'"
-        ))
-        .await?;
-    if unfinished > 0 {
+    if source.number(&unfinished_marks()).await? > 0 {
         return Err(Error::Refused(
             "the source is itself the result of an unfinished conversion".into(),
         ));
@@ -357,7 +365,8 @@ async fn check_references(source: &mut dyn Engine) -> Result<()> {
     Ok(())
 }
 
-async fn check_empty(target: &mut dyn Engine) -> Result<()> {
+/// `whole`: with every table. An older schema lacks some.
+async fn check_empty(target: &mut dyn Engine, whole: bool) -> Result<()> {
     let backend = target.backend();
     for table in TABLES.iter().filter(|table| !table.seeded) {
         let stored = table.stored(backend);
@@ -365,7 +374,11 @@ async fn check_empty(target: &mut dyn Engine) -> Result<()> {
             .number(&format!(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM {stored} LIMIT 1) x"
             ))
-            .await?;
+            .await;
+        let rows = match rows {
+            Err(Error::Database(sqlx::Error::Database(_))) if !whole => 0,
+            rows => rows?,
+        };
         if rows > 0 {
             return Err(Error::Refused(format!(
                 "the target already has something in {stored}: use an empty database"

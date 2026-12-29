@@ -64,4 +64,15 @@ pub(crate) async fn check(db: &dyn Store) {
     refused(db, capital, right.as_str()).await;
     refused(db, elsewhere, right.as_str()).await;
     claim_database(db, right).await.unwrap();
+
+    // What an import made is only that until a server runs on it.
+    assert_eq!(db.only_imported().await.unwrap(), None);
+    for copy in ["one", "another"] {
+        db.note_import(copy).await.unwrap();
+        assert_eq!(db.only_imported().await.unwrap().as_deref(), Some(copy));
+    }
+    for _ in 0..2 {
+        db.put_to_use().await.unwrap();
+        assert_eq!(db.only_imported().await.unwrap(), None);
+    }
 }

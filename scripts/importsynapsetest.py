@@ -20,6 +20,8 @@ And what is easily forgotten:
     name; of two that differ only in that each signs in with exactly its own (tracker #751);
   * a password signs in also when Synapse hashed another form of it than was typed (tracker #757);
   * what a ban hid in a room stays hidden;
+  * into PostgreSQL it is done twice: over an import goes the same copy of Synapse's database again,
+    and not a later one;
   * an account that waits for approval is locked, and an administrator can let it in;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
@@ -760,6 +762,23 @@ def run_import(source, data, kind, work, storages, name, services="", tried=None
     return done, target, compared
 
 
+def again(source, data, work):
+    """Over the import that has just been made."""
+    def once_more(*options):
+        done = subprocess.run([fedlab.BINARY, "--config", str(Path(work) / "import.toml"), "import-synapse", "--from", source.database,
+                               "--signing-key", str(data / "signing.key"), "--media-src", str(data / "media_store"), *options],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+        return done.returncode, done.stdout
+    status, said = once_more()
+    check(status != 0 and "--force" in said, f"an import over an import has to be asked for ({said.strip()[-200:]!r})")
+    sql(source, "INSERT INTO access_tokens (id, user_id, token) SELECT max(id) + 1, min(user_id), 'later' FROM access_tokens")
+    status, said = once_more("--force")
+    sql(source, "DELETE FROM access_tokens WHERE token = 'later'")
+    check(status != 0 and "another copy of Synapse's database" in said, f"a later copy does not go over it ({said.strip()[-200:]!r})")
+    status, said = once_more("--force")
+    check(status == 0, f"the same copy does ({'' if status == 0 else said[-3000:]})")
+
+
 def bring_over(source, data, kind, work, storages, left, key, resident):
     services = f'\n[appservices]\nregistration_files = ["{data}/bridge.yaml"]\n{PROVIDER}'
     started = time.monotonic()
@@ -793,6 +812,8 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
     rows = subprocess.check_output(["psql", "-qXAt", compared.url, "-c", '''SELECT appservice_id, stream_ordering =
         (SELECT max(stream_ordering) FROM events) FROM appservice_positions'''], text=True).split()
     check(rows == ["bridge|t"], f"{kind}: the application service goes on after the events that came along ({rows})")
+    if kind == "postgres":
+        again(source, data, work)
     # An email address signs in on a server that sends mail, and a registration token is good on one
     # that asks for it.
     mail = Path(work) / "mail"

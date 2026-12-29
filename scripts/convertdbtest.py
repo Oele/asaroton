@@ -236,6 +236,15 @@ def refusals(hs, storage, filled):
     hs.stop()
     result = convert(hs, storage, filled)
     check(result.returncode != 0 and "use an empty database" in result.stdout, "a target with content is refused")
+    last = query(filled, "SELECT max(version) FROM _sqlx_migrations")[0][0]
+    query(filled, f"CREATE TABLE newest AS SELECT * FROM _sqlx_migrations WHERE version = {last}")
+    query(filled, f"DELETE FROM _sqlx_migrations WHERE version = {last}")
+    result = convert(hs, storage, filled)
+    now = query(filled, "SELECT max(version) FROM _sqlx_migrations")[0][0]
+    check(result.returncode != 0 and "use an empty database" in result.stdout and int(now) < int(last),
+          f"one of an older version is refused and stays that ({now} of {last}: {result.stdout.strip().splitlines()[-1]})")
+    query(filled, "INSERT INTO _sqlx_migrations SELECT * FROM newest")
+    query(filled, "DROP TABLE newest")
     query(filled, "INSERT INTO server_settings (name,value) VALUES ('conversion_unfinished','1')")
     config = Path(hs.work) / "convert.toml"
     result = subprocess.run([fedlab.BINARY, "--config", str(config), "serve"], stdout=subprocess.PIPE,

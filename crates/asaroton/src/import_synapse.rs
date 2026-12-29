@@ -43,6 +43,8 @@ use administration::{number, text};
 mod accounts;
 mod administration;
 #[cfg(test)]
+mod begin_tests;
+#[cfg(test)]
 mod current_state_tests;
 mod left_behind;
 #[cfg(test)]
@@ -66,7 +68,9 @@ pub struct ImportArgs {
     /// Synapse's `media_store_path`; local uploads are hard-linked (or copied) into `data_dir`.
     #[arg(long)]
     pub media_src: Option<PathBuf>,
-    /// Import into a database that already holds users (for re-runs on a rehearsal copy).
+    /// Import the same copy again into a database that holds nothing but an earlier import of it,
+    /// such as one that was cut short. A later copy needs a fresh database, and so does an import
+    /// after a server has run on this one.
     #[arg(long)]
     pub force: bool,
     /// Copy nothing but Synapse's cache of other servers' signing keys. This is safe on a
@@ -144,10 +148,8 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
         .fetch_one(&dst)
         .await?
         .get(0);
-    if existing > 0 && !args.force && !args.only_server_keys {
-        anyhow::bail!(
-            "the Asaroton database already holds {existing} users; use --force to import anyway"
-        );
+    if !args.only_server_keys {
+        begin_on(&*store, existing, &copy_of(&src).await?, args.force).await?;
     }
     let mut imp = Importer {
         src,
@@ -242,6 +244,51 @@ async fn check_source(src: &PgPool, name: &ruma::ServerName) -> anyhow::Result<(
         );
     }
     Ok(())
+}
+
+/// What tells a copy of Synapse's database from a later one. It is the same for one that was
+/// dumped and restored. A role that may read no more than the tables gets no values of sequences:
+/// for that there are the tokens and the events.
+async fn copy_of(src: &PgPool) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar(
+        "SELECT concat_ws(' ', (SELECT 'access_tokens=' || count(*) FROM access_tokens),
+                (SELECT 'events=' || max(stream_ordering) FROM events),
+                (SELECT string_agg(sequencename || '=' || COALESCE(last_value::text, '-'), ' '
+                                   ORDER BY sequencename::text COLLATE \"C\")
+                   FROM pg_sequences WHERE schemaname = ANY (current_schemas(false))))",
+    )
+    .fetch_one(src)
+    .await?)
+}
+
+/// That the import puts nothing back that a server here has changed since: it writes over the
+/// accounts, keys and settings that are there, whoever made them. Nor does it take away what a
+/// later copy of Synapse's database has no longer, such as a session that was signed out.
+async fn begin_on(
+    store: &dyn asaroton_store::Store,
+    users: i64,
+    copy: &str,
+    force: bool,
+) -> anyhow::Result<()> {
+    if users > 0 {
+        let imported = store.only_imported().await?.with_context(|| {
+            format!(
+                "the Asaroton database already holds {users} users, and more than an import has \
+                 written to it: import into a fresh database"
+            )
+        })?;
+        anyhow::ensure!(
+            imported == copy,
+            "the Asaroton database holds an import from another copy of Synapse's database: \
+             import into a fresh database"
+        );
+        anyhow::ensure!(
+            force,
+            "the Asaroton database already holds {users} users of an earlier import: import into \
+             a fresh database, or use --force to go over this one again"
+        );
+    }
+    Ok(store.note_import(copy).await?)
 }
 
 /// What a signed key document of `server` says about `key_id`: the public key (unpadded
@@ -612,6 +659,11 @@ impl Importer {
             .await?;
         let rows = sqlx::query("SELECT user_id, device_id, message_json FROM device_inbox WHERE user_id = ANY($1) ORDER BY stream_id")
             .bind(&self.active_users).fetch_all(&self.src).await?;
+        // Those of an earlier import have other numbers.
+        sqlx::query("DELETE FROM to_device_messages WHERE user_id = ANY($1)")
+            .bind(&self.active_users)
+            .execute(&self.dst)
+            .await?;
         let mut n = 0usize;
         for r in &rows {
             let m = to_jsonb(&r.get::<String, _>("message_json"));

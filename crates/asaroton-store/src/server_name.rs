@@ -39,6 +39,13 @@ pub trait ServerNameStore: Send + Sync {
     /// `name` when there is an account of that server, otherwise the server of one that is there.
     /// `None` when there are no accounts.
     async fn server_of_accounts(&self, name: &ServerName) -> Result<Option<String>>;
+
+    /// Notes that what is in the database comes from an import, and from what `copy`.
+    async fn note_import(&self, copy: &str) -> Result<()>;
+    /// The copy that was imported, if nothing but the import of it has written to the database.
+    async fn only_imported(&self) -> Result<Option<String>>;
+    /// A server begins to use the database. From now on it has more than what was imported.
+    async fn put_to_use(&self) -> Result<()>;
 }
 
 /// `$server` is what follows the localpart in the ID of a user, and what is around it makes it text.
@@ -83,6 +90,30 @@ macro_rules! server_name_store {
                 q.push_bind(name.as_str())
                     .push(" THEN 0 ELSE 1 END LIMIT 1");
                 Ok(q.build_query_scalar().fetch_optional(&self.$reader).await?)
+            }
+
+            async fn note_import(&self, copy: &str) -> crate::Result<()> {
+                let mut q = sqlx::QueryBuilder::<sqlx::$driver>::new(
+                    "INSERT INTO server_settings (name,value) VALUES ('only_imported',",
+                );
+                q.push_bind(copy).push(concat!(")", $upsert));
+                q.build().execute(&self.$writer).await?;
+                Ok(())
+            }
+
+            async fn only_imported(&self) -> crate::Result<Option<String>> {
+                Ok(sqlx::query_scalar(
+                    "SELECT value FROM server_settings WHERE name='only_imported'",
+                )
+                .fetch_optional(&self.$reader)
+                .await?)
+            }
+
+            async fn put_to_use(&self) -> crate::Result<()> {
+                sqlx::query("DELETE FROM server_settings WHERE name='only_imported'")
+                    .execute(&self.$writer)
+                    .await?;
+                Ok(())
             }
         }
     };
