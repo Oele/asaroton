@@ -35,6 +35,8 @@ And what is easily forgotten:
   * who goes on from a sync on Synapse looks at everybody's devices again, once (tracker #752);
   * who was reading back in a room on Synapse can go on from there;
   * a room of a version that this server does not know is left out, and named (tracker #756);
+  * on PostgreSQL the server was started once before the import: it has Synapse's signing key then,
+    and not the one that it made (tracker #772);
   * the import says how much it left behind;
   * the database of a Synapse that is too old is refused before anything is written (tracker #758).
 

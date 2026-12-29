@@ -1690,7 +1690,7 @@ impl Importer {
     async fn signing_key(&self, path: &Path) -> anyhow::Result<()> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut n = 0usize;
+        let mut ids = Vec::new();
         for line in text.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() != 3 || parts[0] != "ed25519" {
@@ -1698,13 +1698,17 @@ impl Importer {
             }
             // Synapse writes the seed as unpadded base64, as Asaroton does.
             let key_id = format!("ed25519:{}", parts[1]);
-            n += sqlx::query("INSERT INTO server_signing_keys (key_id, seed_b64, created_ts, expired_ts) VALUES ($1, $2, $3, NULL) ON CONFLICT (key_id) DO UPDATE SET seed_b64 = EXCLUDED.seed_b64, expired_ts = NULL")
-                .bind(&key_id).bind(parts[2]).bind(self.now).execute(&self.dst).await?.rows_affected() as usize;
+            sqlx::query("INSERT INTO server_signing_keys (key_id, seed_b64, created_ts, expired_ts) VALUES ($1, $2, $3, NULL) ON CONFLICT (key_id) DO UPDATE SET seed_b64 = EXCLUDED.seed_b64, expired_ts = NULL")
+                .bind(&key_id).bind(parts[2]).bind(self.now).execute(&self.dst).await?;
+            ids.push(key_id);
         }
-        if n == 0 {
+        if ids.is_empty() {
             anyhow::bail!("no ed25519 key found in {}", path.display());
         }
-        println!("signing keys: {n}");
+        // A server that was started before the import made one of its own.
+        sqlx::query("UPDATE server_signing_keys SET expired_ts = $1 WHERE expired_ts IS NULL AND key_id <> ALL($2)")
+            .bind(self.now).bind(&ids).execute(&self.dst).await?;
+        println!("signing keys: {}", ids.len());
         Ok(())
     }
 
