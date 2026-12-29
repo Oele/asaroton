@@ -12,7 +12,7 @@ use axum::{Json, response::IntoResponse};
 use ruma::api::client::sync::sync_events::msc4186;
 use serde_json::{Map, Value, json};
 
-use crate::{AppState, Result, Ruma, client::rooms::client_event};
+use crate::{AppState, Error, Result, Ruma, client::rooms::client_event};
 
 /// Where sliding sync is served. The router needs to know it apart from the other requests
 /// that are not a GET: this one waits for news and ends when its client hangs up.
@@ -23,6 +23,54 @@ pub(crate) fn room_type_filter(f: &ruma::directory::RoomTypeFilter) -> Option<St
         Ok(Value::String(s)) => Some(s),
         _ => None,
     }
+}
+
+/// At most this many lists (MSC4186 has the number for `/v4/sync`), and as many ranges in one of
+/// them. A client asks for a few of each: matrix-rust-sdk for one list with one range.
+pub(crate) const MAX_LISTS: usize = 100;
+const MAX_RANGES: usize = 100;
+/// The longest name of a list or a connection, in bytes: that of an opaque identifier.
+/// matrix-rust-sdk takes no `conn_id` over 16.
+const MAX_NAME_BYTES: usize = 255;
+
+/// Refuses more lists than a client can need, on both endpoints.
+pub(crate) fn check_lists(number: usize) -> Result<()> {
+    if number > MAX_LISTS {
+        return Err(Error::invalid_param(format!(
+            "At most {MAX_LISTS} lists are allowed."
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a `conn_id` that is too long to keep, on both endpoints.
+pub(crate) fn check_conn_id(conn_id: Option<&str>) -> Result<()> {
+    if conn_id.is_some_and(|id| id.len() > MAX_NAME_BYTES) {
+        return Err(Error::invalid_param(format!(
+            "A conn_id has at most {MAX_NAME_BYTES} bytes."
+        )));
+    }
+    Ok(())
+}
+
+/// The bounds of a request. Room subscriptions have none of their own, as a client may subscribe
+/// to every room it has shown: only those to rooms of the user count for anything.
+fn validate(b: &msc4186::Request) -> Result<()> {
+    check_lists(b.lists.len())?;
+    check_conn_id(b.conn_id.as_deref())?;
+    for (name, list) in &b.lists {
+        if name.len() > MAX_NAME_BYTES {
+            return Err(Error::invalid_param(format!(
+                "The name of a list has at most {MAX_NAME_BYTES} bytes."
+            )));
+        }
+        if list.ranges.len() > MAX_RANGES {
+            return Err(Error::invalid_param(format!(
+                "At most {MAX_RANGES} ranges are allowed in a list."
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The unstable endpoint's `[type, state_key]` pairs as the service's spec.
@@ -229,6 +277,7 @@ pub async fn sliding_sync(
 ) -> Result<axum::response::Response> {
     let sender = req.sender()?;
     let b = &req.body;
+    validate(b)?;
     let lists = b
         .lists
         .iter()
@@ -456,4 +505,65 @@ pub(crate) fn extensions_json(
         );
     }
     extensions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether a request with this body is taken; if not, it has to be for `M_INVALID_PARAM`.
+    fn taken(body: &Value) -> bool {
+        let bytes = serde_json::to_vec(body).unwrap();
+        let http = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(PATH)
+            .body(bytes.as_slice())
+            .unwrap();
+        let request =
+            <msc4186::Request as ruma::api::IncomingRequestExt>::try_from_http_request(http, &[])
+                .unwrap();
+        match validate(&request) {
+            Ok(()) => true,
+            Err(Error::Matrix(ruma::api::error::ErrorKind::InvalidParam, _, status)) => {
+                assert_eq!(status, http::StatusCode::BAD_REQUEST);
+                false
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn list(ranges: &[(u64, u64)]) -> Value {
+        json!({ "ranges": ranges, "timeline_limit": 1, "required_state": [["m.room.name", ""]] })
+    }
+
+    #[test]
+    fn a_request_has_bounds() {
+        let lists = |n: usize| {
+            let lists: Map<String, Value> = (0..n)
+                .map(|i| (format!("l{i}"), list(&[(0, 19)])))
+                .collect();
+            json!({ "lists": lists })
+        };
+        assert!(taken(&lists(100)));
+        assert!(!taken(&lists(101)), "101 lists");
+        assert!(taken(&json!({ "lists": { "a": list(&[(0, 19); 100]) } })));
+        assert!(
+            !taken(&json!({ "lists": { "a": list(&[(0, 19); 101]) } })),
+            "101 ranges"
+        );
+        assert!(taken(
+            &json!({ "lists": { "x".repeat(255): list(&[]) }, "conn_id": "x".repeat(255) })
+        ));
+        assert!(
+            !taken(&json!({ "lists": { "x".repeat(256): list(&[]) } })),
+            "the name of a list"
+        );
+        assert!(!taken(&json!({ "conn_id": "x".repeat(256) })), "conn_id");
+        // This endpoint never had a grammar for names, nor a bound on subscriptions.
+        assert!(taken(&json!({ "lists": { "all rooms / ü": list(&[]) } })));
+        let subscriptions: Map<String, Value> = (0..500)
+            .map(|i| (format!("!r{i}:x.test"), list(&[])))
+            .collect();
+        assert!(taken(&json!({ "room_subscriptions": subscriptions })));
+    }
 }

@@ -1016,6 +1016,25 @@ impl ExtensionScope {
     }
 }
 
+/// The positions of a list that `ranges` cover, as ranges that do not touch each other: a room is
+/// taken once for a list, however many of its ranges it is in. A range that ends before it starts
+/// covers none.
+fn merged(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut sorted: Vec<(u64, u64)> = (ranges.iter().copied())
+        .filter(|(start, end)| start <= end)
+        .collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in sorted {
+        match out.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// Adds a list's or a subscription's demand on a room. Called at most once for each list and room.
 fn select(
     selections: &mut BTreeMap<OwnedRoomId, RoomSelection>,
     m: &Membership,
@@ -1449,12 +1468,9 @@ impl Services {
                 })
                 .collect();
             list_counts.insert(name.clone(), filtered.len() as u64);
-            for (start, end) in &list.ranges {
-                let start = usize::try_from(*start).unwrap_or(usize::MAX);
-                let end = usize::try_from(*end).unwrap_or(usize::MAX);
-                if end < start {
-                    continue;
-                }
+            for (start, end) in merged(&list.ranges) {
+                let start = usize::try_from(start).unwrap_or(usize::MAX);
+                let end = usize::try_from(end).unwrap_or(usize::MAX);
                 let take = end.saturating_sub(start).saturating_add(1);
                 for m in filtered.iter().skip(start).take(take) {
                     select(
@@ -1468,8 +1484,8 @@ impl Services {
                 }
             }
         }
-        for (room_id, sub) in &req.room_subscriptions {
-            if let Some(m) = memberships.iter().find(|m| m.room_id == *room_id) {
+        for m in &memberships {
+            if let Some(sub) = req.room_subscriptions.get(&m.room_id) {
                 select(
                     &mut selections,
                     m,
@@ -2382,14 +2398,8 @@ impl Services {
             })
             && self.left_as_member(room_id, user).await?;
         let initial = initial || back_and_gone;
-        let mut lists: Vec<String> = Vec::with_capacity(sel.lists.len());
-        for name in &sel.lists {
-            if !lists.contains(name) {
-                lists.push(name.clone());
-            }
-        }
         let mut out = RoomResult {
-            lists,
+            lists: sel.lists.clone(),
             initial,
             is_dm,
             is_dm_changed: !initial
@@ -3224,6 +3234,26 @@ mod tests {
             redacted: false,
             redacted_thread: None,
             received_ts: 0,
+        }
+    }
+
+    #[test]
+    fn a_position_is_in_one_range_of_a_list() {
+        const LAST: u64 = u64::MAX;
+        for (asked, covered) in [
+            (vec![], vec![]),
+            (vec![(0, 19)], vec![(0, 19)]),
+            (vec![(0, 0); 100], vec![(0, 0)]),
+            (vec![(30, 39), (0, 19), (10, 25)], vec![(0, 25), (30, 39)]),
+            (vec![(0, 9), (10, 19)], vec![(0, 19)]),
+            (vec![(0, 99), (5, 7), (100, 100)], vec![(0, 100)]),
+            (vec![(5, 2), (8, 9)], vec![(8, 9)]),
+            (
+                vec![(3, LAST), (LAST, LAST), (0, 1)],
+                vec![(0, 1), (3, LAST)],
+            ),
+        ] {
+            assert_eq!(merged(&asked), covered, "{asked:?}");
         }
     }
 

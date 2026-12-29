@@ -16,6 +16,8 @@ Alice has the rooms Top, Middle and Low in a list, on `org.matrix.simplified_msc
   4. A room new to the connection gets all its account data, and a room it was only given
      outside the extensions' scope gets its first receipts and account data when it enters it.
   5. A room sent again with a longer timeline comes with the receipts on the older events.
+  6. Ranges of a list that overlap give each room once. More than 100 lists, more than 100 ranges
+     in a list, and a name of a list or a connection over 255 bytes are refused with 400.
 
 With `--upgrade-from BINARY` the connection is made on a server of that (older) build: it goes on
 after the change to this build, without the receipts of before it.
@@ -206,6 +208,33 @@ def run(hs, peers):
     check(readers(r, low) == {(second, alice), (last, bob)}, f"with the receipts on them ({sorted(readers(r, low))})")
     r = list_only.sync(2, subscribe={low: {"timeline_limit": 20, "required_state": []}})
     check(nothing(r, low), "and only once")
+
+    print("-- what a request may ask")
+
+    def window(ranges):
+        return {"ranges": ranges, "timeline_limit": 1, "required_state": []}
+
+    def ask(lists, conn_id="asks"):
+        return hs.req("POST", f"{SLIDING}?timeout=0", {"conn_id": conn_id, "lists": lists}, a)
+
+    st, r = ask({"all": window([[2, 2], [0, 1], [1, 2]]), "first": window([[0, 0], [0, 0]])})
+    check(st == 200 and set(r["rooms"]) == {low, middle, top}, f"ranges that overlap cover the three rooms ({st})")
+    check([r["lists"][name]["count"] for name in ("all", "first")] == [3, 3], f"each counted once ({r['lists']})")
+    st, r = ask({"some": window([[0, 0], [2, 2]])})
+    check(st == 200 and len(r["rooms"]) == 2, f"ranges apart leave out what is between them ({len(r['rooms'])} rooms)")
+    for what, most, over in (
+        ("lists", {f"l{n}": window([[0, 1]]) for n in range(100)}, {f"l{n}": window([[0, 1]]) for n in range(101)}),
+        ("ranges", {"all": window([[n, n] for n in range(100)])}, {"all": window([[n, n] for n in range(101)])}),
+        ("bytes of a name", {"x" * 255: window([[0, 1]])}, {"x" * 256: window([[0, 1]])}),
+    ):
+        st, r = ask(most)
+        check(st == 200, f"the most {what} are taken ({st})")
+        st, r = ask(over)
+        check(st == 400 and r["errcode"] == "M_INVALID_PARAM", f"more {what} are not ({st}, {r.get('errcode')})")
+    st, r = ask({}, conn_id="x" * 255)
+    check(st == 200, f"a conn_id of 255 bytes is taken ({st})")
+    st, r = ask({}, conn_id="x" * 256)
+    check(st == 400 and r["errcode"] == "M_INVALID_PARAM", f"a longer one is not ({st}, {r.get('errcode')})")
 
 
 if __name__ == "__main__":

@@ -7,9 +7,9 @@ Alice syncs over `POST /_matrix/client/v4/sync`; Bob and a few others act. What 
      another device's, and one of the unstable endpoint are `M_UNKNOWN_POS` (and a v4 `pos`
      on the unstable endpoint too). A `pos` serves as `from` in `/messages`. A waiting
      request wakes when there is news.
-  2. What MSC4186 refuses is `M_INVALID_PARAM`: 101 lists or subscriptions, a list key outside
-     the opaque-identifier grammar, an unknown `set_presence`, a range that ends before it
-     starts.
+  2. What MSC4186 refuses is `M_INVALID_PARAM`: 101 lists or subscriptions, a `conn_id` over
+     255 bytes, a list key outside the opaque-identifier grammar, an unknown `set_presence`, a
+     range that ends before it starts.
   3. A list's single `range` windows the rooms; without one the list holds every room, and
      `count` is the number of rooms that pass the filters either way.
   4. Every room says its `membership` and the `lists` it is in (none when it is there only for
@@ -196,6 +196,7 @@ def run(hs, peers):
     a_list = {"timeline_limit": 1, "required_state": {}}
     for label, bad in (
         ("101 lists", {"lists": {f"l{i}": a_list for i in range(101)}}),
+        ("a conn_id of 256 bytes", {"conn_id": "x" * 256}),
         ("101 subscriptions", {"room_subscriptions": {f"!r{i}:sender.test": a_list for i in range(101)}}),
         ("a list key with a space", {"lists": {"my list": a_list}}),
         ("a list key of 256 characters", {"lists": {"x" * 256: a_list}}),

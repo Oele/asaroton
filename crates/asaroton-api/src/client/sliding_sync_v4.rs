@@ -25,8 +25,8 @@ use ruma::{
 use serde_json::{Map, Value, json};
 
 use super::sliding_sync::{
-    extensions_json, heroes_json, limit, lists_json, profiles_request, room_type_filter,
-    sticky_request, timeline_json,
+    check_conn_id, check_lists, extensions_json, heroes_json, limit, lists_json, profiles_request,
+    room_type_filter, sticky_request, timeline_json,
 };
 use crate::{AppState, Error, Result, Ruma, client::rooms::client_event};
 
@@ -34,8 +34,7 @@ use crate::{AppState, Error, Result, Ruma, client::rooms::client_event};
 /// (see `router::waits_for_news`).
 pub(crate) const PATH: &str = "/_matrix/client/v4/sync";
 
-/// At most this many lists, and as many room subscriptions (MSC4186).
-const MAX_LISTS: usize = 100;
+/// At most this many room subscriptions (MSC4186).
 const MAX_SUBSCRIPTIONS: usize = 100;
 
 /// A list key in the grammar of opaque identifiers: 1 to 255 of `[0-9A-Za-z._~-]`.
@@ -46,13 +45,10 @@ fn is_list_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }
 
-/// What MSC4186 has the server refuse with `M_INVALID_PARAM`.
+/// What MSC4186 has the server refuse with `M_INVALID_PARAM`, and a `conn_id` that is too long.
 fn validate(b: &v4::Request) -> Result<()> {
-    if b.lists.len() > MAX_LISTS {
-        return Err(Error::invalid_param(format!(
-            "At most {MAX_LISTS} lists are allowed."
-        )));
-    }
+    check_lists(b.lists.len())?;
+    check_conn_id(b.conn_id.as_deref())?;
     if b.room_subscriptions.len() > MAX_SUBSCRIPTIONS {
         return Err(Error::invalid_param(format!(
             "At most {MAX_SUBSCRIPTIONS} room subscriptions are allowed."
@@ -524,6 +520,8 @@ mod tests {
         }
         assert!(mapped(&json!({ "lists": { "Az09._~-": a_list() } })).is_ok());
         assert!(mapped(&json!({ "lists": { "x".repeat(255): a_list() } })).is_ok());
+        assert!(mapped(&json!({ "conn_id": "x".repeat(255) })).is_ok());
+        assert!(invalid(&json!({ "conn_id": "x".repeat(256) })), "conn_id");
         assert!(invalid(&json!({ "set_presence": "busy" })), "set_presence");
         for known in ["online", "offline", "unavailable"] {
             assert!(mapped(&json!({ "set_presence": known })).is_ok(), "{known}");
