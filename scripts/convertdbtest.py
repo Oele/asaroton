@@ -64,9 +64,15 @@ def convert(hs, source, target):
     lines = [f"database_url = {json.dumps(target.url)}" if line.startswith("database_url") else line
              for line in text.splitlines()]
     config.write_text("\n".join(lines))
-    return subprocess.run([fedlab.BINARY, "--config", str(config), "convert-database"],
-                          env={**os.environ, "NO_COLOR": "1", "ASAROTON_CONVERT_FROM": source.url},
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    # A database can still show the connections of a server that has just stopped.
+    until = time.monotonic() + 30
+    while True:
+        result = subprocess.run([fedlab.BINARY, "--config", str(config), "convert-database"],
+                                env={**os.environ, "NO_COLOR": "1", "ASAROTON_CONVERT_FROM": source.url},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        if "other connections to the source are open" not in result.stdout or time.monotonic() > until:
+            return result
+        time.sleep(0.5)
 
 
 def use(hs, storage):
