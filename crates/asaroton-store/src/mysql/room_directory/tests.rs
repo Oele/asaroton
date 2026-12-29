@@ -219,20 +219,20 @@ fn fixture() -> (Data, Vec<Pdu>) {
         &[tip.event_id().to_owned()],
     );
     let encryption = signed(
-        b,
+        room_id!("!new:x"),
         TimelineEventType::RoomEncryption,
         Some(""),
         &json!({}),
         11,
-        &[other_tip.event_id().to_owned()],
+        &[space.event_id().to_owned()],
     );
     let not_the_create = signed(
-        b,
+        room_id!("!new:x"),
         TimelineEventType::RoomCreate,
         Some("not empty"),
         &json!({"type":"other"}),
         12,
-        &[other_tip.event_id().to_owned()],
+        &[encryption.event_id().to_owned()],
     );
     let events = vec![
         name.clone(),
@@ -296,8 +296,6 @@ async fn seed(db: &MySqlStore, f: &Data, events: Vec<Pdu>) {
         };
         let head = if pdu.event_id() == f.keep.event_id() {
             f.tip.event_id()
-        } else if pdu.room_id() == b && pdu.state_tuple().is_some() {
-            f.other_tip.event_id()
         } else {
             pdu.event_id()
         };

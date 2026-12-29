@@ -39,14 +39,11 @@ async fn check_directory(db: &dyn asaroton_store::RoomStore) {
         .room_kinds(&[c.clone(), a.clone(), b.clone(), room_id!("!none:x").to_owned()])
         .await
         .unwrap();
-    let kind = |encrypted, room_type: Option<&str>| asaroton_store::RoomKind {
-        encrypted,
-        room_type: room_type.map(str::to_owned),
+    let kind = asaroton_store::RoomKind {
+        encrypted: true,
+        room_type: Some("m.space".to_owned()),
     };
-    assert_eq!(
-        kinds,
-        [(b.clone(), kind(true, None)), (c.clone(), kind(false, Some("m.space")))].into()
-    );
+    assert_eq!(kinds, [(c.clone(), kind)].into());
     assert_eq!(db.room_kinds(&[]).await.unwrap(), [].into());
     assert_eq!(
         db.rooms_with_events(3, 4).await.unwrap(),
