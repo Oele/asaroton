@@ -37,9 +37,6 @@ ALL = {"account_data": {"enabled": True}, "receipts": {"enabled": True}, "typing
 
 def run(hs, peers):
     q = urllib.parse.quote
-    if OLDER:
-        hs.stop()
-        hs.start(binary=OLDER)
     (alice, a), (bob, b) = hs.register("alice"), hs.register("bob")
 
     def ok(method, path, body, token):
@@ -238,4 +235,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["mock"], run)
+    run_lab(["mock"], run, binary=OLDER)

@@ -80,9 +80,6 @@ def state(room):
 
 def run(hs, peers):
     peer = peers["peer"]
-    if OLDER:
-        hs.stop()
-        hs.start(binary=OLDER)
     (alice, a), (bob, b), (carol, c) = (hs.register(name) for name in ("alice", "bob", "carol"))
     u7 = f"@u7:{peer.name}"
 
@@ -211,4 +208,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["peer"], run)
+    run_lab(["peer"], run, binary=OLDER)

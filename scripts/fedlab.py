@@ -1272,15 +1272,16 @@ def run_pair_for_backend(scenario):
         run_pair(scenario, sqlite_primary=args.sqlite)
 
 
-def run_lab(labels, scenario, federation_extra="", extra_config="", client_listener="", *, registration="enabled = true"):
+def run_lab(labels, scenario, federation_extra="", extra_config="", client_listener="", *, registration="enabled = true", binary=None):
     """Start mock peers named by `labels` and a homeserver, run `scenario(hs, peers)`, clean up
-    and exit with the result."""
+    and exit with the result. `binary`: the build that the homeserver begins with, if that is
+    another: an older one does not start on a database that this one has had."""
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
     peers = {label: Peer(label) for label in labels}
     with single_server(list(peers.values()), keep_on_failure=True, federation_extra=federation_extra,
                        extra_config=extra_config, client_listener=client_listener) as hs:
-        hs.start(registration=registration)
+        hs.start(registration=registration, binary=binary)
         scenario(hs, peers)
     print("\nFAILED" if failures else "\nall passed")
     sys.exit(1 if failures else 0)

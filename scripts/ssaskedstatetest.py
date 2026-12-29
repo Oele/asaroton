@@ -79,9 +79,6 @@ def state(r):
 
 def run(hs, peers):
     q = urllib.parse.quote
-    if OLDER:
-        hs.stop()
-        hs.start(binary=OLDER)
     _, a = hs.register("alice")
 
     def put(room, kind, content):
@@ -152,4 +149,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["mock"], run)
+    run_lab(["mock"], run, binary=OLDER)
