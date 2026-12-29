@@ -199,6 +199,11 @@ const WRITE_CURRENT_STATE: &str = "WITH up AS (
      )
      DELETE FROM room_memberships WHERE room_id = $1 AND user_id = ANY($14)";
 
+/// How many entries of the current state are written with one statement. It holds its values twice
+/// while it is sent, beside the lists that they come from and the events they were read from, and
+/// the first join of a large room brings everybody.
+const ROWS: usize = 1000;
+
 /// `at`: the position of the event that brings the change. A membership counts from there when its
 /// own event came in earlier, as one of the state at a gap does: until then nobody was told of it.
 /// In a room that is new here they keep the order of their events.
@@ -209,15 +214,42 @@ pub(crate) async fn apply_current_state_delta(
     at: Option<StreamOrdering>,
 ) -> Result<()> {
     // One row per key, last entry wins; a key both set and removed ends up removed.
-    let upserts: std::collections::BTreeMap<_, _> = delta
-        .upsert
-        .iter()
+    let upserts: std::collections::BTreeMap<_, _> = (delta.upsert.iter())
         .filter(|(key, _)| !delta.remove.contains(key))
-        .cloned()
+        .map(|(key, id)| (key, id))
         .collect();
-    let up_types: Vec<String> = upserts.keys().map(|(t, _)| t.to_string()).collect();
-    let up_keys: Vec<String> = upserts.keys().map(|(_, k)| k.clone()).collect();
-    let up_ids: Vec<String> = upserts.values().map(ToString::to_string).collect();
+    let upserts: Vec<_> = upserts.into_iter().collect();
+    // The statement sees by itself whether the room is new here, but not once a part is written.
+    let known = upserts.len() <= ROWS
+        || sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM current_state_events WHERE room_id = $1)",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&mut *conn)
+        .await?;
+    let at = at.filter(|_| known);
+    let mut parts = upserts.chunks(ROWS);
+    // What goes, and who left, is written with the first, also when there is nothing else.
+    let first = parts.next().unwrap_or_default();
+    write_part(&mut *conn, room_id, first, delta, at).await?;
+    let rest = CurrentStateDelta::default();
+    for part in parts {
+        write_part(&mut *conn, room_id, part, &rest, at).await?;
+    }
+    Ok(())
+}
+
+/// `upserts` of the current state, and what else `delta` has: what goes, and who left.
+async fn write_part(
+    conn: &mut PgConnection,
+    room_id: &RoomId,
+    upserts: &[(&(StateEventType, String), &OwnedEventId)],
+    delta: &CurrentStateDelta,
+    at: Option<StreamOrdering>,
+) -> Result<()> {
+    let up_types: Vec<String> = upserts.iter().map(|((t, _), _)| t.to_string()).collect();
+    let up_keys: Vec<&str> = upserts.iter().map(|((_, k), _)| k.as_str()).collect();
+    let up_ids: Vec<String> = upserts.iter().map(|(_, id)| id.to_string()).collect();
     let rm_types: Vec<String> = delta.remove.iter().map(|(t, _)| t.to_string()).collect();
     let rm_keys: Vec<String> = delta.remove.iter().map(|(_, k)| k.clone()).collect();
     // Membership rows are denormalised from the member events, read here and not by casting
