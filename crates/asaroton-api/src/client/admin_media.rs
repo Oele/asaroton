@@ -9,7 +9,10 @@ use axum::{
     http::{HeaderMap, Method},
     routing::{get, post},
 };
-use ruma::{OwnedRoomId, OwnedServerName, RoomId, events::StateEventType};
+use ruma::{
+    OwnedRoomId, OwnedServerName, RoomId,
+    events::{StateEventType, TimelineEventType},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -71,6 +74,10 @@ pub(super) fn routes(r: Router<AppState>) -> Router<AppState> {
     .route(
         &format!("{v}/user_reports/{{report_id}}"),
         get(user_report).delete(user_report),
+    )
+    .route(
+        "/_asaroton/admin/v1/room/{room_id}/media/unquarantine",
+        post(unquarantine_room),
     )
     .route("/_asaroton/admin/v1/room_reports", get(room_reports))
     .route(
@@ -493,7 +500,19 @@ fn collect_mxc(content: &str, out: &mut BTreeSet<String>) {
         }
     }
 }
-async fn room_files(s: &AppState, room: &OwnedRoomId) -> Result<BTreeSet<String>> {
+
+#[derive(Deserialize)]
+struct RoomFiles {
+    /// Also the profile pictures that the membership events name. Those show everywhere.
+    #[serde(default)]
+    member_avatars: bool,
+}
+
+async fn room_files(
+    s: &AppState,
+    room: &OwnedRoomId,
+    member_avatars: bool,
+) -> Result<BTreeSet<String>> {
     if s.store.get_room(room).await?.is_none() {
         return Err(Error::not_found("Room does not exist on this server."));
     }
@@ -510,7 +529,18 @@ async fn room_files(s: &AppState, room: &OwnedRoomId) -> Result<BTreeSet<String>
         };
         pos = last.stream_ordering;
         for e in &page {
-            collect_mxc(e.pdu.content().get(), &mut items);
+            let content = e.pdu.content().get();
+            if e.pdu.event_type() == &TimelineEventType::RoomMember
+                && !member_avatars
+                && let Ok(mut content) = serde_json::from_str::<Value>(content)
+            {
+                if let Some(content) = content.as_object_mut() {
+                    content.remove("avatar_url");
+                }
+                collect_mxc(&content.to_string(), &mut items);
+            } else {
+                collect_mxc(content, &mut items);
+            }
         }
         if page.len() < 256 {
             break;
@@ -520,7 +550,7 @@ async fn room_files(s: &AppState, room: &OwnedRoomId) -> Result<BTreeSet<String>
 }
 async fn room_media(State(s): State<AppState>, h: HeaderMap, Path(id): Path<String>) -> JsonResult {
     require_admin(&s, &h).await?;
-    let links = room_files(&s, &parse_room(&id)?).await?;
+    let links = room_files(&s, &parse_room(&id)?, true).await?;
     let (local, remote): (Vec<_>, Vec<_>) = links.into_iter().partition(|sref| {
         <&ruma::MxcUri>::from(sref.as_str())
             .server_name()
@@ -532,9 +562,10 @@ async fn quarantine_room(
     State(s): State<AppState>,
     h: HeaderMap,
     Path(id): Path<String>,
+    Query(which): Query<RoomFiles>,
 ) -> JsonResult {
     let a = require_admin(&s, &h).await?;
-    let links = room_files(&s, &parse_room(&id)?).await?;
+    let links = room_files(&s, &parse_room(&id)?, which.member_avatars).await?;
     let mut n = 0;
     for mxc in links {
         if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts() {
@@ -548,6 +579,23 @@ async fn quarantine_room(
         }
     }
     Ok(Json(json!({"num_quarantined":n})))
+}
+async fn unquarantine_room(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(which): Query<RoomFiles>,
+) -> JsonResult {
+    require_admin(&s, &h).await?;
+    let mut n = 0;
+    for mxc in room_files(&s, &parse_room(&id)?, which.member_avatars).await? {
+        if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts()
+            && s.store.quarantine_media(o.as_str(), m, None).await?
+        {
+            n += 1;
+        }
+    }
+    Ok(Json(json!({"num_unquarantined":n})))
 }
 
 #[derive(Deserialize)]

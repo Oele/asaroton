@@ -9,7 +9,8 @@ image is not affected.
 An administrator quarantines the media of a room: every file that an event of it names, also only in
 an edit or in the text of a formatted message, and also files of another server that nobody here has
 asked for yet. Those are not fetched afterwards. Without the quarantine they are, and look as they
-should.
+should. The profile pictures of the members are left out unless they are asked for, and the
+quarantine of a room can be lifted (tracker #753).
 
     ASAROTON_BIN=target/debug/asaroton python3 scripts/quarantinetest.py
 """
@@ -31,7 +32,7 @@ def png(width, height, shade):
 
 
 def run(hs, peers):
-    _, token = hs.register("alice")
+    alice, token = hs.register("alice")
 
     def get(path):
         r = urllib.request.Request(hs.url + path)
@@ -103,6 +104,27 @@ def run(hs, peers):
     check(st == 404 and len(elsewhere.asked) == before, f"nor a single one that nobody asked for before ({st}, {done})")
     st, _ = hs.req("POST", f"/_synapse/admin/v1/media/quarantine/{SERVER_NAME}/unseen", {}, operator)
     check(st == 404, f"a file that would have to be here and is not cannot be quarantined ({st})")
+
+    # ---- the profile pictures of its members, and back
+    face = upload(png(64, 48, 9))
+    me = quote(alice, safe="")
+    request(hs, "PUT", f"{api}/profile/{me}/avatar_url", {"avatar_url": f"mxc://{SERVER_NAME}/{face}"}, token)
+    of_room = f"/room/{quote(room, safe='')}/media"
+    done = request(hs, "POST", f"/_synapse/admin/v1{of_room}/quarantine", {}, operator), download(face)[0]
+    check(done == ({"num_quarantined": 0}, 200), f"the profile picture of a member stays ({done})")
+    done = request(hs, "POST", f"/_synapse/admin/v1{of_room}/quarantine?member_avatars=true", {}, operator), download(face)[0]
+    check(done == ({"num_quarantined": 1}, 404), f"unless it is asked for ({done})")
+    lift = f"/_asaroton/admin/v1{of_room}/unquarantine"
+    st, _ = hs.req("POST", lift, {}, token)
+    check(st == 403 and download(here["shown"])[0] == 404, f"somebody else cannot lift the quarantine ({st})")
+    done = request(hs, "POST", lift, {}, operator)
+    answers = [download(here[name])[0] for name in ("shown", "edited", "inline")] + [download(face)[0]]
+    check(done == {"num_unquarantined": 5} and answers == [200] * 3 + [404], f"the quarantine of the room is lifted ({done}, {answers})")
+    done = request(hs, "POST", lift + "?member_avatars=true", {}, operator), download(face)[0]
+    check(done == ({"num_unquarantined": 1}, 200), f"and that of the profile pictures ({done})")
+    st, body = fetched("smile")
+    check(st == 200 and body == SMALL, f"and a file of another server is there again ({st})")
+    request(hs, "POST", f"/_synapse/admin/v1/media/quarantine/{far}/small", {}, operator)
 
     for mid in ("small", "unseen"):
         request(hs, "POST", f"/_synapse/admin/v1/media/unquarantine/{far}/{mid}", {}, operator)
