@@ -14,20 +14,19 @@
 # /etc/default/asaroton-watchdog); the unit and database can also be given as arguments:
 #   asaroton-watchdog.sh [UNIT [DBNAME]]
 #
-# What was sent is read from Asaroton's own log ("transaction sent", a DEBUG line), so that part
-# only works while Asaroton logs at debug level.
+# Both are counted by PostgreSQL. The log is not asked: it has text in it from anybody who sends
+# Asaroton something, so it can say what others want it to say. With SQLite or MySQL this only
+# watches the processor and the disk.
 #
 # What it does is written to $LOG and to syslog, and mailed to $WATCHDOG_MAIL_TO (default root;
 # empty for no mail) with mail(1), or sendmail where there is no mail(1).
 UNIT=${1:-${ASAROTON_UNIT:-asaroton}}
 DB=${2:-${ASAROTON_DB:-asaroton}}
 LOG=${WATCHDOG_LOG:-/var/log/asaroton-watchdog.log}
-# Sent in a minute: more transactions than this in all, and either more than so many to one server
-# or more than so many events and EDUs to the average one. A flood ran at 15000 a minute, some 75
-# for each server; a chatty minute is a few hundred.
+# Sent in a minute: more transactions than MAX_TXN_PER_MIN on top of so many for each server that
+# got any. A flood ran at 15000 a minute, some 75 for each server; a chatty minute is a few hundred.
 MAX_TXN_PER_MIN=${MAX_TXN_PER_MIN:-1000}
-MAX_TXN_TO_ONE=${MAX_TXN_TO_ONE:-300}
-MAX_SENT_PER_SERVER=${MAX_SENT_PER_SERVER:-60}
+MAX_TXN_PER_SERVER=${MAX_TXN_PER_SERVER:-30}
 # Queued: more rows than this in all, and more than so many for half of the servers. For a server
 # that is away some tens are kept.
 MAX_OUTBOX=${MAX_OUTBOX:-5000}
@@ -52,46 +51,30 @@ say() {   # say SUBJECT MESSAGE: note it and mail it
   fi
 }
 
-# What was sent in the last minute: transactions, the most to one server, and the events and EDUs
-# to the average server. By the time in the line: after a stall of the log, what waited comes all
-# at once.
-sent() {
-  journalctl -u "$UNIT" --since '60 sec ago' --no-pager -a -o cat 2>/dev/null |
-    awk -v since="$(date -u -d '60 sec ago' +%FT%T)" '
-      function field(name) {   # name=value, or "name":value in the JSON form of the log
-        if (!match($0, name "\"?[=:]\"?[^ \",}]+")) return ""
-        value = substr($0, RSTART + length(name), RLENGTH - length(name))
-        sub(/^"?[=:]"?/, "", value)
-        return value
-      }
-      /transaction sent/ {
-        gsub(/\033\[[0-9;]*m/, "")
-        if (match($0, /20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:]+/) &&
-          substr($0, RSTART, RLENGTH) < since) next
-        n++
-        items += field("pdu_count") + field("edu_count")
-        to = field("destination")
-        if (!(to in per)) servers++
-        if (++per[to] > most) most = per[to]
-      }
-      END { print n + 0, most + 0, int(servers ? items / servers : 0) }'
-}
-
-# What is queued: all rows, and how many the server in the middle has.
-queued() {
-  runuser -u postgres -- psql -At -F ' ' "$DB" -c 'select coalesce(sum(n), 0),
-    coalesce(percentile_disc(0.5) within group (order by n), 0)
-    from (select count(*) as n from federation_outbox group by destination) as queues' 2>/dev/null
+# From the database: how many deliveries there have been, accepted or not (each writes the row of
+# its server once, and PostgreSQL counts what is written in a table), and to how many servers in the
+# last minute; how many rows are queued, and how many of them the server in the middle has.
+counted() {
+  runuser -u postgres -- psql -At -F ' ' "$DB" -c "
+    with queues as (select count(*) as n from federation_outbox group by destination) select
+    coalesce((select n_tup_ins + n_tup_upd from pg_stat_all_tables
+      where relid = to_regclass('federation_destinations')), 0),
+    (select count(*) from federation_destinations
+      where greatest(last_successful_ts, retry_last_ts) > extract(epoch from now()) * 1000 - 60000),
+    (select coalesce(sum(n), 0) from queues),
+    (select coalesce(percentile_disc(0.5) within group (order by n), 0) from queues)" 2>/dev/null
 }
 
 # The processor time that a process has used, in hundredths of a second (as Linux gives it), and
 # the time since the start of the machine in the same.
-used() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $12 + $13 }'; }
-clock() { awk '{ print int($1 * 100) }' /proc/uptime; }
+used() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ printf "%.0f\n", $12 + $13 }'; }
+clock() { awk '{ printf "%.0f\n", $1 * 100 }' /proc/uptime; }
 
 hot=0
 low=0
 seen=
+counts=
+last=
 echo "$(date '+%F %T') watchdog started (unit=$UNIT db=$DB disk=$DISK_PATH min_free=${MIN_FREE_GB}G mail=${MAIL_TO:-none})" >> "$LOG"
 while :; do
   # The disk first: it fills whether Asaroton runs or not. One mail when the free space drops
@@ -130,22 +113,29 @@ while :; do
   seen=$pid before=$time then=$now
 
   # shellcheck disable=SC2046  # numbers, to be split
-  set -- $(sent)
-  txn=${1:-0} to_one=${2:-0} each=${3:-0}
-  # shellcheck disable=SC2046
-  set -- $(queued)
-  outbox=${1:-0} middle=${2:-0}
+  set -- $(counted)
+  if [ $# -eq 4 ]; then
+    total=$1 servers=$2 outbox=$3 middle=$4
+  else
+    total='' servers=0 outbox=0 middle=0
+  fi
+  # The counts of the looks of the last minute. The number starts again when PostgreSQL has crashed.
+  if [ -n "$total" ]; then
+    [ "$total" -ge "${last:-0}" ] || counts=
+    last=$total
+    counts=$(printf '%s\n%s %s\n' "$counts" "$now" "$total" | awk -v now="$now" '$1 != "" && $1 > now - 6000')
+  fi
+  txn=$(echo "$counts" | awk 'NR == 1 { first = $2 } { n = $2 } END { printf "%.0f\n", n - first }')
   reason=""
-  if [ "$txn" -gt "$MAX_TXN_PER_MIN" ]; then
-    if [ "$to_one" -gt "$MAX_TXN_TO_ONE" ] || [ "$each" -gt "$MAX_SENT_PER_SERVER" ]; then
-      reason="$txn federation transactions in the last minute, up to $to_one to one server, with $each events and EDUs for the average one"
-    fi
+  if [ "$servers" -gt 0 ] && [ $((txn - servers * MAX_TXN_PER_SERVER)) -gt "$MAX_TXN_PER_MIN" ]; then
+    reason="$txn federation transactions in the last minute, to $servers servers"
   fi
   if [ "$outbox" -gt "$MAX_OUTBOX" ] && [ "$middle" -gt "$MAX_OUTBOX_PER_SERVER" ]; then
     reason="${reason:+$reason; }$outbox rows queued in federation_outbox, $middle or more for half of the servers"
   fi
   if [ -n "$reason" ]; then
     systemctl stop "$UNIT"
+    counts=
     say "asaroton watchdog stopped $UNIT on $(hostname)" "$(date '+%F %T') STOPPED $UNIT: $reason"
   fi
 done

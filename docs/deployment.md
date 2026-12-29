@@ -762,21 +762,20 @@ administration API shows none and finds nobody by them: look them up in MAS.
   it when it floods other servers. A homeserver that misbehaves bothers every server it federates
   with, and an hour of downtime is better than that. It looks at what each server gets, as one
   message in a room with thousands of servers is as many transactions:
-  - more than 1000 transactions in a minute (`MAX_TXN_PER_MIN`), with more than 300 of them to one
-    server (`MAX_TXN_TO_ONE`) or more than 60 events and EDUs for the average one
-    (`MAX_SENT_PER_SERVER`);
+  - more than 1000 transactions in a minute (`MAX_TXN_PER_MIN`) on top of 30 for each server that
+    got any (`MAX_TXN_PER_SERVER`);
   - more than 5000 rows in the queue (`MAX_OUTBOX`), with more than 100 for half of the servers
     (`MAX_OUTBOX_PER_SERVER`).
 
+  Both numbers come from PostgreSQL and not from the log, which has text in it from others. With
+  SQLite or MySQL it only watches the processor and the disk: set `DISK_PATH` there.
   It logs the reason to `/var/log/asaroton-watchdog.log` and syslog and mails it to
   `WATCHDOG_MAIL_TO` (default root; set it where root's mail stays on the host). It also mails, and
   stops nothing, when Asaroton keeps using more than 90% of a processor (`MAX_CPU`) for ten minutes,
   and, once each time, when the disk that holds PostgreSQL's data has less than `MIN_FREE_GB` free
   (default 10). Install it with
   `deploy/systemd/install-watchdog.sh [UNIT [DBNAME]]` as root; it is enabled at boot and
-  never starts Asaroton again by itself. It counts transactions in Asaroton's log, so it needs
-  `RUST_LOG` to include `asaroton_federation=debug`. Thresholds go in
-  `/etc/default/asaroton-watchdog`.
+  never starts Asaroton again by itself. Thresholds go in `/etc/default/asaroton-watchdog`.
 - `deploy/systemd/asaroton-deploy.sh` installs a new binary on a host: it compares the
   checksum with the one announced, runs `--version` as the service user, restarts, waits for
   the client API to answer and checks the [migration history](#upgrading-an-existing-asaroton-database)
