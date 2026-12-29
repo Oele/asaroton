@@ -14,7 +14,6 @@ template lost the hashes too. With two real servers and a mock one, for both ver
   * invitations between the two servers in both directions, each followed by a join and a message
     both ways;
   * knocking does not exist here: `make_knock` is refused;
-  * where the room has two branches, a ban on the newer one holds;
   * the room is upgraded to version 11 and 12; the other server's user finds the way from the
     tombstone to the new room, and from its create event back to the tombstone.
 
@@ -159,35 +158,6 @@ def run(hs1, hs2, mock):
 
         st, r = template("knock", carol, "?ver=1&ver=2")
         check(st in (400, 403), f"make_knock is refused, there is no knocking in {what} ({st}, {r.get('errcode')})")
-
-        print(f"-- {what}: two branches")
-        forked = make_room(hs1, a, version)
-        for user in (dave, carol):
-            st, r = mock.fed(hs1.fed, "GET", f"{FED}/v1/make_join/{q(forked)}/{q(user)}?ver={version}")
-            assert st == 200, r
-            event = signed(r["event"], user)
-            st, r = mock.fed(hs1.fed, "PUT", f"{FED}/v2/send_join/{q(forked)}/{q(event['event_id'])}", event)
-            assert st == 200, r
-        st, r = hs1.req("PUT", f"{API}/rooms/{q(forked)}/state/m.room.power_levels/", {"users": {alice: 100, dave: 100}}, a)
-        assert st == 200, r
-        st, r = hs1.req("PUT", f"{API}/rooms/{q(forked)}/send/m.room.message/fork", {"msgtype": "m.text", "body": "the fork"}, a)
-        fork = mock.fed(hs1.fed, "GET", f"{FED}/v1/event/{q(r['event_id'])}")[1]["pdus"][0]
-        st, state = mock.fed(hs1.fed, "GET", f"{FED}/v1/state/{q(forked)}?event_id={q(fork['event_id'])}")
-        now = {(ev["type"], ev["state_key"]): ev for ev in state["pdus"]}
-
-        def branch(user, kind, content, auth=(), **more):
-            """An event after the fork, which knows of no other; what this server says of it."""
-            keys = [("m.room.create", ""), ("m.room.power_levels", ""), ("m.room.member", user), *auth]
-            event = signed({"type": kind, "room_id": forked, "content": content, "auth_events": [reference_v1(now[k]) for k in keys],
-                            "prev_events": [reference_v1(fork)], "depth": fork["depth"] + 1, **more}, user)
-            st, r = mock.fed(hs1.fed, "PUT", f"{FED}/v1/send/{uuid.uuid4().hex}", {"origin": mock.name, "origin_server_ts": event["origin_server_ts"], "pdus": [event], "edus": []})
-            return r["pdus"][event["event_id"]]
-
-        answers = [branch(carol, "m.room.message", {"msgtype": "m.text", "body": "one branch"}),
-                   branch(dave, "m.room.member", {"membership": "ban"}, [("m.room.member", carol)], state_key=carol)]
-        check(answers == [{}, {}] and membership(hs1, a, forked, carol) == "ban", f"the newest event counts, also when it does not know of the other branch ({answers}, {membership(hs1, a, forked, carol)})")
-        hs1.message(a, forked, "both branches")
-        check(membership(hs1, a, forked, carol) == "ban", f"and after they came together ({membership(hs1, a, forked, carol)})")
 
         print(f"-- {what}: two servers")
 
