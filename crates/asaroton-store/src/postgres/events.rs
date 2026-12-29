@@ -2503,6 +2503,10 @@ mod search_tests {
             vec!["foo".to_owned(), "bar baz".to_owned()]
         );
         assert_eq!(substring_terms("  ", 3), Vec::<String>::new());
+        // Words of one or two characters, in the scripts that have them.
+        for term in ["北京", "猫", "ねこ", "서울", "ปี"] {
+            assert_eq!(substring_terms(&format!("{term} qu"), 3), [term]);
+        }
         assert_eq!(like_escape("50%_a\\b"), "50\\%\\_a\\\\b");
     }
 }

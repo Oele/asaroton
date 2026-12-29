@@ -1296,7 +1296,8 @@ pub struct SearchConfig {
     #[serde(default)]
     pub mode: SearchMode,
     /// Substring terms shorter than this many characters are ignored (default 3, the
-    /// trigram index's grain).
+    /// trigram index's grain), but for those in a script with words of one or two characters
+    /// (Chinese, Japanese, Korean, Thai and the like).
     #[serde(default = "default_search_min_length")]
     pub substring_min_length: usize,
 }

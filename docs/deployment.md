@@ -1232,12 +1232,20 @@ such as the homeserver and Element Web, use a reverse proxy or give them separat
 
 `/search` uses PostgreSQL full-text search by default (`search.mode = "word"`): English lexemes,
 so only whole words match and URLs, version strings and stop words are poor search terms.
+In a language that puts no spaces between its words (Chinese, Japanese, Thai) mostly everything
+between two punctuation marks counts as one word, on every database, so a word of a sentence is
+mostly not found: use one of the two other modes there.
 For a stop word within a quoted phrase PostgreSQL takes any word ("salt and pepper" also finds
 "salt or pepper"), where SQLite and MySQL want that word itself.
 `mode = "substring"` matches case-insensitive substrings of the plain text through a `pg_trgm`
 index, language-agnostic; `"both"` returns the union, ranked by the full-text rank with substring-
-only hits last. Terms shorter than `substring_min_length` (default 3) are ignored; double-quoted
-phrases are matched as one substring. The plain text is stored from the moment substring search is
+only hits last. Terms shorter than `substring_min_length` (default 3) are ignored, except in the
+scripts that have words of one or two characters (Chinese, Japanese, Korean, and Thai and others of
+South-East Asia); double-quoted phrases are matched as one substring. The index has no entry for a
+term shorter than three characters: PostgreSQL then reads the text of all messages in the rooms
+that are searched, in our measurement a second for half a million, which is what a term costs
+that a tenth of the messages have. SQLite and MySQL have no such index and read them for every
+term. The plain text is stored from the moment substring search is
 enabled; run `asaroton --config ... search-backfill` once (safe while the server runs) to cover
 older messages. Expect the text plus its trigram index to add roughly a third to the size of the
 search table.

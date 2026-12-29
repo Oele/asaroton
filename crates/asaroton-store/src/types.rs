@@ -1359,8 +1359,27 @@ pub(crate) const SEARCH_STOP_WORDS: &str = concat!(
     "will with you your yours yourself yourselves"
 );
 
+/// Whether words written with this character are often no longer than one or two: Han characters,
+/// kana, Hangul, and the scripts of South-East Asia that put no spaces between words.
+fn writes_short_words(c: char) -> bool {
+    matches!(c,
+        '\u{e00}'..='\u{eff}'       // Thai, Lao
+        | '\u{1000}'..='\u{109f}'   // Myanmar
+        | '\u{1100}'..='\u{11ff}'   // Hangul
+        | '\u{1780}'..='\u{17ff}'   // Khmer
+        | '\u{3005}'..='\u{3007}'
+        | '\u{3040}'..='\u{31ff}'   // kana, Bopomofo, Hangul
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{ac00}'..='\u{d7ff}'   // Hangul
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff66}'..='\u{ffdc}'   // halfwidth kana and Hangul
+        | '\u{20000}'..='\u{323af}')
+}
+
 /// Whitespace-separated terms, with double-quoted phrases kept whole and terms shorter than
-/// `min_length` characters dropped (a trigram index needs three characters to be useful).
+/// `min_length` characters dropped (a trigram index needs three characters to be useful). In a
+/// script that has words of one or two characters, those stay.
 pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -1385,7 +1404,7 @@ pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
         out.push(current);
     }
     out.into_iter()
-        .filter(|t| t.chars().count() >= min_length.max(1))
+        .filter(|t| t.chars().count() >= min_length.max(1) || t.chars().any(writes_short_words))
         .collect()
 }
 

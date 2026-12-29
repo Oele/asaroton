@@ -117,7 +117,8 @@ enabled = true
 # substrings, language-agnostic, needs the plain text stored: run `asaroton search-backfill`
 # once after switching) or "both" (their union).
 mode = "word"
-# substring_min_length = 3
+# substring_min_length = 3   # shorter terms are ignored; not in Chinese, Japanese, Korean, Thai
+#                            # and the like, which have words of one or two characters
 
 [media]
 # url_previews = false   # no link previews: /media/preview_url answers 403, and the
