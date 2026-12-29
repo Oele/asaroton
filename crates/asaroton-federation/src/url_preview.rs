@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use asaroton_service::places::Places;
 
-use crate::{Error, Federation, Result};
+use crate::{Error, Federation, Result, outbound::send};
 
 /// Bytes of HTML that are read of a page.
 const MAX_HTML_BYTES: usize = 1024 * 1024;
@@ -190,7 +190,7 @@ impl Federation {
                 .request(reqwest::Method::GET, url)
                 .header(http::header::USER_AGENT, PREVIEW_USER_AGENT)
         };
-        let resp = get(parsed.clone()).send().await.map_err(|e| {
+        let resp = send(get(parsed.clone())).await.map_err(|e| {
             // Without the URL: it is the user's, and goes into the log.
             Error::Protocol(format!(
                 "fetching the page: {}",
@@ -284,7 +284,7 @@ impl Federation {
             && let Some(href) = oembed_link(&html)
             && let Ok(oembed_url) = parsed.join(&href)
             && let Ok(oembed_url) = self.outbound.parse(oembed_url.as_str())
-            && let Ok(resp) = get(oembed_url).send().await
+            && let Ok(resp) = send(get(oembed_url)).await
             && resp.status().is_success()
             && let Ok(body) = read_limited(resp, MAX_OEMBED_BYTES).await
             && let Ok(Value::Object(oembed)) = serde_json::from_slice::<Value>(&body)
@@ -308,7 +308,7 @@ impl Federation {
         if let Some(Value::String(img)) = og.shift_remove("og:image")
             && let Ok(img_url) = parsed.join(&img)
             && let Ok(img_url) = self.outbound.parse(img_url.as_str())
-            && let Ok(resp) = get(img_url).send().await
+            && let Ok(resp) = send(get(img_url)).await
             && resp.status().is_success()
         {
             let ct = resp

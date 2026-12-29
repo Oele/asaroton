@@ -301,6 +301,7 @@ dependencies = [
  "html-escape",
  "http",
  "image",
+ "nix",
  "parking_lot 0.12.5",
  "percent-encoding",
  "rand 0.9.5",

@@ -9,20 +9,50 @@ stands in for the outside world. Checks that
     is a preview that reaches it through a redirect or through the page's image;
   * a push gateway on an internal address gets no notifications;
   * media that a homeserver redirects to an internal address is not fetched;
-  * all three work for the exempted address.
+  * all three work for the exempted address;
+  * a public address of this host itself counts as internal, but for ports 80 and 443, and so
+    does another one on its network, over IPv6 on those ports too, unless
+    `allowed_internal_ranges` has them;
+  * `denied_ranges` wins from `allowed_internal_ranges`.
 
-Needs what scripts/fedlab.py needs. Takes about ten seconds.
+The checks with a public address need a host that has one, and are left out elsewhere, with a
+line that says so.
+
+Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
 Usage: scripts/outboundtest.py [--keep]
 """
-import json, re, threading, urllib.error, urllib.parse, urllib.request, uuid
-from http.server import BaseHTTPRequestHandler
+import ipaddress, json, re, socket, threading, urllib.error, urllib.parse, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fedlab import check, lab_http_server, run_lab, wait_for
+from fedlab import check, on_lab_port, run_lab, wait_for
+
+
+class LabServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, handler):
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler)
+
+
+def own_public_address():
+    """A public address of this host itself, if it has one. No packet is sent for it."""
+    for family, somewhere in ((socket.AF_INET6, "2001:4860:4860::8888"), (socket.AF_INET, "8.8.8.8")):
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect((somewhere, 53))
+            except OSError:
+                continue
+            address = s.getsockname()[0]
+            if ipaddress.ip_address(address).is_global:
+                return address
+    return None
 
 
 class Listener:
-    """An HTTP server on one loopback address that records what it is asked."""
+    """An HTTP server on one address of this host that records what it is asked."""
 
     def __init__(self, address, internal_port=None):
         self.hits = []
@@ -46,6 +76,8 @@ class Listener:
             def do_GET(self):
                 me.hits.append(("GET", self.path))
                 inside = f"http://127.0.0.1:{me.internal_port}"
+                if self.path == "/elsewhere":
+                    return self.reply(302, b"", headers={"Location": me.elsewhere})
                 if self.path == "/redirect":
                     return self.reply(302, b"", headers={"Location": inside + "/internal"})
                 if self.path == "/page":
@@ -59,11 +91,11 @@ class Listener:
                 me.hits.append(("POST", self.path, json.loads(body or b"{}")))
                 self.reply(200, b'{"rejected": []}', "application/json")
 
-        self.httpd = lab_http_server(Handler, address)
-        self.httpd.daemon_threads = True
+        self.httpd = on_lab_port(lambda port: LabServer((address, port), Handler))
         self.port = self.httpd.server_address[1]
         self.internal_port = internal_port or self.port
-        self.url = f"http://{address}:{self.port}"
+        self.url = f"http://{f'[{address}]' if ':' in address else address}:{self.port}"
+        self.elsewhere = None
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
 
@@ -150,7 +182,59 @@ def run(hs, peers):
 
     # ---- the internal service never heard from the server
     check(internal.hits == [], f"the internal service received nothing ({internal.hits})")
+
+    def restart(settings):
+        hs.stop()
+        hs.start(federation_extra=settings)
+
+    near(hs, outside, preview, pusher, restart, lambda n: hs.message(atok, room_id, n))
+
+    # ---- what is denied, though it is exempted
+    restart('allowed_internal_ranges = ["127.0.0.0/8"]\ndenied_ranges = ["127.0.0.1"]')
+    st, r = preview(outside.url + "/page")
+    check(st == 200 and r.get("og:title") == "outside page", f"with a range exempted, a preview there works ({st})")
+    st, r = preview(outside.url + "/redirect")
+    check(st != 200 and internal.hits == [], f"but not at the address in it that is denied ({st}, {internal.hits})")
     check(hs.proc.poll() is None, "the server is still running")
+
+
+def near(hs, outside, preview, pusher, restart, message):
+    """This host's own public address, and its network."""
+    address = own_public_address()
+    if address is None:
+        print("  --  this host has no public address: the checks with one are left out")
+        return
+    host = f"[{address}]" if ":" in address else address
+    # Not the network's own address or the last one: those are no neighbours.
+    ip = ipaddress.ip_address(address)
+    neighbour = next(n for n in (ip + 1, ip - 1) if 2 <= int(n) % 256 <= 253)
+    neighbour = f"[{neighbour}]" if ":" in address else str(neighbour)
+    service = Listener(address)
+    exempt = 'allowed_internal_ranges = ["127.0.0.2"%s]'
+    restart(exempt % "")
+
+    st, r = preview(service.url + "/service")
+    check(st != 200 and "address of this server" in str(r), f"a preview of a service on this host's public address is refused ({st})")
+    outside.elsewhere = service.url + "/service"
+    st, r = preview(outside.url + "/elsewhere")
+    check(st != 200 and "address of this server" in str(r), f"and one that a redirect leads there ({st})")
+    pusher(service.url, "service-key")
+    message("third")
+    warning = "not pushing to this gateway"
+    found = wait_for(lambda: any("address of this server" in line for line in hs.log_lines(warning)), 10)
+    check(found, "a pusher there is skipped, with a log line")
+    st, r = preview(f"http://{neighbour}:{service.port}/")
+    check(st != 200 and "on a network of this server" in str(r), f"a preview of a neighbour is refused ({st})")
+    if ":" in neighbour:
+        st, r = preview(f"http://{neighbour}/")
+        check(st != 200 and "on a network of this server" in str(r), f"on port 80 as well ({st})")
+    st, r = preview(f"http://{host}/")
+    check("of this server" not in str(r), f"the web server of this host is not refused ({st})")
+    check(service.hits == [], f"the service received nothing ({service.hits})")
+
+    restart(exempt % f', "{address}"')
+    st, r = preview(service.url + "/service")
+    check(st == 200 and len(service.hits) == 1, f"with its address exempted, its preview works ({st})")
 
 
 if __name__ == "__main__":

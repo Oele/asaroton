@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 use crate::{
     Error, FederationConfig, Result,
     clients::Clients,
-    outbound::{self, IpRange},
+    outbound::{self, Near, Rules},
 };
 
 /// Where to send requests for a server name.
@@ -95,7 +95,7 @@ pub struct Discovery {
     http: reqwest::Client,
     /// For `.well-known` of the servers in `insecure_http_servers`.
     http_exempt: reqwest::Client,
-    allowed: Arc<[IpRange]>,
+    rules: Arc<Rules>,
     cache: Arc<DashMap<OwnedServerName, Kept>>,
     places: Arc<Semaphore>,
     insecure: Vec<OwnedServerName>,
@@ -151,8 +151,8 @@ impl Discovery {
             .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?
             .build()
             .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?;
-        let allowed = outbound::parse_ranges(&config.allowed_internal_ranges)?;
-        let http = outbound::guarded(well_known_client(config)?, &allowed)?
+        let rules = Rules::new(config)?;
+        let http = outbound::guarded(well_known_client(config)?, &rules, Near::Neighbours)?
             .build()
             .map_err(|e| Error::Protocol(format!("http client: {e}")))?;
         let http_exempt = well_known_client(config)?
@@ -165,7 +165,7 @@ impl Discovery {
             resolver,
             http,
             http_exempt,
-            allowed,
+            rules,
             cache: Arc::new(DashMap::new()),
             places: Arc::new(Semaphore::new(STORE_PLACES)),
             insecure: config.insecure_http_servers.clone(),
@@ -445,16 +445,13 @@ impl Discovery {
         } else {
             // A literal address in the URL is not resolved, so not checked by the client.
             if let Some(ip) = outbound::literal_address(server_name.host())
-                && !outbound::permitted(&self.allowed, ip)
+                && let Some(why) = self.rules.refusal(ip)
             {
-                return Err(Error::Discovery(
-                    server_name.to_owned(),
-                    format!("{ip} is not a public address"),
-                ));
+                return Err(Error::Discovery(server_name.to_owned(), why));
             }
             &self.http
         };
-        let resp = match http.get(&url).send().await {
+        let resp = match outbound::send(http.get(&url)).await {
             Ok(r) => r,
             Err(e) => return Err(Error::Discovery(server_name.to_owned(), e.to_string())),
         };

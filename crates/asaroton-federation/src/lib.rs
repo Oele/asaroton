@@ -82,6 +82,8 @@ pub struct FederationConfig {
     /// Address ranges (CIDR) that URL previews, push gateways, media redirects and other
     /// homeservers may be reached at although they are not on the public internet.
     pub allowed_internal_ranges: Vec<String>,
+    /// Address ranges (CIDR) that none of these may be reached at.
+    pub denied_ranges: Vec<String>,
     /// Seconds before an event that could not be checked for want of its auth events is tried
     /// again for the first time (the waits double from there). Five times as long a part of a state
     /// that cannot be fetched holds up its room. Zero selects the default.
@@ -179,13 +181,10 @@ fn start_local_workers(services: &Arc<Services>, outbound: outbound::Outbound) {
 }
 
 /// What a server with federation disabled still does for its own users: see
-/// [`start_local_workers`]. `allowed_internal_ranges` is the federation setting of that
-/// name, which also says which internal addresses a pusher may name.
-pub fn start_without_federation(
-    services: &Arc<Services>,
-    allowed_internal_ranges: &[String],
-) -> Result<()> {
-    start_local_workers(services, outbound::Outbound::new(allowed_internal_ranges)?);
+/// [`start_local_workers`]. The settings of federation also say which addresses a pusher may
+/// name.
+pub fn start_without_federation(services: &Arc<Services>, config: &FederationConfig) -> Result<()> {
+    start_local_workers(services, outbound::Outbound::new(config)?);
     Ok(())
 }
 
@@ -195,7 +194,7 @@ impl Federation {
         let discovery = discovery::Discovery::new(Arc::clone(&services), &config)?;
         let client = client::FederationClient::new(Arc::clone(&services), discovery.clone());
         let sender = sender::SenderHandle::new(config.max_edu_transactions_per_minute);
-        let outbound = outbound::Outbound::new(&config.allowed_internal_ranges)?;
+        let outbound = outbound::Outbound::new(&config)?;
         let fed = Arc::new(Self {
             services,
             client,

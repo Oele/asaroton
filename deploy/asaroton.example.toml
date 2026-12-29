@@ -67,6 +67,12 @@ bind = "0.0.0.0:8448"
 # public internet addresses. Exempt ranges here, for example a push gateway or a homeserver on
 # the local network:
 # allowed_internal_ranges = ["192.168.2.0/24"]
+# This host and others on its own networks can have public addresses. Previews, push gateways and
+# media redirects reach ports 80 and 443 alone there, and nothing at the IPv6 addresses of the
+# others. The setting above exempts from that too. Ranges that may not be reached in any case, for
+# example a public IPv4 network that is only yours, hosts of yours elsewhere, or the public address
+# of the router before this host:
+# denied_ranges = ["198.51.100.0/24"]
 # An event that cannot be checked because an event it depends on cannot be obtained is set
 # aside and tried again: first after this many seconds, then after ever longer waits.
 # unchecked_event_retry_secs = 120

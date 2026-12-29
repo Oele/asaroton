@@ -247,8 +247,17 @@ pub struct FederationConfig {
     /// server talk to services on its own host or network. List the address ranges (CIDR) to
     /// exempt, for example a push gateway on the local network: `["192.168.2.0/24"]`. The
     /// servers in `insecure_http_servers` are exempt as well.
+    ///
+    /// This host and others on the networks of its interfaces can have public addresses.
+    /// Previews, push gateways and media redirects reach ports 80 and 443 alone there, and
+    /// nothing at the IPv6 addresses of the others. A range here exempts from that too.
     #[serde(default)]
     pub allowed_internal_ranges: Vec<String>,
+    /// Address ranges (CIDR) that none of these may lead to, other homeservers included: public
+    /// addresses that are for this server not to reach, or a part of what
+    /// `allowed_internal_ranges` exempts, which this wins from.
+    #[serde(default)]
+    pub denied_ranges: Vec<String>,
     /// An event from another server that cannot be checked, because an event it depends on
     /// cannot be obtained, is set aside and tried again: first after this many seconds, then
     /// after ever longer waits, for a week. The default is 120. A part of a room's state that

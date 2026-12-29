@@ -79,6 +79,9 @@ rustls = "0.23"
 # What reqwest checks certificates with, for the clients of federation, which share one TLS
 # configuration (crates/asaroton-federation/src/clients.rs).
 rustls-platform-verifier = "0.7"
+# The addresses and networks of this host, which URLs that others choose may not lead to. Musivum
+# uses it as well.
+nix = { version = "0.31.3", default-features = false, features = ["net", "socket"] }
 tokio-rustls = "0.26"
 # Certificates from Let's Encrypt or another ACME CA for a listener with `acme = true`,
 # validated with TLS-ALPN-01 on the listener itself. Its `axum` feature is for axum-server 0.8, so

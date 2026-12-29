@@ -504,6 +504,7 @@ fn federation_config(config: &Config) -> FederationConfig {
             .max_edu_transactions_per_minute
             .unwrap_or_default(),
         allowed_internal_ranges: config.federation.allowed_internal_ranges.clone(),
+        denied_ranges: config.federation.denied_ranges.clone(),
         unchecked_event_retry_secs: config
             .federation
             .unchecked_event_retry_secs
@@ -642,11 +643,8 @@ pub async fn serve(
     let push_progress_saver = keep_push_progress(&services, &config.data_dir).await;
     let federation = if services.config.federation_disabled {
         // A closed server still wakes its own users and feeds its application services.
-        asaroton_federation::start_without_federation(
-            &services,
-            &federation_config(&config).allowed_internal_ranges,
-        )
-        .context("starting the push and application service workers")?;
+        asaroton_federation::start_without_federation(&services, &federation_config(&config))
+            .context("starting the push and application service workers")?;
         drop(services.fan_outs.left_behind());
         None
     } else {

@@ -24,6 +24,7 @@ tokio.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+nix.workspace = true
 percent-encoding.workspace = true
 html-escape.workspace = true
 hickory-resolver.workspace = true

@@ -47,7 +47,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::outbound::Outbound;
+use crate::outbound::{self, Outbound};
 
 pub fn start(services: Arc<Services>, outbound: Outbound) {
     keep_going(
@@ -1191,13 +1191,18 @@ async fn deliver(
             }
         }
     }
-    let answer = (outbound.request(reqwest::Method::POST, target))
-        .json(&body)
-        .send()
-        .await;
-    let Ok(resp) = answer else {
-        tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, "push gateway unreachable");
-        return Delivery::Away(None);
+    let request = outbound.request(reqwest::Method::POST, target).json(&body);
+    let resp = match outbound::send(request).await {
+        Ok(resp) => resp,
+        Err(error) => {
+            // Its name leads where the address in a URL may not lead either.
+            if let Some(why) = outbound::not_permitted(&error) {
+                tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, error = %why, "not pushing to this gateway");
+                return Delivery::Dropped;
+            }
+            tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, "push gateway unreachable");
+            return Delivery::Away(None);
+        }
     };
     let status = resp.status();
     if !status.is_success() {

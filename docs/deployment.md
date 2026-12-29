@@ -402,7 +402,8 @@ information can still be reachable. For a closed network, also limit incoming an
 outgoing traffic with firewall rules, including the client listener and any reverse
 proxy on port 443. For peers on private addresses, exempt only their required ranges
 in `allowed_internal_ranges`. Those exceptions also apply to URL previews, push
-gateways and media redirects. Review those services and any bridges separately.
+gateways and media redirects. Ranges in `denied_ranges` are reached by none of them.
+Review those services and any bridges separately.
 
 ## First admin
 
@@ -751,6 +752,22 @@ administration API shows none and finds nobody by them: look them up in MAS.
   internal address needs its range listed in `federation.allowed_internal_ranges`; servers
   listed in `federation.insecure_http_servers` (test servers) are exempt. Application
   services are configured by the operator and are not affected.
+- The host of the server can have public addresses, and so can its neighbours: the other hosts
+  on the networks of its interfaces, which are read for each request. URL previews, push
+  gateways and media redirects lead to the host itself only on ports 80 and 443, so that a site
+  on it has its previews. The same goes for neighbours with a public IPv4 address, which with a
+  hosting company are often the servers of other customers. They lead to no neighbour's IPv6
+  address, as at home a printer has one as well; a site that also has an IPv4 address is
+  reached there. Other homeservers can be neighbours and are reached there on any port, only the
+  redirects of their `.well-known` stay on ports 80 and 443 there. A push gateway or site that
+  this refuses (`not pushing to this gateway` and `URL preview failed` in the log say why) needs
+  its address in `federation.allowed_internal_ranges`.
+- What the server has nothing to look for at goes in `federation.denied_ranges`. Nothing is
+  reached there, other homeservers included, and it wins from `allowed_internal_ranges`. List
+  there a public IPv4 network that is yours alone, when what its hosts serve on ports 80 and 443
+  is not for the world. The server cannot see from its interfaces which other public addresses
+  lead back to it or are yours: the address of a router with port forwarding, that of the host
+  around a container, other hosts of yours.
 - `deploy/systemd/asaroton.service` is the unit the server runs under. It restarts the server
   when it dies, and gives up after ten failed starts within a minute, so that a start
   that cannot succeed is not tried every three seconds for ever. A database that cannot be

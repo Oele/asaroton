@@ -344,7 +344,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/keyrotationtest.py` | A server that changes its signing key, or its name |
 | `scripts/ownkeytest.py` | This server got another signing key: a room that was made here is joined again over another server, whole; the old signature is good for events of before the change and for nothing else |
 | `scripts/notarytest.py` | Other servers ask this one for the keys of a list of servers: 1500 names are answered within ten seconds and at once the next time, each server is asked once in ten minutes and no other notary is, and the keys of a server that nobody here knows stay out of the database |
-| `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |
+| `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only, and of this host and its networks at most web servers |
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |
 | `scripts/servernametest.py` | A database is used by one server only: with another `server_name`, or only another capital in it, the server, `show-key` and `import-synapse` refuse to start and say whose it is, also when no name was noted in it yet. Without accounts the name can still be corrected |
 | `scripts/slowmediatest.py` | A server that is slow with its files does not hold up those of other servers: eight small files and three large ones at once from one server, an end after thirty seconds that bring nothing, no second request for the same file, and half a minute in which that server is not asked |

@@ -22,7 +22,7 @@ use crate::{
     Error, FederationConfig, Result,
     discovery::Resolved,
     once_more::once_more,
-    outbound::{self, IpRange},
+    outbound::{self, Rules},
 };
 
 /// How many servers have a client of their own at the same time. One takes 5 KiB, and 25 KiB more
@@ -38,8 +38,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Looks up addresses, and leaves out those that a request may not go to.
 struct Addresses {
     dns: Arc<TokioResolver>,
-    /// The ranges that may be reached although they are not public (tracker #144).
-    allowed: Arc<[IpRange]>,
+    rules: Arc<Rules>,
     /// Hosts of `insecure_http_servers` (lower case), which may be anywhere.
     exempt: HashSet<String>,
 }
@@ -50,7 +49,7 @@ impl Addresses {
             Some(ip) => vec![ip],
             None => self.dns.lookup_ip(host).await?.iter().collect(),
         };
-        ips.retain(|ip| anywhere || outbound::permitted(&self.allowed, *ip));
+        ips.retain(|ip| anywhere || self.rules.refusal(*ip).is_none());
         Ok(ips)
     }
 }
@@ -145,7 +144,7 @@ impl Clients {
         let exempt = config.insecure_http_servers.iter();
         let addresses = Arc::new(Addresses {
             dns,
-            allowed: outbound::parse_ranges(&config.allowed_internal_ranges)?,
+            rules: Rules::new(config)?,
             exempt: exempt.map(|s| s.host().to_ascii_lowercase()).collect(),
         });
         let tls = tls_config(config)?;
@@ -168,13 +167,10 @@ impl Clients {
         // The HTTP client does not ask its hook for a literal address.
         if let Some(ip) = outbound::literal_address(&at.host)
             && !at.insecure
-            && !outbound::permitted(&self.addresses.allowed, ip)
+            && let Some(why) = self.addresses.rules.refusal(ip)
         {
             tracing::info!(server = %server_name, %ip, "not contacting a server at an internal address");
-            return Err(Error::Discovery(
-                server_name.to_owned(),
-                format!("{ip} is not a public address"),
-            ));
+            return Err(Error::Discovery(server_name.to_owned(), why));
         }
         if at.host == at.tls_name {
             return Ok(self.shared.clone());
