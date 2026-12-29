@@ -193,7 +193,9 @@ Rehearse the move on an isolated machine or network. A rehearsal uses the same M
 identity as the live server and may contain real sessions and push registrations. Keep
 client traffic, federation and outbound push traffic isolated during the rehearsal.
 
-1. **Prepare the source.** Take a consistent copy of the Synapse PostgreSQL database,
+1. **Prepare the source.** The import reads the database of Synapse 1.128 or newer, and refuses
+   an older one before it writes anything. Upgrade an older Synapse first, start it, and let it
+   finish its background updates. Take a consistent copy of the Synapse PostgreSQL database,
    its signing key file and its `media_store_path`. Stop all Synapse writers while taking
    the final copy. Record the server name and the current key ID and public key from
    `verify_keys` in Synapse's `/_matrix/key/v2/server` response. Choose an existing

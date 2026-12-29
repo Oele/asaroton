@@ -128,17 +128,18 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
 }
 
 async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
-    let store = crate::server::connect_postgres_store(config).await?;
-    asaroton_store::claim_database(&*store, &config.server_name).await?;
-    let dst = store.pool().clone();
     let src = PgPoolOptions::new()
         .max_connections(4)
         .connect(&args.from)
         .await
         .context("connecting to the Synapse database")?;
     if !args.only_server_keys {
+        check_version(&src).await?;
         check_source(&src, &config.server_name).await?;
     }
+    let store = crate::server::connect_postgres_store(config).await?;
+    asaroton_store::claim_database(&*store, &config.server_name).await?;
+    let dst = store.pool().clone();
     let existing: i64 = sqlx::query("SELECT count(*) FROM users")
         .fetch_one(&dst)
         .await?
@@ -202,6 +203,24 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     println!("import finished");
     imp.src.close().await;
     imp.dst.close().await;
+    Ok(())
+}
+
+/// That the database has all that is read here. Of that, the hash of an upload came last. Synapse
+/// brings its database up to date when it starts, one step after the other.
+async fn check_version(src: &PgPool) -> anyhow::Result<()> {
+    let there: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE NOT attisdropped AND attname = 'sha256'
+                           AND attrelid = to_regclass('local_media_repository'))",
+    )
+    .fetch_one(src)
+    .await?;
+    anyhow::ensure!(
+        there,
+        "this is not the database of Synapse 1.128 or newer: it has no \
+         local_media_repository.sha256. Upgrade Synapse, start it once, and import then. Nothing \
+         was written"
+    );
     Ok(())
 }
 
@@ -1724,7 +1743,23 @@ fn _room_id_check(s: &str) -> Option<OwnedRoomId> {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_in_document, to_jsonb};
+    use super::{check_version, key_in_document, to_jsonb};
+
+    #[sqlx::test(migrations = false)]
+    async fn only_a_database_with_all_that_is_read_is_imported(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        assert!(check_version(&pool).await.is_err());
+        sqlx::raw_sql("CREATE TABLE local_media_repository (media_id text)")
+            .execute(&pool)
+            .await?;
+        let refused = check_version(&pool).await.unwrap_err().to_string();
+        assert!(refused.contains("Synapse 1.128 or newer"), "{refused}");
+        sqlx::raw_sql("ALTER TABLE local_media_repository ADD COLUMN sha256 text")
+            .execute(&pool)
+            .await?;
+        check_version(&pool).await
+    }
 
     #[test]
     fn a_nul_is_left_out_of_json() {

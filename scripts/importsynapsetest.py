@@ -25,13 +25,16 @@ And what is easily forgotten:
   * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
     of it comes along (tracker #644);
   * a room of a version that this server does not know is left out, and named (tracker #756);
-  * the import says how much it left behind.
+  * the import says how much it left behind;
+  * the database of a Synapse that is too old is refused before anything is written (tracker #758).
 
 At last an import into MySQL with an event that cannot be read: a number with a fraction in the
 state of a room of version 5. It is left out with the entries of the state that name it, the import
 says so, and somebody can go on in that room.
 
-Needs a binary with both backends, Docker and `openssl`. SYNAPSE_IMAGE names another Synapse.
+Needs a binary with both backends, Docker and `openssl`. SYNAPSE_IMAGE names another Synapse:
+what that one does not have yet (bans that hide messages, reports of users, threads to follow) is
+not checked then.
 """
 import json
 import os
@@ -59,6 +62,7 @@ from pendingleavetest import Resident
 from storagesynctest import request
 
 IMAGE = os.environ.get("SYNAPSE_IMAGE", "ghcr.io/element-hq/synapse:v1.167.1")
+MAY_LACK = "SYNAPSE_IMAGE" in os.environ
 NAME = "import.test"
 CONFIG = """
 server_name: "import.test"
@@ -79,7 +83,7 @@ trusted_key_servers: []
 max_event_delay_duration: 24h
 federation_verify_certificates: false
 ip_range_blacklist: []
-experimental_features: {msc3814_enabled: true, msc4293_enabled: true, msc4306_enabled: true}
+experimental_features: {msc2697_enabled: false, msc3814_enabled: true, msc4293_enabled: true, msc4306_enabled: true}
 app_service_config_files: [/data/bridge.yaml, /data/forgotten.yaml]
 rc_message: {per_second: 1000, burst_count: 1000}
 rc_registration: {per_second: 1000, burst_count: 1000}
@@ -319,8 +323,10 @@ def bans(server, left):
     hidden = [kind for kind, _, by in seen.values() if by]
     said = {content.get("body") for _, content, _ in seen.values()}
     print("in Synapse, bans hid:", ", ".join(sorted(hidden)))
-    assert hidden and said >= {"ptarmigan of victor", "trudy is sorry"}, seen
-    assert not said & {f"ptarmigan of {name}" for name in ("mallory", "trudy", "nell")}, seen
+    assert said >= {"ptarmigan of victor", "trudy is sorry"}, seen
+    left["bans hide"] = bool(hidden)
+    if hidden or not MAY_LACK:
+        assert hidden and not said & {f"ptarmigan of {name}" for name in ("mallory", "trudy", "nell")}, seen
 
 
 def accounts(server, there, left):
@@ -369,7 +375,9 @@ def accounts(server, there, left):
     admin("POST", f"/v1/media/protect/{pictures['safe'].split('/')[1]}", {})
     request(server, "POST", f"/rooms/{q(back)}/report/{q(shown)}", a, {"reason": "not nice", "score": -50})
     request(server, "POST", f"/rooms/{q(back)}/report", a, {"reason": "a bad room"})
-    request(server, "POST", f"/users/{account('shady')}/report", a, {"reason": "a bad user"})
+    status, answer = server.req("POST", f"/_matrix/client/v3/users/{account('shady')}/report", {"reason": "a bad user"}, a)
+    left["reported"] = status == 200
+    assert status == 200 or MAY_LACK and status == 404, (status, answer)
 
     request(server, "POST", "/pushers/set", a, {
         "kind": "http", "app_id": "org.example.app", "pushkey": "key", "app_display_name": "App", "lang": "en",
@@ -381,7 +389,8 @@ def accounts(server, there, left):
     sql(server, "UPDATE pushers SET enabled = false")
     status, answer = server.req("PUT", f"/_matrix/client/unstable/io.element.msc4306/rooms/{q(left['room'])}/thread/"
                                 f"{q(left['first'])}/subscription", {}, a)
-    assert status == 200, (status, answer)
+    left["follows"] = status == 200
+    assert status == 200 or MAY_LACK and status == 404, (status, answer)
     status, answer = server.req("PUT", DEHYDRATED, {
         "device_id": "WAITING", "initial_device_display_name": "Waiting", "device_data": {"algorithm": "org.matrix.msc3814.v2", "device_pickle": "pickle", "nonce": "bm9uY2U"},
         "device_keys": {"user_id": left["alice"], "device_id": "WAITING", "dehydrated": True, "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
@@ -560,7 +569,7 @@ def verify_accounts(hs, left, say):
         waiting = hs.req("GET", f"/{server}/admin/v1/{of}_reports", None, root)[1][f"{of}_reports"]
         got[of] = [(r["user_id"], r["reason"], *(r[k] for k in ("score", "sender", "target_user_id") if k in r)) for r in waiting]
     say(got == {"event": [(left["alice"], "not nice", -50, left["dora"][0])], "room": [(left["alice"], "a bad room")],
-                "user": [(left["alice"], "a bad user", left["shady"][0])]}, f"the reports that wait ({got})")
+                "user": [(left["alice"], "a bad user", left["shady"][0])] * left["reported"]}, f"the reports that wait ({got})")
     status, answer = hs.req("GET", "/_matrix/client/v1/register/m.login.registration_token/validity?token=open-sesame")
     say(answer.get("valid") is True, f"the registration token ({status} {answer})")
     status, answer = hs.req("GET", DEHYDRATED, None, a)
@@ -568,7 +577,8 @@ def verify_accounts(hs, left, say):
         f"the dehydrated device ({status})")
     status, answer = hs.req("GET", f"/_matrix/client/unstable/io.element.msc4306/rooms/{q(left['room'])}/thread/"
                             f"{q(left['first'])}/subscription", None, a)
-    say(status == 200 and answer == {"automatic": False}, f"the thread that she follows ({status} {answer})")
+    say(status == 200 and answer == {"automatic": False} if left["follows"] else status == 404,
+        f"the thread that she follows ({status} {answer})")
 
 
 def verify(hs, left, key, where):
@@ -592,7 +602,8 @@ def verify(hs, left, key, where):
     wrong = {event_id: (then.get(event_id), now.get(event_id)) for event_id in then.keys() | now.keys()
              if then.get(event_id) != now.get(event_id)}
     say(not wrong, f"what bans hid in a room is as it was on Synapse ({wrong})")
-    say(len(found("ptarmigan")) == 1, f"and search does not find it ({found('ptarmigan')})")
+    if left["bans hide"]:
+        say(len(found("ptarmigan")) == 1, f"and search does not find it ({found('ptarmigan')})")
     gone = request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['gone'])}", a)
     say(gone["content"] == {}, "the redaction holds")
     by = gone.get("unsigned", {}).get("redacted_because", {})
@@ -698,6 +709,19 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
         hs.stop()
 
 
+def too_old(source, data, work, storages):
+    """Synapse 1.127 has no hashes of uploads."""
+    rename = lambda a, b: sql(source, f"ALTER TABLE local_media_repository RENAME COLUMN {a} TO {b}")
+    rename("sha256", "unknown")
+    try:
+        done, target, _ = run_import(source, data, "postgres", work, storages, "too_old")
+    finally:
+        rename("unknown", "sha256")
+    tables = subprocess.check_output(["psql", "-qXAt", target.url, "-c", "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"], text=True)
+    check(done.returncode != 0 and "Synapse 1.128 or newer" in done.stdout and tables == "0\n",
+          f"the database of a Synapse that is too old is refused, and nothing is written ({done.stdout.strip()[-200:]!r}, {tables.strip()} tables)")
+
+
 def unreadable(source, data, work, storages, left, resident):
     """The state of a room of version 5 can have a fraction, which this server does not read. As
     everything there refers to that event, MySQL is the database that would refuse it."""
@@ -753,6 +777,9 @@ def main():
             stopped = waiting(source, there, left)
             docker("stop", source.container)
             stopped()
+            work = root / "too old"
+            work.mkdir()
+            too_old(source, data, str(work), storages)
             for kind in fedlab.BACKENDS:
                 work = root / kind
                 work.mkdir()
