@@ -19,7 +19,8 @@ use asaroton_core::{
 use asaroton_store::{
     AccessToken, AccountDataStore, CurrentStateDelta, Direction, EventState, EventStore, KeyStore,
     LocalSigningKey, MediaStore, NewUser, PersistEvent, PostgresStore, RemoteVerifyKey, RoomAlias,
-    RoomInfo, RoomStore, StateStore, Store, UserStore, now_ts,
+    RoomInfo, RoomStore, SearchFilter, SearchMode, SearchQuery, SeenEvents, StateStore, Store,
+    UserStore, now_ts,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -6693,7 +6694,46 @@ mod placed_outlier;
 
 #[sqlx::test(migrations = "./migrations")]
 async fn an_event_that_gets_its_place_later_is_found_there(pool: PgPool) {
-    placed_outlier::check(&PostgresStore::from_pool(pool)).await;
+    let db = PostgresStore::from_pool(pool.clone());
+    placed_outlier::check(&db).await;
+
+    // Until December 2026 its row in the search index kept the position from before.
+    let old = sqlx::query(
+        "UPDATE event_search s SET stream_ordering = 1 FROM events e
+          WHERE e.event_id = s.event_id AND e.event_type = 'm.room.name'",
+    );
+    assert_eq!(old.execute(&pool).await.unwrap().rows_affected(), 1);
+    let events: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT event_type, stream_ordering FROM events WHERE json LIKE '%walrus%' ORDER BY 1 DESC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let rooms = [ruma::room_id!("!placed:here.test").to_owned()];
+    for order_recent in [true, false] {
+        let filter = SearchFilter {
+            seen: Some(SeenEvents {
+                rooms: rooms.to_vec(),
+                at: events.iter().map(|(_, at)| *at).collect(),
+            }),
+            ..SearchFilter::default()
+        };
+        let query = SearchQuery {
+            term: "walrus",
+            mode: SearchMode::Word,
+            min_length: 3,
+            order_recent,
+            offset: 0,
+            limit: 10,
+            counted: true,
+            filter: &filter,
+        };
+        let (hits, count) = db.search_events(&rooms, &query).await.unwrap();
+        let hits: Vec<(String, i64)> = (hits.iter().map(|hit| &hit.event))
+            .map(|ev| (ev.pdu.event_type().to_string(), ev.stream_ordering))
+            .collect();
+        assert_eq!((hits, count), (events.clone(), 2));
+    }
 }
 
 #[path = "fixtures/whose_database.rs"]

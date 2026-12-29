@@ -1980,7 +1980,7 @@ impl EventStore for PostgresStore {
         if let Some(seen) = &filter.seen {
             let at: Vec<String> = seen.at.iter().map(ToString::to_string).collect();
             conds.push(format!(
-                "(NOT (s.room_id = ANY({})) OR s.stream_ordering = ANY({}::text[]::bigint[]))",
+                "(NOT (s.room_id = ANY({})) OR e.stream_ordering = ANY({}::text[]::bigint[]))",
                 args.texts(strings(&seen.rooms)),
                 args.texts(at),
             ));
@@ -2050,10 +2050,11 @@ impl EventStore for PostgresStore {
         } else {
             0
         };
+        // The place is that of the event: the index can have the one from before it got its own.
         let order = if order_recent || without_words {
-            "s.origin_server_ts DESC, s.stream_ordering DESC"
+            "s.origin_server_ts DESC, e.stream_ordering DESC"
         } else {
-            "rank DESC, s.stream_ordering DESC"
+            "rank DESC, e.stream_ordering DESC"
         };
         let off = args.int(i64::try_from(offset).unwrap_or(i64::MAX));
         let lim = args.int(i64::try_from(limit).unwrap_or(i64::MAX));
