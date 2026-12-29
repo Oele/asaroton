@@ -20,6 +20,8 @@ And what is easily forgotten:
   * an account that waits for approval is locked, and an administrator can let it in;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
+  * an upload that Synapse gave only with an access token needs one here, and an older one still
+    does not (tracker #750);
   * messages between devices that wait for a server that does not answer reach it, in their order;
   * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
   * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
@@ -329,6 +331,18 @@ def bans(server, left):
         assert hidden and not said & {f"ptarmigan of {name}" for name in ("mallory", "trudy", "nell")}, seen
 
 
+def without_token(server, pictures):
+    """What the old addresses of these pictures answer."""
+    got = {}
+    for name in ("old", "safe"):
+        try:
+            with urllib.request.urlopen(f"{server.url}/_matrix/media/v3/download/{pictures[name]}", timeout=10) as answer:
+                got[name] = answer.read().decode()
+        except urllib.error.HTTPError as error:
+            got[name] = error.code
+    return got
+
+
 def accounts(server, there, left):
     """What administrators and providers have to do with the accounts, and pictures."""
     a, b, back = left["a"], left["b"], left["rooms"]["back"]
@@ -361,7 +375,11 @@ def accounts(server, there, left):
     admin("PUT", f"/v1/rooms/{q('!blocked:' + there.name)}/block", {"block": True})
 
     left["pictures"] = pictures = {name: upload(token, name.encode()) for name, token in (
-        ("dora's", left["dora"][1]), ("bad", b), ("safe", a))}
+        ("dora's", left["dora"][1]), ("bad", b), ("safe", a), ("old", a))}
+    # Of before Synapse asked for a token.
+    sql(server, "UPDATE local_media_repository SET authenticated = false, created_ts = created_ts - 31536000000 "
+                f"WHERE media_id = '{pictures['old'].split('/')[1]}'")
+    left["given without a token on Synapse"] = without_token(server, pictures)
     request(server, "POST", f"/join/{q(back)}", left["dora"][1], {})
     shown = send(server, left["dora"][1], back, "dora's", "p1", msgtype="m.image", url="mxc://" + pictures["dora's"])
     request(server, "POST", "/account/deactivate", left["dora"][1], {
@@ -564,6 +582,9 @@ def verify_accounts(hs, left, say):
     got = picture("bad"), picture("their bad")
     say(got == (404, 404), f"files in quarantine stay away, also those of another server ({got})")
     say(picture("their elsewhere") == "elsewhere", "another file of that server is fetched again")
+    got = without_token(hs, left["pictures"])
+    say(got == left["given without a token on Synapse"] == {"old": "old", "safe": 404} and picture("safe") == "safe",
+        f"without a token the picture that Synapse gave so, and no other ({got})")
     got = {}
     for of, server in (("event", "_synapse"), ("user", "_synapse"), ("room", "_asaroton")):
         waiting = hs.req("GET", f"/{server}/admin/v1/{of}_reports", None, root)[1][f"{of}_reports"]
@@ -640,10 +661,16 @@ def verify(hs, left, key, where):
     say(keys == {key[0]: {"key": key[1]}}, "Synapse's signing key")
 
 
-def run_import(source, data, kind, work, storages, name, services=""):
-    """What the import said, the database, and the one that compare-synapse.py can read."""
+def run_import(source, data, kind, work, storages, name, services="", tried=None):
+    """What the import said, the database, and the one that compare-synapse.py can read. With `tried`,
+    a mock server, the new server was started before, on that database."""
     target = Storage(kind, work, f"asaroton_fedlab_{os.getpid()}_{name}")
     storages.append(target)
+    if tried:
+        hs = fedlab.Homeserver(work, [tried], server_name=NAME)
+        hs.storage_url = target.url
+        hs.start()
+        hs.stop()
     config = Path(work) / "import.toml"
     config.write_text(
         f'server_name = "{NAME}"\ndatabase_url = {json.dumps(target.url)}\ndata_dir = "{work}/data"\n{services}')
@@ -661,7 +688,9 @@ def run_import(source, data, kind, work, storages, name, services=""):
 def bring_over(source, data, kind, work, storages, left, key, resident):
     services = f'\n[appservices]\nregistration_files = ["{data}/bridge.yaml"]\n{PROVIDER}'
     started = time.monotonic()
-    done, target, compared = run_import(source, data, kind, work, storages, kind, services)
+    # An operator tries the configuration first, or not.
+    tried = resident.peer if kind == "postgres" else None
+    done, target, compared = run_import(source, data, kind, work, storages, kind, services, tried)
     check(done.returncode == 0, f"{kind}: imported in {time.monotonic() - started:.0f} s")
     if done.returncode:
         print(done.stdout[-3000:])

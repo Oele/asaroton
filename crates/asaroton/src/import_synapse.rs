@@ -31,7 +31,7 @@ use asaroton_service::{
     directory::APPSERVICE_DIRECTORIES,
     rooms::{pipeline::redaction_rule, power::StatePdus},
 };
-use asaroton_store::RedactionRule;
+use asaroton_store::{PostgresStore, RedactionRule};
 use futures::StreamExt;
 use ruma::{OwnedEventId, OwnedRoomId, RoomVersionId};
 use serde_json::{Value, json};
@@ -191,6 +191,8 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.receipts().await?;
     imp.erased_users().await?;
     imp.media(args.media_src.as_deref()).await?;
+    imp.freeze_of_unauthenticated_media(config.media.legacy_frozen_since_ms()?)
+        .await?;
     imp.quarantined_elsewhere().await?;
     imp.server_keys().await?;
     if let Some(path) = &args.signing_key {
@@ -1565,6 +1567,35 @@ impl Importer {
         Ok(())
     }
 
+    /// Uploads that Synapse gave only to who has an access token need one here too: from the first
+    /// of them on, or from the time that this server had already, if that is earlier.
+    async fn freeze_of_unauthenticated_media(&self, configured: Option<i64>) -> anyhow::Result<()> {
+        let first: Option<i64> = sqlx::query_scalar(
+            "SELECT min(created_ts) FROM local_media_repository m
+              WHERE (to_jsonb(m)->>'authenticated')::boolean AND to_jsonb(m)->>'url_cache' IS NULL",
+        )
+        .fetch_one(&self.src)
+        .await?;
+        let Some(first) = first else {
+            return Ok(());
+        };
+        let store = PostgresStore::from_pool(self.dst.clone());
+        let since = store.freeze_legacy_media_since(first).await?;
+        let text = crate::config::utc_text;
+        println!(
+            "media since {} needs an access token (on Synapse: media since {})",
+            text(since),
+            text(first)
+        );
+        if let Some(configured) = configured.filter(|time| *time != since) {
+            println!(
+                "but [media] legacy_frozen_since in the configuration counts before that: {}",
+                text(configured)
+            );
+        }
+        Ok(())
+    }
+
     /// Files of other servers are fetched anew when somebody asks for them, except those that an
     /// administrator put in quarantine: the record keeps them out.
     async fn quarantined_elsewhere(&self) -> anyhow::Result<()> {
@@ -1743,7 +1774,12 @@ fn _room_id_check(s: &str) -> Option<OwnedRoomId> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_version, key_in_document, to_jsonb};
+    use std::collections::HashMap;
+
+    use asaroton_store::{MediaStore as _, PostgresStore};
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::{Importer, check_version, key_in_document, to_jsonb};
 
     #[sqlx::test(migrations = false)]
     async fn only_a_database_with_all_that_is_read_is_imported(
@@ -1759,6 +1795,46 @@ mod tests {
             .execute(&pool)
             .await?;
         check_version(&pool).await
+    }
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn the_earlier_freeze_of_unauthenticated_media_counts(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        sqlx::raw_sql(
+            "CREATE SCHEMA synapse;
+             CREATE TABLE synapse.local_media_repository
+                 (created_ts bigint, authenticated boolean, url_cache text);
+             INSERT INTO synapse.local_media_repository VALUES
+                 (1000, false, NULL), (2000, true, 'https://example.org/'), (3000, true, NULL), (4000, true, NULL);",
+        )
+        .execute(&pool)
+        .await?;
+        let src = (*pool.connect_options()).clone();
+        let importer = Importer {
+            src: PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(src.options([("search_path", "synapse")]))
+                .await?,
+            dst: pool.clone(),
+            server_name: "test".into(),
+            media_dir: std::path::PathBuf::new(),
+            now: 0,
+            active_users: Vec::new(),
+            rooms: Vec::new(),
+            unknown_rooms: Vec::new(),
+            rules: HashMap::new(),
+        };
+        // The server was started before the import.
+        let store = PostgresStore::from_pool(pool);
+        assert_eq!(store.legacy_media_frozen_since(9000).await?, 9000);
+        importer.freeze_of_unauthenticated_media(None).await?;
+        assert_eq!(store.legacy_media_frozen_since(9000).await?, 3000);
+        assert_eq!(store.freeze_legacy_media_since(500).await?, 500);
+        importer.freeze_of_unauthenticated_media(Some(600)).await?;
+        assert_eq!(store.legacy_media_frozen_since(9000).await?, 500);
+        importer.src.close().await;
+        Ok(())
     }
 
     #[test]

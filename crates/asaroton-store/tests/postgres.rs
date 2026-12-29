@@ -2847,6 +2847,10 @@ async fn the_legacy_media_freeze_is_recorded_once(pool: PgPool) {
     assert_eq!(store.legacy_media_frozen_since(1_000).await.unwrap(), 1_000);
     assert_eq!(store.legacy_media_frozen_since(2_000).await.unwrap(), 1_000);
     assert_eq!(store.legacy_media_frozen_since(500).await.unwrap(), 1_000);
+    // An import puts it earlier, never later.
+    assert_eq!(store.freeze_legacy_media_since(1_500).await.unwrap(), 1_000);
+    assert_eq!(store.freeze_legacy_media_since(700).await.unwrap(), 700);
+    assert_eq!(store.legacy_media_frozen_since(900).await.unwrap(), 700);
 }
 
 #[sqlx::test]

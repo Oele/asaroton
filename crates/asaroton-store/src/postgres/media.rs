@@ -37,6 +37,23 @@ fn media_from_row(r: &sqlx::postgres::PgRow) -> Result<MediaInfo> {
 /// The name in `server_settings` of [`MediaStore::legacy_media_frozen_since`].
 const LEGACY_FROZEN_SINCE: &str = "media_legacy_frozen_since";
 
+impl PostgresStore {
+    /// Puts the time of [`MediaStore::legacy_media_frozen_since`] at `since`, unless an earlier
+    /// one is recorded. Returns the one that is there then.
+    pub async fn freeze_legacy_media_since(&self, since: Ts) -> Result<Ts> {
+        Ok(sqlx::query_scalar(
+            "INSERT INTO server_settings AS kept (name, value) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE
+                SET value = LEAST(kept.value::bigint, EXCLUDED.value::bigint)::text
+             RETURNING kept.value::bigint",
+        )
+        .bind(LEGACY_FROZEN_SINCE)
+        .bind(since.to_string())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+}
+
 const COLS: &str = "server_name, media_id, user_id, content_type, size, upload_name, sha256, created_ts, uploaded_ts, quarantined";
 
 #[async_trait]

@@ -277,6 +277,12 @@ stays in its room when the account that sent it is deactivated. Clients
 can finish a pending upload at its original MXC URI within Asaroton's 24-hour
 window, measured from the time the client reserved the ID on Synapse. The
 comparison script checks each user's counts of pending and completed uploads.
+Uploads that Synapse gave only to clients with an access token need one here as well: the import
+puts the freeze of the [unauthenticated media endpoints](#operations) at
+the oldest of them, also when the new server was started before the import and has a later time, and
+says which time counts. A server that was imported before Asaroton did this can set
+`[media] legacy_frozen_since` to the time from which Synapse asked for a token
+(`enable_authenticated_media`, on by default since Synapse 1.120).
 The rooms that an application service lists in a directory of its own come along when
 `asaroton.toml` names its registration; the importer reports the services it does not know.
 
