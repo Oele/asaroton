@@ -71,22 +71,42 @@ no command takes them back. Then the database has to go back too:
 1. Stop Asaroton. Keep the database of the new version until you are satisfied.
 2. [Restore](#backup-and-restore) the backup from before the upgrade into a new, empty database,
    with the files that belong to it.
-3. Run the statement below on the restored database.
+3. Run the statements for its kind on the restored database, and remove
+   `sliding-sync-connections.json` from `data_dir`.
 4. Set `database_url` to that database, put the old binary back and start it.
 
 ```sql
 -- PostgreSQL
-SELECT setval('to_device_seq', (extract(epoch FROM clock_timestamp()) * 1000)::bigint);
+SELECT setval(name::regclass, (extract(epoch FROM clock_timestamp()) * 1000)::bigint)
+  FROM unnest(ARRAY['events_stream_seq', 'account_data_seq', 'receipts_seq', 'to_device_seq',
+    'device_lists_seq', 'thread_subscriptions_seq', 'profile_updates_seq']) AS name;
+SELECT setval('events_backfill_seq', (extract(epoch FROM clock_timestamp()) * -1000)::bigint);
+UPDATE one_time_keys SET claimed_ts = extract(epoch FROM clock_timestamp()) * 1000 WHERE claimed_ts IS NULL
+  AND (user_id, device_id) NOT IN (SELECT user_id, device_id FROM dehydrated_devices);
 -- SQLite
-UPDATE sync_stream_positions SET position = unixepoch() * 1000 WHERE name = 'to_device';
+UPDATE sync_stream_positions SET position = unixepoch() * 1000;
+UPDATE event_stream_positions SET live = unixepoch() * 1000, backfill = unixepoch() * -1000;
+UPDATE one_time_keys SET claimed_ts = unixepoch() * 1000 WHERE claimed_ts IS NULL
+  AND (user_id, device_id) NOT IN (SELECT user_id, device_id FROM dehydrated_devices);
 -- MySQL
-UPDATE sync_stream_positions SET position = UNIX_TIMESTAMP() * 1000 WHERE name = 'to_device';
+UPDATE sync_stream_positions SET position = UNIX_TIMESTAMP() * 1000;
+UPDATE event_backfill_position SET position = CAST(UNIX_TIMESTAMP() AS SIGNED) * -1000;
+UPDATE one_time_keys k JOIN one_time_key_scopes s ON s.scope_id = k.scope_id
+  SET k.claimed_ts = UNIX_TIMESTAMP() * 1000 WHERE k.claimed_ts IS NULL
+  AND (s.user_hash, s.device_hash) NOT IN (SELECT u.user_hash, d.device_hash FROM dehydrated_devices h
+    JOIN users u ON u.id = h.user_pk JOIN devices d ON d.id = h.device_pk);
 ```
 
-A version with a migration 0081 (SQLite: 0065, MySQL: 0074) numbers the messages between devices,
-which bring the keys of encrypted rooms, by the clock. An earlier one goes on from the lower number
-in the backup, and without the statement a device that has used the later version misses such messages
-or has its `/v4/sync` refused. Going back to a version that has that migration needs no statement.
+Events, messages between devices (which bring the keys of encrypted rooms), receipts and everything
+else in a sync are numbered, and those numbers are in the positions of clients and in the
+transactions for application services. The old version would go on from the numbers in the backup and
+give out once more what the new one gave out already. A client that has used the new version then
+misses what comes in, until the old one has got further than that. The statements let the numbers go
+on from the clock, which is past all that was ever given out. The last one counts the one-time keys as
+given out: another device may have had one from the new version, and each is good for one use. The
+devices upload new ones. The file has what the new version told its sliding sync clients. Without it
+they start over with what is in the restored database. The statements do not make clients and other
+servers fetch the device lists again.
 
 What came after the backup is not in it: messages, uploads, new accounts and changed passwords. So
 decide soon after an upgrade. `asaroton-deploy rollback` changes the binary only. After a migration

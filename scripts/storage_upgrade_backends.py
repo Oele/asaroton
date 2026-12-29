@@ -52,11 +52,11 @@ class Fixture:
         self.databases.add(label)
         return url
 
-    def change(self, label, statement):
-        """Run a statement on a restored copy whose server is stopped."""
+    def change(self, label, statements):
+        """Run SQL on a restored copy whose server is stopped."""
         if label == "source" or label not in self.databases:
             raise ValueError(f"expected a restored database, got {label!r}")
-        self.backend.change(label, statement)
+        self.backend.change(label, statements)
 
     def versions(self, label):
         if label not in self.databases:
@@ -90,9 +90,9 @@ class SQLite:
             shutil.copyfileobj(source, target)
         return self.url(label)
 
-    def change(self, label, statement):
-        with closing(sqlite3.connect(self.path(label).as_uri() + "?mode=rw", uri=True)) as db, db:
-            db.execute(statement)
+    def change(self, label, statements):
+        with closing(sqlite3.connect(self.path(label).as_uri() + "?mode=rw", uri=True)) as db:
+            db.executescript(statements)
 
     def migrations(self, label):
         uri = self.path(label).as_uri() + "?mode=ro"
@@ -123,8 +123,8 @@ class MySQL:
             raise RuntimeError(f"mysql restore of {name} failed with exit {result.returncode}")
         return self.db.url(name)
 
-    def change(self, label, statement):
-        self.db.sql(f"USE upgrade_{label}; {statement}")
+    def change(self, label, statements):
+        self.db.sql(f"USE upgrade_{label}; {statements}")
 
     def migrations(self, label):
         result = self.db.sql(f"SELECT version, success FROM upgrade_{label}.asaroton_mysql_migrations "
@@ -168,9 +168,9 @@ class PostgreSQL:
                          "--dbname", url, archive)
         return url
 
-    def change(self, label, statement):
+    def change(self, label, statements):
         postgres_command("change PostgreSQL database", "psql", "-Xq", "-v", "ON_ERROR_STOP=1",
-                         fedlab.database_url(f"{self.prefix}_{label}"), "-c", statement)
+                         fedlab.database_url(f"{self.prefix}_{label}"), "-c", statements)
 
     def migrations(self, label):
         url = fedlab.database_url(f"{self.prefix}_{label}")

@@ -2,11 +2,13 @@
 """Exercise a stopped homeserver's pre-upgrade database and media backup over HTTP.
 
 The candidate opens the original database in place. Each binary then opens a fresh
-restore of the same pre-upgrade backup. With the base binary, devices that had messages
-from the candidate get the next ones after the statement of "Going back to an earlier
-version" in docs/deployment.md. A base that numbers them from the backup on must miss
-them without it. Supply separately built homeserver binaries with the selected backend
-enabled. The MySQL fixture starts a disposable container.
+restore of the same pre-upgrade backup. With the base binary, clients that go on from a
+position of the candidate miss no event and no message between devices after the step of
+"Going back to an earlier version" in docs/deployment.md, however many the base has written,
+and a one-time key that the candidate gave out is not given out again. A base that numbers
+events and messages from the backup on must miss some without it. Supply separately built
+homeserver binaries with the selected backend enabled. The MySQL fixture starts a disposable
+container.
 """
 import argparse
 import hashlib
@@ -27,7 +29,7 @@ from nacl.signing import VerifyKey
 
 import fedlab
 from storage_upgrade_backends import sha256, storage_fixture
-from storagesynctest import API, register_and_login, request, verify_sessions
+from storagesynctest import API, register_and_login, request, send, verify_sessions
 
 
 def inventory(directory):
@@ -213,15 +215,42 @@ def expect_mark(server, devices, positions, mark, when):
     return after
 
 
+def numbers(position):
+    """How far each stream is in a `/v3/sync` position, the events first."""
+    return [int(number) for number in position[1:].split("_")]
+
+
+def events_after(server, token, room, position):
+    """The messages in the room that a client gets that goes on from `position`."""
+    return [event["event_id"] for event in sync(server, token, room, position)[1]]
+
+
+def claim_key(server, session):
+    """The IDs of what is given out when a one-time key of the session's device is claimed."""
+    user, device = session["user_id"], session["device_id"]
+    claimed = request(server, "POST", "/keys/claim", session["access_token"],
+                      {"one_time_keys": {user: {device: "signed_curve25519"}}})
+    return list(claimed["one_time_keys"].get(user, {}).get(device, {}))
+
+
+def sliding_sync(server, token, position=None):
+    """The next position of a connection, or the error."""
+    body = {"conn_id": "upgrade", **({"pos": position} if position else {})}
+    status, answer = server.req("POST", "/_matrix/client/v4/sync", body, token)
+    return answer["pos"] if status == 200 else f"{status} {answer.get('errcode')}"
+
+
 def going_back(backend):
-    """The statement for the restored database, as docs/deployment.md has it."""
+    """What docs/deployment.md has for the restored database: the statements, and the files to
+    remove from the data directory."""
     text = Path(__file__).resolve().parents[1].joinpath("docs/deployment.md").read_text()
     section = text.partition("\n### Going back to an earlier version\n")[2].partition("\n### ")[0]
     name = {"postgres": "PostgreSQL", "sqlite": "SQLite", "mysql": "MySQL"}[backend]
-    statement = re.search(rf"^-- {name}\n(.+;)$", section, re.MULTILINE)
-    if statement is None:
-        raise AssertionError(f"docs/deployment.md has no statement for {name} under going back to an earlier version")
-    return statement[1]
+    statements = re.search(rf"^-- {name}\n(.+?;)\n(?:-- |```$)", section, re.MULTILINE | re.DOTALL)
+    files = re.findall(r"`([\w-]+\.json)`", section)
+    if statements is None or not files:
+        raise AssertionError(f"docs/deployment.md lacks the statements for {name}, or the file to remove, under going back")
+    return statements[1], files
 
 
 def check_versions(db, label, expected):
@@ -250,6 +279,9 @@ def run(backend, old, new, old_migrations=None):
                 cursor, _ = sync(server, token, room)
                 before = send_file(server, token, room, "before.bin", bytes(range(256)) * 67)
                 devices = {way: log_in_device(server, session["user_id"], name) for way, name in DEVICE_SYNCS.items()}
+                one_time_key = {"key": "k" * 43, "signatures": {session["user_id"]: {f"ed25519:{session['device_id']}": "s" * 86}}}
+                request(server, "POST", "/keys/upload", token, {"one_time_keys": {"signed_curve25519:ONLY": one_time_key}})
+                at_backup, _ = sync(server, token, room, cursor)
 
             db_digest = db.snapshot()
             shutil.copytree(source / "data", media_backup)
@@ -269,6 +301,16 @@ def run(backend, old, new, old_migrations=None):
                 if before.event_id == after.event_id or before.content["url"] == after.content["url"]:
                     raise AssertionError("second write did not create a distinct event and upload")
                 verify_recovery(server, session, identity, room, cursor, [before, after])
+                for n in range(2):
+                    send(server, token, room, f"candidate-{n}")
+                # Clients that have had all of it.
+                ahead, _ = sync(server, token, room, cursor)
+                connection = sliding_sync(server, devices["/v4/sync"])
+                if (keys := claim_key(server, session)) != ["signed_curve25519:ONLY"]:
+                    raise AssertionError(f"the candidate gave out {keys} for the only one-time key")
+            later = numbers(ahead)[0] - numbers(at_backup)[0]
+            if not 3 <= later < 100:
+                raise AssertionError(f"the candidate's three events took it from {at_backup} to {ahead}")
             print("In-place upgrade retained the session, cursor, signing key and media, and accepted the later file message.")
 
             for label, binary in (("old", old), ("new", new)):
@@ -291,12 +333,40 @@ def run(backend, old, new, old_migrations=None):
                             raise AssertionError(f"without the statement the {label} binary should miss the message, got {got}")
                     else:
                         reached = expect_mark(server, devices, positions, "first", f"on the {label} restore")
+                    if label == "old":
+                        # As many events as the candidate wrote: its last number was given out here too.
+                        first = [send(server, token, room, f"first-{n}")[1] for n in range(later)]
+                        missed = numbers(sync(server, token, room, cursor)[0])[0] < 10**12
+                        got = events_after(server, token, room, ahead)
+                        if (got != first) is not missed:
+                            raise AssertionError(f"without the statements the {label} binary gave {got} of {first}")
                 if label == "old":
-                    db.change(label, going_back(backend))
+                    statements, files = going_back(backend)
+                    db.change(label, statements)
+                    # As when only the database is put back: these are the candidate's.
+                    for left in (source / "data").glob("*.json"):
+                        shutil.copy2(left, restored / "data")
+                    for name in files:
+                        (restored / "data" / name).unlink()
                     with running(restored, binary, url) as server:
+                        got = sliding_sync(server, devices["/v4/sync"], connection)
+                        if got != "400 M_UNKNOWN_POS":
+                            raise AssertionError(f"a sliding sync connection of the candidate should start over, got {got}")
+                        if keys := claim_key(server, session):
+                            raise AssertionError(f"after the statements for going back {keys} is given out a second time")
+                        position, _ = sync(server, token, room, ahead)
+                        if min(numbers(position)) < 10**12:
+                            raise AssertionError(f"the statements leave a stream behind the clock: {position}")
+                        second = []
+                        for n in range(later):
+                            second.append(send(server, token, room, f"second-{n}")[1])
+                            got = events_after(server, token, room, ahead)
+                            if got != second:
+                                raise AssertionError(f"after the statements for going back: {got} instead of {second}")
                         send_to_devices(server, session, devices, "second")
-                        expect_mark(server, devices, reached, "second", "after the statement for going back")
-                    print(f"Devices got their messages after the statement for going back; without it {'not' if counts_on else 'too'}.")
+                        expect_mark(server, devices, reached, "second", "after the statements for going back")
+                    print("Clients of the candidate missed nothing after the step for going back. Without it: "
+                          f"events{' ' if missed else ' not '}missed, messages between devices{' ' if counts_on else ' not '}missed.")
                 elif counts_on:
                     raise AssertionError("the candidate goes on from the number in the backup")
                 print(f"Fresh {label} restore served the last file message once and excluded the later event and media.")
