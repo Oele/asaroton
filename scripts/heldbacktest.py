@@ -15,6 +15,7 @@ Takes about a minute. Runs on every storage (ASAROTON_LAB_BACKEND).
 
 Usage: scripts/heldbacktest.py [--keep]
 """
+import os
 import re
 import time
 from urllib.parse import quote
@@ -91,4 +92,6 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
+    # Otherwise each thread that read a part keeps the memory that it freed.
+    os.environ["MALLOC_ARENA_MAX"] = "1"
     run_lab(["mock"], run, "unchecked_event_retry_secs = 2")
